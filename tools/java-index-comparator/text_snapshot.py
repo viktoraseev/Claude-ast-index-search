@@ -34,6 +34,10 @@ class SnapshotUnavailable(ToolError):
     """An optimization is inapplicable; use ordinary request-bound searches."""
 
 
+class SnapshotCursorExpired(SnapshotUnavailable):
+    """The server discarded a full-line pagination cursor."""
+
+
 def source_lines(path):
     if path.stat().st_size > 8 * 1024 * 1024:
         raise SnapshotUnavailable('full-line snapshot source budget exceeded')
@@ -88,6 +92,12 @@ class TextSnapshot:
             try:
                 return self.client.call('ide_search_text', arguments)
             except ToolError as error:
+                if arguments.get('cursor') and isinstance(error, McpRemoteError) and error.kind == 'tool':
+                    content = error.response.get('content', []) if isinstance(error.response, dict) else []
+                    if isinstance(content, list) and any(
+                            isinstance(item, dict) and 'cursor not found' in str(item.get('text', '')).lower()
+                            for item in content):
+                        raise SnapshotCursorExpired('MCP full-line cursor expired') from error
                 transient = (not isinstance(error, McpRemoteError)
                              and str(error) == 'MCP HTTP request failed for tools/call: TimeoutError')
                 if not transient or attempt == 2:
@@ -141,13 +151,21 @@ class TextSnapshot:
                                    ((relative, number, line) for number, line in enumerate(lines, 1) if line))
             self.state.execute("UPDATE text_snapshot_files SET status='complete' WHERE path=?", (relative,))
 
+    def _retry_partition(self, collect, *arguments):
+        try:
+            collect(*arguments)
+        except SnapshotCursorExpired:
+            self.metrics.record('oracle.text_snapshot_cursor_restart')
+            # Each collector clears the previous, incomplete pages on entry.
+            collect(*arguments)
+
     def group(self, entries):
         if getattr(self, '_safe_group_files', self.GROUP_FILES) == 1:
             for relative, path, _, _ in entries:
-                self.file(relative, path)
+                self._retry_partition(self.file, relative, path)
             return
         try:
-            self._group(entries)
+            self._retry_partition(self._group, entries)
         except (SnapshotUnavailable, McpRemoteError) as error:
             if len(entries) == 1:
                 raise
@@ -160,7 +178,7 @@ class TextSnapshot:
             # the original per-file proof, never to a partial local snapshot.
             self._safe_group_files = 1
             for relative, path, _, _ in entries:
-                self.file(relative, path)
+                self._retry_partition(self.file, relative, path)
 
     def _group(self, entries):
         if len(entries) == 1:

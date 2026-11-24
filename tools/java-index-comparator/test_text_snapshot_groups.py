@@ -102,6 +102,27 @@ class GroupedTests(unittest.TestCase):
                          list(destination.execute('SELECT path,line,content FROM text_snapshot_lines ORDER BY path,line')))
         self.assertEqual(destination.execute('SELECT count(*) FROM text_snapshot_pages').fetchone()[0], 6)
 
+    def test_expired_cursor_restarts_the_partition_and_replays_only_complete_pages(self):
+        (self.root / 'A.java').write_text('class A {}\n' + '// line\n' * 800)
+        original = self.oracle.call
+        attempts = []
+
+        def expire_first_cursor(tool, arguments):
+            attempts.append(dict(arguments))
+            if len(attempts) == 2:
+                raise McpRemoteError('synthetic cursor expiry', 'tool',
+                                     {'content': [{'type': 'text', 'text': 'Cursor not found'}]})
+            return original(tool, arguments)
+
+        self.oracle.call = expire_first_cursor
+        self.snapshot.search('type', 'A')
+        self.assertEqual(len(attempts), 4)
+        self.assertEqual(attempts[0], attempts[2])
+        self.assertNotEqual(attempts[1]['cursor'], attempts[3]['cursor'])
+        destination = self.database('replay-restarted')
+        copy_snapshot(self.state, destination, self.root)
+        self.assertEqual(destination.execute('SELECT count(*) FROM text_snapshot_pages').fetchone()[0], 6)
+
     def test_replay_ignores_corrupt_derived_rows(self):
         self.snapshot.search('unicode', 'Ω')
         self.state.execute("UPDATE text_snapshot_lines SET content='FAKE'")
