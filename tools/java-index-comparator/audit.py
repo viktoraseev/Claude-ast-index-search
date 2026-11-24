@@ -3097,18 +3097,28 @@ def scan_locked(arguments: argparse.Namespace) -> dict[str, Any]:
         call_tree_acceptance.plan(state, java_only=True)
         graph_acceptance.plan(state, java_only=True)
         limit = arguments.case_limit
+        smoke = getattr(arguments, 'mcp_smoke', False)
+        smoke_checks = []
         processed = 0
         check_scope, scope_parameters = check_scope_filter(state)
         problem_query = f"SELECT count(*) FROM checks WHERE verdict IN ('fail','unsupported') AND {check_scope}"
         problems = state.execute(problem_query, scope_parameters).fetchone()[0]
         while problems < arguments.problem_limit and (limit is None or processed < limit):
-            check = next_check(state)
+            if smoke:
+                check = state.execute("""SELECT * FROM checks
+                    WHERE status='pending' AND feature='class-qualified'
+                    ORDER BY subject LIMIT 1""").fetchone()
+            else:
+                check = next_check(state)
             if check is None:
                 break
             fixture.evaluate(check)
             processed += 1
             problems = state.execute(problem_query, scope_parameters).fetchone()[0]
-            if state.execute("SELECT verdict FROM checks WHERE id=?", (check["id"],)).fetchone()[0] == "error":
+            verdict = state.execute("SELECT verdict FROM checks WHERE id=?", (check["id"],)).fetchone()[0]
+            if smoke and len(smoke_checks) < 10:
+                smoke_checks.append({"feature": check["feature"], "verdict": verdict})
+            if verdict == "error":
                 break
         # Source changes invalidate evidence rather than manufacturing defects.
         if source_snapshot(root)[0] != snapshot or mobile_contracts.inventory_snapshot(root) != inventory_hash or file_sha256(binary) != binary_hash:
@@ -3132,7 +3142,9 @@ def scan_locked(arguments: argparse.Namespace) -> dict[str, Any]:
             "complete": remaining == 0 and pending_features == 0 and not any(counts.get(key, 0) for key in ("fail", "unsupported", "error")),
             "evidence": str(directory / "evidence.sqlite"),
         }
-        if arguments.case_limit is not None and arguments.case_limit <= 10:
+        if smoke:
+            summary["first_checks"] = smoke_checks
+        elif arguments.case_limit is not None and arguments.case_limit <= 10:
             rows = state.execute(f"SELECT id,feature,subject,verdict,error FROM checks WHERE status='complete' AND {check_scope} ORDER BY feature,subject LIMIT ?", (*scope_parameters, arguments.case_limit)).fetchall()
             summary["first_checks"] = [{"feature": row["feature"], "verdict": row["verdict"]} for row in rows]
         return summary
@@ -3151,8 +3163,12 @@ def main() -> int:
     parser.add_argument('--text-mode', choices=('batch', 'scalar'), default='batch',
                         help='MCP full-line acquisition or legacy per-name searches; native CLI checks stay unchanged')
     parser.add_argument("--case-limit", type=int)
+    parser.add_argument("--mcp-smoke", action="store_true",
+                        help="Compare ten real Java class lookups with Index MCP")
     parser.add_argument("--problem-limit", type=int, default=100)
     arguments = parser.parse_args()
+    if arguments.mcp_smoke and arguments.case_limit is None:
+        arguments.case_limit = 10
     if arguments.case_limit is not None and arguments.case_limit < 1 or arguments.problem_limit < 1:
         parser.error("limits must be positive")
     try:
