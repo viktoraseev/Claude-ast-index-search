@@ -22,6 +22,8 @@ class JavaResourceEmptyDomainTests(unittest.TestCase):
         android_contracts.plan_android(self.state, self.root)
 
     def test_linked_build_does_not_block_an_executed_empty_source_resource_domain(self):
+        (self.root / 'Labels.java').write_text(
+            'class Labels { String label = "android.example"; } // R.string.comment\n')
         self.plan_linked_build()
         for feature in sorted(android_contracts.FEATURES):
             coverage = self.state.execute('SELECT status,reason FROM coverage WHERE feature=?',
@@ -70,7 +72,7 @@ class JavaResourceEmptyDomainTests(unittest.TestCase):
                     android_contracts.verify_empty_source_domain(self.state)
                 source.unlink()
         for content in ('class Use { int value = R /* comment */ . string . linked; }',
-                        'import fixture . /* comment */ R; class Use {}',
+                        'import/**/fixture . /* comment */ R; class Use {}',
                         'import static fixture.R.string.*; class Use { int value = linked; }'):
             source = self.root / 'Use.java'
             source.write_text(content)

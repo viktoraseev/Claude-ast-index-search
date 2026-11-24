@@ -139,6 +139,7 @@ def java_code_without_literals(text: str) -> str:
             result.append("\n")
             index = newline + 1
         elif text.startswith("/*", index):
+            result.append(" ")
             end = text.find("*/", index + 2)
             if end < 0:
                 result.extend("\n" for character in text[index:] if character == "\n")

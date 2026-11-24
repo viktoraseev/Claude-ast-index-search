@@ -10,7 +10,7 @@ from pathlib import Path
 import re
 import tempfile
 
-from common import ToolError, canonical_json, stable_id
+from common import ToolError, canonical_json, java_code_without_literals, stable_id
 from root_contracts import Runner
 import mobile_contracts
 
@@ -82,15 +82,17 @@ def empty_source_domain(state, root=None):
                 if fingerprint != row['sha256'] or (after.st_size, after.st_mtime_ns) != (row['size'], row['modified']):
                     raise ToolError('Java resource domain fingerprint changed after inventory')
                 # Keep Java resource references pending even without local
-                # definitions. An unrelated Java type named R is not itself
-                # an Android resource reference. This scan is conservative
-                # about comments/strings and aliases, not a parser oracle.
+                # definitions. Only code can reference resources. Keep raw
+                # markers when Unicode escapes can change lexical boundaries.
+                text = data.decode(errors='replace')
+                unicode_escape = re.search(r'\\u+[0-9a-fA-F]{4}', text)
+                code = text if unicode_escape else java_code_without_literals(text)
                 separator = r'(?:\s|/\*[\s\S]*?\*/|//[^\n]*)*'
                 kinds = RES_DIRS | {'string', 'dimen', 'style', 'id', 'attr', 'styleable',
                                     'integer', 'bool', 'array', 'plurals'}
-                marker = bool(re.search(r'\bandroid\.|\bimport\b[^;]*\bR\b|'
+                marker = bool(re.search(r'\bandroid' + separator + r'\.|\bimport\b[^;]*\bR\b|'
                                        r'\bR' + separator + r'\.' + separator + r'(?:'
-                                       + '|'.join(sorted(kinds)) + r')\b', data.decode(errors='replace')))
+                                       + '|'.join(sorted(kinds)) + r')\b', code))
                 state.execute('INSERT INTO android_resource_domain_sources VALUES (?,?,?)',
                               (row['path'], fingerprint, int(marker)))
             proof = state.execute('SELECT sha256,marker FROM android_resource_domain_sources WHERE path=?',
