@@ -10,6 +10,21 @@ from mobile_contracts import inventory, inventory_snapshot
 
 
 class InventoryFingerprintTests(unittest.TestCase):
+    def test_intellij_local_session_state_does_not_invalidate_inventory(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            idea = root / '.idea'
+            idea.mkdir()
+            workspace = idea / 'workspace.xml'
+            modules = idea / 'modules.xml'
+            modules.write_text('<project/>')
+            before = inventory_snapshot(root)
+            workspace.write_text('<workspace/>')
+            workspace.write_text('<workspace><session/></workspace>')
+            self.assertEqual(inventory_snapshot(root), before)
+            modules.write_text('<project><modules/></project>')
+            self.assertNotEqual(inventory_snapshot(root), before)
+
     def test_descriptor_content_change_cannot_reuse_the_same_audit_epoch(self):
         artifacts = Path(__file__).resolve().parents[2] / '.artifacts' / 'tests'
         artifacts.mkdir(parents=True, exist_ok=True)

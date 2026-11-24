@@ -41,12 +41,17 @@ def inventory_rows(root):
         files.sort()
         for name in [*files, *(name for name in names if (Path(directory) / name).is_symlink())]:
             path = Path(directory) / name
+            relative = path.relative_to(root).as_posix()
+            # IntelliJ rewrites per-user session state while serving MCP.
+            # Keep shared IDE descriptors and unexpected links in scope.
+            if relative == '.idea/workspace.xml' and path.is_file() and not path.is_symlink():
+                continue
             stat = path.lstat()
             kind = 'link-directory' if name in names else 'link-file' if path.is_symlink() else 'file'
             extension = path.suffix.lower()
             fingerprint = (os.readlink(path) if path.is_symlink() else
                            file_sha256(path) if extension in LEXICAL_EXTENSIONS or name in JAVA_BUILD_DESCRIPTORS else '')
-            yield (path.relative_to(root).as_posix(), extension, kind,
+            yield (relative, extension, kind,
                    stat.st_size, stat.st_mtime_ns, fingerprint)
 
 
