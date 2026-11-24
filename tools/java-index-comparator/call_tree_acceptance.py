@@ -192,9 +192,7 @@ def readiness(state, bindings):
                 # Full-name scope probes are diagnostic dependencies, not
                 # additional caller truth. Match the direct fixture's count
                 # while retaining and checking their separate scope ledger.
-                queries = state.execute("SELECT count(*) FROM pages WHERE check_id=? "
-                                        "AND tool IN ('ide_call_hierarchy','ide_find_references')",
-                                        (row['id'],)).fetchone()[0]
+                queries = callers.caller_query_count(state, row['id'])
                 if not declarations or expected.get('declarations') != declarations or not queries or expected.get('queries') != queries:
                     raise ValueError()
                 if state.execute("SELECT 1 FROM call_hierarchy_source_scopes WHERE check_id=? "

@@ -75,6 +75,17 @@ class GraphParentProofTests(unittest.TestCase):
         self.assertLess(len(canonical_json(result)), 512)
         self.assertIsNotNone(self.state.execute("SELECT note FROM parent_acceptance_notes WHERE parent='graph'").fetchone())
 
+    def test_definition_probe_is_retained_without_inflating_the_caller_query_count(self):
+        check = self.state.execute('SELECT id FROM checks WHERE feature=? LIMIT 1',
+                                   (callers.FEATURE,)).fetchone()
+        self.fixture.oracle_store.page(check['id'], 1, 'ide_find_definition',
+                                      {'project_path': str(self.root)}, {'fixture': 'scope probe'})
+        self.assertEqual(self.target_ready()['target_executed_checks'], 12)
+        self.fixture.oracle_store.page(check['id'], 2, 'ide_search_text',
+                                      {'project_path': str(self.root)}, {'fixture': 'unexpected probe'})
+        with self.assertRaisesRegex(acceptance.AcceptancePending, 'unexpected request'):
+            self.target_ready()
+
     def test_missing_failed_unsupported_and_unexecuted_java_proofs_block_closure(self):
         mutations = (
             "DELETE FROM checks WHERE feature='graph:mcp-direct-callers' AND subject='seed'",

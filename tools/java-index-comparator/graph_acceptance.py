@@ -141,9 +141,16 @@ def readiness(state, bindings):
         expected = proof(row)
         if row['feature'] == callers.FEATURE:
             declarations = state.execute('SELECT count(*) FROM call_hierarchy_anchors WHERE name=?', (row['subject'],)).fetchone()[0]
-            queries = state.execute('SELECT count(*) FROM oracle_pages WHERE check_id=?', (row['id'],)).fetchone()[0]
+            queries = callers.caller_query_count(state, row['id'])
             if not declarations or expected.get('declarations') != declarations or not queries or expected.get('queries') != queries:
                 raise AcceptancePending('target Java graph declaration/request metadata is incomplete')
+            if state.execute("SELECT 1 FROM call_hierarchy_source_scopes WHERE check_id=? "
+                             "AND status!='confirmed' LIMIT 1", (row['id'],)).fetchone():
+                raise AcceptancePending('target Java graph constructor source scope is incomplete')
+            if state.execute("SELECT 1 FROM pages WHERE check_id=? AND tool NOT IN "
+                             "('ide_call_hierarchy','ide_find_references','ide_find_definition') LIMIT 1",
+                             (row['id'],)).fetchone():
+                raise AcceptancePending('target Java graph proof contains an unexpected request')
         else:
             dependency = state.execute('''SELECT id,
                 CASE WHEN length(CAST(expected_json AS BLOB))<=? THEN expected_json END AS expected_json

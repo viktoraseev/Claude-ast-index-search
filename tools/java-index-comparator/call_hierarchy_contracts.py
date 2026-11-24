@@ -476,6 +476,12 @@ def constructor_caller_source_scopes(fixture, check, anchor, owners):
     return confirmed
 
 
+def caller_query_count(state, check_id):
+    return state.execute(
+        "SELECT count(*) FROM pages WHERE check_id=? AND tool IN ('ide_call_hierarchy','ide_find_references')",
+        (check_id,)).fetchone()[0]
+
+
 def exercise(fixture, check):
     if not getattr(fixture, '_call_hierarchy_graph_ready', False):
         fixture.cli('graph', 'build')
@@ -504,9 +510,7 @@ def exercise(fixture, check):
         narrowed_overrides += int(narrow_override)
     # Preserve the existing caller-truth metadata. Source-scope probes are
     # separate diagnostics, not additional hierarchy/reference expectations.
-    queries = fixture.state.execute(
-        "SELECT count(*) FROM pages WHERE check_id=? AND tool IN ('ide_call_hierarchy','ide_find_references')",
-        (check['id'],)).fetchone()[0]
+    queries = caller_query_count(fixture.state, check['id'])
     if not declarations:
         raise UnsupportedHierarchy('call hierarchy check has no independently scheduled declarations')
     actual = native_callers(fixture, check)
