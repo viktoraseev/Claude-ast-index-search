@@ -6,7 +6,7 @@ import tempfile
 import unittest
 from unittest.mock import Mock, patch
 
-from audit import Fixture, InvocationOracle, SCHEMA, Unsupported, declaration_keys, plan, scan_locked, type_keys
+from audit import Fixture, InvocationOracle, SCHEMA, SearchCollectionCap, Unsupported, declaration_keys, plan, scan_locked, type_keys
 from common import ToolError, connect
 
 
@@ -78,6 +78,27 @@ class LiveFixtureTests(unittest.TestCase):
                                          "hasMore": False, "totalCollected": 5000}
         with self.assertRaisesRegex(Unsupported, "collection cap"):
             self.fixture.paginated(check["id"], "ide_search_text", {"query": "e"}, "matches")
+
+    def test_capped_text_search_splits_exact_file_partitions(self):
+        for name in ('A.java', 'B.java'):
+            (self.root / name).touch()
+
+        def search(_, tool, arguments, field):
+            paths = arguments.get('paths', [])
+            if len(paths) != 1:
+                raise SearchCollectionCap('cap')
+            return [{'file': paths[0], 'line': 1}]
+
+        with patch.object(self.fixture, 'paginated', side_effect=search) as pages:
+            items = self.fixture.oracle_text({'id': 'text'}, {'query': 'Probe'})
+            self.assertEqual([request.args[2].get('paths') for request in pages.call_args_list],
+                             [None, ['A.java', 'B.java'], ['A.java'], ['B.java']])
+            self.assertEqual([item['file'] for item in items], ['A.java', 'B.java'])
+
+        with patch.object(self.fixture, 'paginated', side_effect=[
+                SearchCollectionCap('cap'), [{'file': 'Outside.java', 'line': 1}]]):
+            with self.assertRaisesRegex(Unsupported, 'outside its requested files'):
+                self.fixture.oracle_text({'id': 'text'}, {'query': 'Probe'})
 
     def test_reference_usages_response_is_paginated_without_losing_imports(self):
         check = self.state.execute("SELECT * FROM checks LIMIT 1").fetchone()

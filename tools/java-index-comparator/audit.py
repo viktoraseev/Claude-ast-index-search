@@ -15,6 +15,7 @@ from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 import fcntl
 import fnmatch
 from functools import lru_cache
+from itertools import islice
 import json
 import os
 from pathlib import Path
@@ -1019,11 +1020,27 @@ class Fixture:
             if 'paths' in arguments:
                 # A single file still reaching the cap is incomplete evidence.
                 raise
+            def partition(paths):
+                try:
+                    matches = self.paginated(check['id'], 'ide_search_text',
+                                             {**arguments, 'paths': paths}, 'matches')
+                except SearchCollectionCap:
+                    if len(paths) == 1:
+                        raise
+                    middle = len(paths) // 2
+                    yield from partition(paths[:middle])
+                    yield from partition(paths[middle:])
+                    return
+                allowed = set(paths)
+                if any(relative_path(item.get('file', item.get('path')), self.root) not in allowed
+                       for item in matches):
+                    raise Unsupported('MCP text partition returned a match outside its requested files')
+                yield from matches
+
             items = []
-            for path in java_files(self.root):
-                relative = path.relative_to(self.root).as_posix()
-                items.extend(self.paginated(check['id'], 'ide_search_text',
-                                            {**arguments, 'paths': [relative]}, 'matches'))
+            paths = (path.relative_to(self.root).as_posix() for path in java_files(self.root))
+            while group := list(islice(paths, text_snapshot.TextSnapshot.GROUP_FILES)):
+                items.extend(partition(group))
             return items
 
     def text_search_check(self, check: sqlite3.Row):
