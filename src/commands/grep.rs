@@ -866,10 +866,13 @@ fn find_caller_functions(
                         .into_values()
                         .collect(),
                 };
-                let callers =
-                    super::graph::resolved_callers_of_filtered(conn, &targets, limit, |source| {
+                let callers = super::graph::resolved_callers_of_filtered(
+                    conn,
+                    &targets,
+                    limit,
+                    |source| {
                         let path = absolute(&source.path, source.root_path.as_deref());
-                        matches!(source.kind.as_str(), "function" | "property" | "constant")
+                        matches!(source.kind.as_str(), "function" | "property" | "constant" | "class" | "enum")
                             && source.path.ends_with(".java")
                             && selected.contains(path.as_path())
                             // A forced nested root may leave a second indexed
@@ -878,7 +881,8 @@ fn find_caller_functions(
                             && resolver
                                 .scoped_relative_path(&path)
                                 .is_some_and(|relative| relative == source.path)
-                    })?;
+                    },
+                )?;
                 for source in callers {
                     let path = absolute(&source.path, source.root_path.as_deref());
                     sites.push(CallerSite {

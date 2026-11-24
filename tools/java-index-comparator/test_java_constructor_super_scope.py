@@ -1,0 +1,136 @@
+"""Superclass caller scope from the retained constructor mismatch batch."""
+import json
+import subprocess
+import unittest
+from unittest.mock import patch
+
+import call_hierarchy_contracts as contracts
+from common import McpRemoteError
+import test_java_constructor_oracle_scope as scopes
+
+
+class ConstructorSuperScopeTests(unittest.TestCase):
+    setUp = scopes.ConstructorOracleScopeTests.setUp
+    source = scopes.ConstructorOracleScopeTests.source
+    response = scopes.ConstructorOracleScopeTests.response
+    plan = scopes.ConstructorOracleScopeTests.plan
+    check_name = scopes.ConstructorOracleScopeTests.check_name
+
+    def prepare(self, body):
+        (self.root / 'Probe.java').write_text('''package fixture;
+class Item {
+ Item() {}
+}
+''')
+        (self.root / 'Child.java').write_text('''package fixture;
+class Child extends Item {
+%s
+}
+''' % body)
+        compiled = subprocess.run(['javac', '-d', str(self.directory / 'compiled'),
+                                   str(self.root / 'Probe.java'), str(self.root / 'Child.java')],
+                                  capture_output=True, timeout=30)
+        self.assertEqual(compiled.returncode, 0, 'synthetic superclass fixture must compile')
+        self.fixture.cli('rebuild', '--force')
+        self.fixture._call_hierarchy_graph_ready = False
+        self.plan()
+
+        def response(tool, request):
+            if tool == 'ide_call_hierarchy':
+                return {'element': {'file': 'Probe.java', 'line': 3}, 'calls': []}
+            if tool == 'ide_find_references':
+                return {'resolvedSymbol': {'kind': 'constructor', 'name': 'Item',
+                                          'file': 'Probe.java', 'line': 3},
+                        'usages': [], 'totalIsExact': True, 'hasMore': False}
+            self.assertEqual(tool, 'ide_find_definition')
+            if request['symbol'] == 'fixture.Item':
+                return {'file': 'Probe.java', 'line': 2, 'symbolName': 'Item'}
+            self.assertEqual(request['symbol'], 'fixture.Child')
+            raise McpRemoteError('private scope diagnostic', 'not_found', {'private': 'detail'})
+
+        self.oracle.call.side_effect = response
+
+    def test_unsearchable_super_callers_cannot_pass_after_native_edge_loss(self):
+        # Both explicit and compiler-inserted super calls have lexical name
+        # "super", not the constructor name used by the public CLI query.
+        for body, line in [(' Child() { super(); }', 3), (' Child() {}', 3), ('', 2),
+                           (' Child() {}\n Child(int ignored) { this(); }', 3)]:
+            with self.subTest(body=body):
+                self.prepare(body)
+                mismatch = self.check_name('Item')
+                self.assertEqual(mismatch['verdict'], 'fail', mismatch['error'])
+                expected = json.loads(mismatch['expected_json'])
+                self.assertEqual(expected['items'], [])
+                self.assertEqual((expected['queries'], expected['declarations']), (2, 1))
+                self.assertEqual(json.loads(mismatch['diff_json'])['unexpected'],
+                                 [['Child.java', line, 'Child']])
+                # First prove the edge with the real CLI. Then inject its loss:
+                # incomplete MCP scope must not certify that native regression.
+                with patch.object(contracts, 'native_callers', return_value=set()):
+                    lost = self.check_name('Item')
+                self.assertEqual(lost['id'], mismatch['id'])
+                self.assertEqual(lost['verdict'], 'unsupported')
+                self.assertIn('source scope', lost['error'])
+                self.assertNotIn('private scope diagnostic', lost['error'])
+                self.assertEqual(self.state.execute(
+                    'SELECT status FROM coverage WHERE feature=?', (contracts.FEATURE,)).fetchone()[0],
+                    'implemented', 'an unresolved Java caller remains applicable')
+
+    def test_complete_super_references_pass_and_still_detect_native_edge_loss(self):
+        for body, line, column in [(' Child() { super(); }', 3, 12), (' Child() {}', 3, 2), ('', 2, 7)]:
+            with self.subTest(body=body):
+                self.prepare(body)
+                original = self.oracle.call.side_effect
+
+                def response(tool, request):
+                    self.assertNotEqual(tool, 'ide_find_definition', 'complete caller truth needs no scope probe')
+                    result = original(tool, request)
+                    if tool == 'ide_find_references':
+                        result['usages'] = [{'file': 'Child.java', 'line': line,
+                                             'column': column, 'type': 'REFERENCE'}]
+                    return result
+
+                self.oracle.call.side_effect = response
+                result = self.check_name('Item')
+                self.assertEqual(result['verdict'], 'pass', result['error'])
+                self.assertEqual(json.loads(result['expected_json'])['items'], [['Child.java', line, 'Child']])
+                self.assertEqual(json.loads(result['expected_json'])['queries'], 2)
+                with patch.object(contracts, 'native_callers', return_value=set()):
+                    self.assertEqual(self.check_name('Item')['verdict'], 'fail')
+
+    def test_superclass_type_mention_without_delegation_is_not_a_super_call(self):
+        self.prepare(' Child() {}\n Child(int ignored) { this(); }')
+        entries = self.fixture.structure('Child.java')
+        aliases = [entry for entry in entries if entry.get('constructor_type') == 'Item']
+        self.assertEqual([(entry['name'], entry['line']) for entry in aliases], [('super', 3)])
+        self.assertEqual([tuple(row) for row in self.state.execute(
+            "SELECT name,line FROM call_hierarchy_usage_anchors WHERE path='Child.java' "
+            "AND name='Item' ORDER BY line")], [('Item', 2), ('Item', 3)])
+
+    def test_qualified_generic_parent_and_enclosing_instance_keep_super_alias(self):
+        source = self.root / 'Probe.java'
+        source.write_text('''class Outer<T> {
+ class Item { Item() {} }
+}
+class Child extends Outer<String>.Item {
+ Child(Outer<String> outer) { outer.super(); }
+}
+class Base<T> { Base() {} }
+class Generic extends Base<String> { Generic() {} }
+''')
+        compiled = subprocess.run(['javac', '-d', str(self.directory / 'compiled'), str(source)],
+                                  capture_output=True, timeout=30)
+        self.assertEqual(compiled.returncode, 0, 'synthetic qualified superclass fixture must compile')
+        self.fixture.cli('rebuild', '--force')
+        self.fixture.cli('graph', 'build')
+        self.plan()
+        aliases = [entry for entry in self.fixture.structure('Probe.java') if entry.get('constructor_type')]
+        self.assertEqual([(entry['name'], entry['line'], entry['constructor_type']) for entry in aliases],
+                         [('super', 5, 'Item'), ('super', 8, 'Base')])
+        for name, caller in [('Item', 'Child'), ('Base', 'Generic')]:
+            actual = self.fixture.cli('call-tree', name, '--depth', '1', '--in-file', '.java')
+            self.assertEqual([row['name'] for row in actual['items']], [caller])
+
+
+if __name__ == '__main__':
+    unittest.main()

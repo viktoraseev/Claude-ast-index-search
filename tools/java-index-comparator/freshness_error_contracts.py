@@ -268,5 +268,5 @@ def exercise(binary, base):
                     record(f'graph:{profile}:{case}:{fmt}:{suffix}', want, got)
     reset()
     record('source-preservation', SOURCES, {name: (runner.root / name).read_text() for name in SOURCES})
-    record('backup-preservation', backup_hash, file_sha256(backup))
+    record('backup-preservation', True, file_sha256(backup) == backup_hash)
     return {FEATURE: expected}, {FEATURE: actual}

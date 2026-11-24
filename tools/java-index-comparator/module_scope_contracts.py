@@ -165,7 +165,7 @@ def exercise(binary, base):
                                 'count': len(paths), 'ansi': False}, route_contracts.text_observation(text, want))
                         else:
                             record(key + ':' + format, route_contracts.diagram(want, format), text)
-    record('read-only-index', fingerprint, file_sha256(database))
+    record('read-only-index', True, file_sha256(database) == fingerprint)
     # Legacy nonempty module graphs may predate the indexing timestamp. Their
     # readiness must not depend on whether the selected directory has edges.
     # This controlled state check is internal CLI/DB evidence, not source truth.

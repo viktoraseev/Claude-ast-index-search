@@ -3304,29 +3304,25 @@ fn extract_enum_parents(content: &str, enum_node: &tree_sitter::Node) -> Vec<(St
 fn extract_type_from_parent_node(node: &tree_sitter::Node, content: &str) -> Option<String> {
     let mut cursor = node.walk();
     for child in node.children(&mut cursor) {
-        match child.kind() {
-            "type_identifier" => {
-                return Some(node_text(content, &child).to_string());
-            }
-            "generic_type" => {
-                // generic_type -> type_identifier type_arguments
-                if let Some(first) = child.named_child(0) {
-                    if first.kind() == "type_identifier" {
-                        return Some(node_text(content, &first).to_string());
-                    }
-                }
-            }
-            "scoped_type_identifier" => {
-                // Get the last identifier (e.g., com.example.MyClass -> MyClass)
-                let text = node_text(content, &child);
-                if let Some(last) = text.rsplit('.').next() {
-                    return Some(last.to_string());
-                }
-            }
-            _ => {}
+        if let Some(name) = parent_type_name(child, content) {
+            return Some(name);
         }
     }
     None
+}
+
+/// Erase parent type arguments while retaining the terminal declaration name.
+fn parent_type_name(node: tree_sitter::Node, content: &str) -> Option<String> {
+    match node.kind() {
+        "type_identifier" => Some(node_text(content, &node).to_owned()),
+        "generic_type" => parent_type_name(node.named_child(0)?, content),
+        "scoped_type_identifier" => parent_type_name(
+            node.child_by_field_name("name")
+                .or_else(|| node.named_child(node.named_child_count().checked_sub(1)? as u32))?,
+            content,
+        ),
+        _ => None,
+    }
 }
 
 /// Extract types from a type_list (used in super_interfaces, extends_interfaces)
@@ -3346,22 +3342,9 @@ fn extract_type_list(
         for child in children {
             match child.kind() {
                 "type_list" => stack.push(child),
-                "type_identifier" => {
-                    let name = node_text(content, &child);
-                    parents.push((name.to_string(), inherit_kind.to_string()));
-                }
-                "generic_type" => {
-                    if let Some(first) = child.named_child(0) {
-                        if first.kind() == "type_identifier" {
-                            let name = node_text(content, &first);
-                            parents.push((name.to_string(), inherit_kind.to_string()));
-                        }
-                    }
-                }
-                "scoped_type_identifier" => {
-                    let text = node_text(content, &child);
-                    if let Some(last) = text.rsplit('.').next() {
-                        parents.push((last.to_string(), inherit_kind.to_string()));
+                "type_identifier" | "generic_type" | "scoped_type_identifier" => {
+                    if let Some(name) = parent_type_name(child, content) {
+                        parents.push((name, inherit_kind.to_string()));
                     }
                 }
                 _ => {}

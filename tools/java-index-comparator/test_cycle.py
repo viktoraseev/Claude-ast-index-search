@@ -12,6 +12,42 @@ from common import ToolError, connect
 
 
 class CycleTests(unittest.TestCase):
+    def test_repair_snapshot_detects_content_not_old_dirty_files_or_artifacts(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source = root / 'src/fix.rs'
+            source.parent.mkdir()
+            source.write_text('old code')
+            artifacts = root / '.artifacts/diagnostic.txt'
+            artifacts.parent.mkdir()
+            artifacts.write_text('old diagnostics')
+            with patch.object(cycle, 'changed_files', return_value=['src/fix.rs', '.artifacts/diagnostic.txt', 'README.md']):
+                before = cycle.repair_snapshot(root)
+                source.touch()
+                artifacts.write_text('new diagnostics')
+                self.assertEqual(cycle.repair_snapshot(root), before)
+                source.write_text('new code')  # Same length, genuinely new input.
+                self.assertNotEqual(cycle.repair_snapshot(root), before)
+                source.unlink()
+                self.assertIsNone(cycle.repair_snapshot(root)['src/fix.rs'])
+
+    def test_repair_snapshot_does_not_follow_external_symlinks(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            link = root / 'tools/link'
+            link.parent.mkdir()
+            link.symlink_to('/unavailable/external/project')
+            with patch.object(cycle, 'changed_files', return_value=['tools/link']), patch.object(cycle, 'file_sha256') as digest:
+                snapshot = cycle.repair_snapshot(root)
+                digest.assert_not_called()
+                self.assertEqual(snapshot['tools/link'][1], '/unavailable/external/project')
+
+    def test_existing_dirty_repairs_cannot_advance_a_no_op_agent_attempt(self):
+        self.exercise_cycle(no_progress_once=True)
+
+    def test_unfixed_batch_returns_to_agent_before_expensive_full_tests(self):
+        self.exercise_cycle(rejected_batch_once=True)
+
     def test_pr_requires_the_audited_head_and_clean_worktree(self):
         for head, changed in (('different-head', []), ('audited-head', ['src/changed.rs'])):
             with self.subTest(head=head, changed=changed), patch.object(cycle, 'git', return_value=head), patch.object(cycle, 'changed_files', return_value=changed), patch.object(cycle, 'verify_completed_evidence') as verify:
@@ -153,7 +189,7 @@ class CycleTests(unittest.TestCase):
     def test_explicit_pr_creation_overrides_persisted_deferral(self):
         self.exercise_cycle(defer_pr=False, persisted_defer=True)
 
-    def exercise_cycle(self, failed_stage=None, resume=False, defer_pr=False, persisted_defer=False, stale_ready=False):
+    def exercise_cycle(self, failed_stage=None, resume=False, defer_pr=False, persisted_defer=False, stale_ready=False, no_progress_once=False, rejected_batch_once=False):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             arguments = argparse.Namespace(
@@ -163,7 +199,8 @@ class CycleTests(unittest.TestCase):
                 pr_repo="owner/repository",
                 defer_pr=defer_pr,
             )
-            status = {"head": "before", "dirty": False, "failed": False}
+            status = {"head": "before", "dirty": no_progress_once, "failed": False,
+                      "agent_calls": 0, "edits": 0}
             commands = []
             stages = []
 
@@ -184,7 +221,12 @@ class CycleTests(unittest.TestCase):
                 if len(args) >= 3:
                     stages.append(args[2])
                 if command == ["test-agent"]:
+                    status['agent_calls'] += 1
                     status["dirty"] = True
+                    if not no_progress_once or status['agent_calls'] > 1:
+                        status['edits'] += 1
+                    if no_progress_once and status['agent_calls'] > 1:
+                        self.assertIn('Existing dirty files from earlier attempts do not count', kwargs['prompt'])
                     self.assertIn("Evidence SQLite", kwargs["prompt"])
                     if status["failed"]:
                         self.assertIn(failed_stage, kwargs["prompt"])
@@ -201,6 +243,13 @@ class CycleTests(unittest.TestCase):
                 journal.executescript(cycle.SCHEMA)
                 with journal:
                     journal.execute("INSERT INTO configuration VALUES ('defer_pr','true')")
+                journal.close()
+            if no_progress_once:
+                journal = connect(root / 'artifacts/cycle.sqlite')
+                journal.executescript(cycle.SCHEMA)
+                with journal:
+                    journal.execute("INSERT INTO rounds VALUES (1,'agent','before',?,NULL,NULL,1)",
+                                    (cycle.canonical_json(summary),))
                 journal.close()
             if resume:
                 journal = connect(root / "artifacts/cycle.sqlite")
@@ -223,23 +272,40 @@ class CycleTests(unittest.TestCase):
                     raise cycle.StaleEvidence('synthetic changed fingerprint')
                 return {'verified': True}
 
-            scans = [final] if resume else [summary, final]
+            def replay(*args, **kwargs):
+                commands.append(('replay',))
+                status['replay_calls'] = status.get('replay_calls', 0) + 1
+                if rejected_batch_once and status['replay_calls'] == 1:
+                    return {'verified': False, 'counts': {'fail': 1}}
+                return {'verified': True}
+
+            scans = [final] if resume or no_progress_once else [summary, final]
             if stale_ready:
                 scans.append(final)
-            with patch.object(cycle, "git", side_effect=git), patch.object(cycle, "changed_files", side_effect=lambda _: ["src/fix.rs"] if status["dirty"] else []), patch.object(cycle, "logged", side_effect=logged), patch.object(cycle, "replay", return_value={"verified": True}), patch.object(cycle, "seed_summary", return_value=summary), patch.object(cycle, "create_or_find_pr", return_value="https://github.com/owner/repository/pull/1") as create_pr, patch.object(cycle, "assert_ready", side_effect=readiness) as ready, patch.object(cycle, "scan", side_effect=scans) as scan, contextlib.redirect_stdout(io.StringIO()) as output:
+            with patch.object(cycle, "git", side_effect=git), patch.object(cycle, "changed_files", side_effect=lambda _: ["src/fix.rs"] if status["dirty"] else []), patch.object(cycle, "repair_snapshot", side_effect=lambda _: {'src/fix.rs': status['edits']} if status['dirty'] else {}), patch.object(cycle, "logged", side_effect=logged), patch.object(cycle, "replay", side_effect=replay), patch.object(cycle, "seed_summary", return_value=summary), patch.object(cycle, "create_or_find_pr", return_value="https://github.com/owner/repository/pull/1") as create_pr, patch.object(cycle, "assert_ready", side_effect=readiness) as ready, patch.object(cycle, "scan", side_effect=scans) as scan, contextlib.redirect_stdout(io.StringIO()) as output:
                 self.assertEqual(cycle.run(arguments), 0)
             deferred = persisted_defer if defer_pr is None else defer_pr
             self.assertEqual(create_pr.call_count, 0 if deferred else 1)
             if deferred:
                 self.assertIn('"pr_deferred":true', output.getvalue())
-            self.assertEqual(scan.call_count, (1 if resume else 2) + int(stale_ready))
+            self.assertEqual(scan.call_count, (1 if resume or no_progress_once else 2) + int(stale_ready))
             self.assertEqual(ready.call_count, 2 + int(stale_ready))
             self.assertTrue(all(call.args[0].case_limit is None for call in scan.call_args_list))
             self.assertIn(("git", "add", "--", "src/fix.rs"), commands)
             self.assertIn(("git", "push", "origin", "feature"), commands)
             self.assertEqual(sum(command[:4] == ("cargo", "test", "--release", "--workspace") for command in commands),
                              5 if failed_stage == "committed-tests" else 4 if failed_stage == "workspace-tests" else 3)
-            self.assertEqual(commands.count(("test-agent",)), 2 if failed_stage else 1)
+            self.assertEqual(commands.count(("test-agent",)), 2 if failed_stage or no_progress_once or rejected_batch_once else 1)
+            if rejected_batch_once:
+                second_agent = [index for index, command in enumerate(commands) if command == ('test-agent',)][1]
+                first_full_test = next(index for index, command in enumerate(commands) if command[:3] == (cycle.sys.executable, '-m', 'unittest'))
+                self.assertLess(second_agent, first_full_test)
+                self.assertEqual(status['replay_calls'], 3, 'preflight reject, repaired preflight, and post-test verification are all required')
+            if no_progress_once:
+                self.assertIn('"phase":"agent-no-progress"', output.getvalue())
+                second_agent = [index for index, command in enumerate(commands) if command == ('test-agent',)][1]
+                first_build = next(index for index, command in enumerate(commands) if command[:3] == ('cargo', 'build', '--release'))
+                self.assertLess(second_agent, first_build)
             # Production fixture tests must see the repaired binary even when
             # the coding agent ran only targeted/debug tests.
             self.assertEqual(stages[stages.index("tool-tests") - 1], "fixed-build")

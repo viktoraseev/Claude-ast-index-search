@@ -564,6 +564,9 @@ pub fn cmd_api_with_format(
     let mut items: Vec<(String, usize, String)> = vec![];
     if limit > 0 {
         let mut paths = super::project_source_files(root, &["java"])?;
+        // Path ordering compares components, placing Branch/Nested.java before
+        // Branch.java. API pages order the rendered path spelling instead.
+        paths.sort_unstable_by(|a, b| a.as_os_str().cmp(b.as_os_str()));
         paths.dedup();
         for path in paths {
             let path = std::fs::canonicalize(path)?;

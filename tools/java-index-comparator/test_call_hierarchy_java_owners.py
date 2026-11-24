@@ -18,6 +18,33 @@ class JavaCallerOwnerTests(unittest.TestCase):
         self.fixture.evaluate(check)
         return self.state.execute('SELECT * FROM checks WHERE id=?', (check['id'],)).fetchone()
 
+    def test_constructor_declaration_reference_classifies_implicit_super_call(self):
+        (self.root / 'Probe.java').write_text('class Parent {\n Parent() {}\n}\n'
+            'class Probe extends Parent {\n Probe() {}\n Probe(int value) { this(); }\n}\n')
+        self.fixture.text_cli('rebuild', '--force')
+        self.plan()
+        constructor = next(entry for entry in self.fixture.structure('Probe.java')
+                           if entry['kind'] == 'constructor' and entry['line'] == 5)
+        reference_line = 5
+        def response(tool, request):
+            if tool == 'ide_call_hierarchy':
+                return {'element': {'file': 'Probe.java', 'line': 2}, 'calls': []}
+            return {'resolvedSymbol': {'kind': 'constructor', 'name': 'Parent',
+                                      'file': 'Probe.java', 'line': 2},
+                    'usages': [{'file': 'Probe.java', 'line': reference_line, 'column': constructor['column'],
+                                'type': 'REFERENCE'}], 'totalIsExact': True, 'hasMore': False}
+        self.oracle.call.side_effect = response
+        result = self.check_name('Parent')
+        self.assertEqual(result['verdict'], 'pass', result['error'])
+        self.assertEqual(json.loads(result['expected_json'])['items'], [['Probe.java', 5, 'Probe']])
+        from unittest.mock import patch
+        with patch.object(contracts, 'native_callers', return_value=set()):
+            self.assertEqual(self.check_name('Parent')['verdict'], 'fail')
+        # A this()-delegating constructor does not independently call super().
+        # A contradictory declaration reference cannot become empty truth.
+        reference_line = 6
+        self.assertEqual(self.check_name('Parent')['verdict'], 'unsupported')
+
     def test_ordinary_method_field_initializers_and_recursion_supplement_hierarchy(self):
         (self.root / 'Probe.java').write_text('class Probe {\n'
             ' static int leaf(int depth) { return depth == 0 ? 1 : leaf(depth - 1); }\n'

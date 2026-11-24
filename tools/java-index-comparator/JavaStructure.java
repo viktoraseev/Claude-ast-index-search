@@ -128,11 +128,36 @@ public class JavaStructure {
                     String prefix = unit.getPackageName() == null ? "" : unit.getPackageName() + ".";
                     return prefix + String.join(".", owners);
                 }
+                String superConstructorType(ClassTree owner) {
+                    Tree parent = owner.getExtendsClause();
+                    while (parent != null) {
+                        if (parent instanceof ParameterizedTypeTree type) parent = type.getType();
+                        else if (parent instanceof AnnotatedTypeTree type) parent = type.getUnderlyingType();
+                        else break;
+                    }
+                    String name = parent instanceof IdentifierTree identifier ? identifier.getName().toString()
+                        : parent instanceof MemberSelectTree member ? member.getIdentifier().toString() : null;
+                    // A lexical alias schedules a scope probe; it is not a resolved edge.
+                    return name == null ? "" : ",\"constructor_type\":" + quote(name);
+                }
                 @Override public Void visitMethod(MethodTree tree, Void unused) {
                     if (tree.getName().contentEquals("<init>")) {
                         ClassTree owner = (ClassTree) getCurrentPath().getParentPath().getLeaf();
                         String name = owner.getSimpleName().toString();
-                        emit("constructor", name, namePosition(tree, name, "\\s*[({]"), end(tree));
+                        int position = namePosition(tree, name, "\\s*[({]");
+                        emit("constructor", name, position, end(tree));
+                        // javac's parse-only tree omits the implicit super().
+                        // IntelliJ anchors that reference at the constructor name.
+                        boolean delegates = tree.getBody() != null && tree.getBody().getStatements().stream()
+                            .anyMatch(statement -> statement instanceof ExpressionStatementTree expression
+                                && expression.getExpression() instanceof MethodInvocationTree invocation
+                                && (invocation.getMethodSelect() instanceof IdentifierTree identifier
+                                    && List.of("this", "super").contains(identifier.getName().toString())
+                                    || invocation.getMethodSelect() instanceof MemberSelectTree member
+                                    && member.getIdentifier().contentEquals("super")));
+                        if (!delegates && owner.getKind() == Tree.Kind.CLASS)
+                            emit("usage", "super", position, position,
+                                ",\"usage_kind\":\"constructor_call\",\"implicit\":true" + superConstructorType(owner));
                     } else {
                         String name = tree.getName().toString();
                         boolean overrides = tree.getModifiers().getAnnotations().stream()
@@ -196,19 +221,32 @@ public class JavaStructure {
                         : parent != null && parent.getLeaf() instanceof MethodInvocationTree call
                           && call.getMethodSelect() == tree ? "call" : "value";
                     String extra = ",\"usage_kind\":" + quote(syntax);
-                    if (tree instanceof MemberReferenceTree) {
-                        int begin = start(tree);
+                    Tree memberReference = tree instanceof MemberReferenceTree ? tree
+                        : syntax.equals("constructor_reference") ? parent.getLeaf() : null;
+                    if (memberReference != null) {
+                        int begin = start(memberReference);
                         extra += ",\"reference_line\":" + unit.getLineMap().getLineNumber(begin)
                             + ",\"reference_column\":" + (begin - source.lastIndexOf('\n', begin - 1));
                     }
                     emit("usage", name, position, position, extra);
                 }
                 @Override public Void visitMethodInvocation(MethodInvocationTree tree, Void unused) {
-                    if (tree.getMethodSelect() instanceof IdentifierTree identifier
-                        && (identifier.getName().contentEquals("this") || identifier.getName().contentEquals("super"))) {
-                        int position = start(identifier);
-                        emit("usage", identifier.getName().toString(), position, position,
-                            ",\"usage_kind\":\"constructor_call\"");
+                    Tree select = tree.getMethodSelect();
+                    String name = select instanceof IdentifierTree identifier ? identifier.getName().toString()
+                        : select instanceof MemberSelectTree member && member.getIdentifier().contentEquals("super")
+                            ? "super" : "";
+                    if (List.of("this", "super").contains(name)) {
+                        int position = select instanceof IdentifierTree ? start(select) : end(select) - name.length();
+                        String extra = "";
+                        if (name.equals("super")) {
+                            for (TreePath path = getCurrentPath(); path != null; path = path.getParentPath()) {
+                                if (path.getLeaf() instanceof ClassTree owner) {
+                                    extra = superConstructorType(owner);
+                                    break;
+                                }
+                            }
+                        }
+                        emit("usage", name, position, position, ",\"usage_kind\":\"constructor_call\"" + extra);
                     }
                     return super.visitMethodInvocation(tree, unused);
                 }
@@ -247,7 +285,14 @@ public class JavaStructure {
                             case ENUM -> "enum";
                             default -> "class";
                         };
-                        emit(kind, typeName, start(tree) + anchor.start(1), end(tree));
+                        int position = start(tree) + anchor.start(1);
+                        emit(kind, typeName, position, end(tree));
+                        if (tree.getKind() == Tree.Kind.CLASS && tree.getExtendsClause() != null
+                            && tree.getMembers().stream().noneMatch(member -> member instanceof MethodTree method
+                                && method.getName().contentEquals("<init>"))) {
+                            emit("usage", "super", position, position,
+                                ",\"usage_kind\":\"constructor_call\",\"implicit\":true" + superConstructorType(tree));
+                        }
                     }
                     List<Tree> parents = new ArrayList<>(tree.getImplementsClause());
                     if (tree.getExtendsClause() != null) parents.add(tree.getExtendsClause());

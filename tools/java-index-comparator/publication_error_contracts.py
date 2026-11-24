@@ -230,7 +230,7 @@ def exercise(binary, base):
                     reset()
                     with fault(phase):
                         invoke(profile, phase, fmt, suffix)
-    record('backup-preservation', backup_hash, file_sha256(backup))
+    record('backup-preservation', True, file_sha256(backup) == backup_hash)
     record('source-preservation', {**SOURCES, 'Probe.java': replacement},
            {name: (runner.root / name).read_text() for name in SOURCES})
     return {FEATURE: expected}, {FEATURE: actual}

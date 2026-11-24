@@ -5,6 +5,7 @@ foreign files. Applicable targets retain a separate pending source contract;
 the disposable fixture cannot establish equivalence for their resource syntax.
 """
 import hashlib
+import json
 from pathlib import Path
 import re
 import tempfile
@@ -19,9 +20,152 @@ REASON = ('independent source/state: disposable Java Android resource ownership,
           'module filters, unused definitions and rendered limits; not MCP equivalence')
 SCHEMA = '''CREATE TABLE IF NOT EXISTS android_applicability(
     path TEXT PRIMARY KEY, sha256 TEXT NOT NULL, marker INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS android_resource_domain_sources(
+    path TEXT PRIMARY KEY, sha256 TEXT NOT NULL, marker INTEGER NOT NULL
 );'''
 RES_DIRS = {'values', 'layout', 'drawable', 'menu', 'navigation', 'mipmap',
             'anim', 'animator', 'color', 'font', 'interpolator', 'raw', 'transition', 'xml'}
+EMPTY_DOMAIN_SUBJECT = 'target-empty-source-domain'
+EMPTY_DOMAIN_REASON = ('independent full inventory and executed target CLI: empty source resource '
+                       'and Java layout-reference domain; not framework absence; not MCP equivalence; '
+                       'linked build metadata is unresolved, XML-only syntax and foreign parsers '
+                       'are out-of-scope, not passing')
+
+
+def empty_source_domain(state, root=None):
+    """Prove the finite resource input population, not Android framework absence.
+
+    Build metadata can change ownership of resource inputs, but cannot supply
+    source resource files to a read-only indexer that never executes a build.
+    Unread metadata therefore cannot invalidate a proved empty input domain.
+    Resource/manifest links themselves are unresolved inputs and block proof.
+    """
+    metadata = dict(state.execute('SELECT key,value FROM metadata'))
+    if metadata.get('audit_scope') != 'java' or not metadata.get('inventory_sha256'):
+        return None
+    directory_scope = directory_link_scope(state)
+    digest = hashlib.sha256()
+    count = java_files = links = source_bytes = 0
+    source_digest = hashlib.sha256()
+    if root is not None:
+        state.execute('DELETE FROM android_resource_domain_sources')
+    for row in state.execute('SELECT * FROM file_inventory ORDER BY rowid'):
+        digest.update((canonical_json(tuple(row)) + '\n').encode())
+        count += 1
+        path = Path(row['path'])
+        resource, _ = source_traits(path, row['extension'])
+        resource_directory = path.name == 'res' or any(
+            part == 'res' and path.parts[index + 1].split('-')[0] in RES_DIRS
+            for index, part in enumerate(path.parts[:-1]))
+        if resource or path.name == 'AndroidManifest.xml' or (
+                row['kind'] == 'link-directory' and (resource_directory or directory_scope is None)):
+            return None
+        if row['kind'] != 'file':
+            links += 1
+        if row['extension'] == '.java':
+            if row['kind'] != 'file':
+                return None
+            java_files += 1
+            source_bytes += row['size']
+            if java_files > 100000 or source_bytes > 512 * 1024 * 1024 or row['size'] > 4 * 1024 * 1024:
+                return None
+            if root is not None:
+                source = root / path
+                before = source.lstat()
+                if source.is_symlink() or (before.st_size, before.st_mtime_ns) != (row['size'], row['modified']):
+                    raise ToolError('Java resource domain source changed after inventory')
+                with source.open('rb') as stream:
+                    data = stream.read(4 * 1024 * 1024 + 1)
+                fingerprint = hashlib.sha256(data).hexdigest()
+                after = source.lstat()
+                if fingerprint != row['sha256'] or (after.st_size, after.st_mtime_ns) != (row['size'], row['modified']):
+                    raise ToolError('Java resource domain fingerprint changed after inventory')
+                # Keep Java resource references pending even without local
+                # definitions. An unrelated Java type named R is not itself
+                # an Android resource reference. This scan is conservative
+                # about comments/strings and aliases, not a parser oracle.
+                separator = r'(?:\s|/\*[\s\S]*?\*/|//[^\n]*)*'
+                kinds = RES_DIRS | {'string', 'dimen', 'style', 'id', 'attr', 'styleable',
+                                    'integer', 'bool', 'array', 'plurals'}
+                marker = bool(re.search(r'\bandroid\.|\bimport\b[^;]*\bR\b|'
+                                       r'\bR' + separator + r'\.' + separator + r'(?:'
+                                       + '|'.join(sorted(kinds)) + r')\b', data.decode(errors='replace')))
+                state.execute('INSERT INTO android_resource_domain_sources VALUES (?,?,?)',
+                              (row['path'], fingerprint, int(marker)))
+            proof = state.execute('SELECT sha256,marker FROM android_resource_domain_sources WHERE path=?',
+                                  (row['path'],)).fetchone()
+            if proof is None or proof['marker'] != 0 or not row['sha256'] or proof['sha256'] != row['sha256']:
+                return None
+            source_digest.update(canonical_json((row['path'], proof['sha256'], proof['marker'])).encode())
+    if digest.hexdigest() != metadata['inventory_sha256'] or not java_files:
+        return None
+    if state.execute('SELECT count(*) FROM android_resource_domain_sources').fetchone()[0] != java_files:
+        return None
+    return {'contract': 'java-empty-source-resource-domain-v1',
+            'inventory_sha256': metadata['inventory_sha256'], 'files': count,
+            'java_files': java_files, 'unread_links': links,
+            'java_sources_sha256': source_digest.hexdigest(),
+            'directory_scope': directory_scope, 'resource_inputs': 0, 'layout_inputs': 0}
+
+
+def verify_empty_source_domain(state):
+    proof = empty_source_domain(state)
+    recorded = state.execute("SELECT value FROM metadata WHERE key='android_empty_source_domain'").fetchone()
+    try:
+        valid = proof is not None and recorded is not None and json.loads(recorded[0]) == proof
+    except (ValueError, TypeError):
+        valid = False
+    if not valid:
+        raise ToolError('target Java empty resource domain inventory is missing or changed')
+
+
+def empty_domain_samples(feature):
+    return {'empty-query': True, **({'empty-unused': True} if feature == 'resource-usages' else {})}
+
+
+def exercise_empty_source_domain(fixture, feature):
+    verify_empty_source_domain(fixture.state)
+    recorded = fixture.state.execute("SELECT value FROM metadata WHERE key='inventory_sha256'").fetchone()[0]
+    if mobile_contracts.inventory_snapshot(fixture.root) != recorded:
+        raise ToolError('target Java resource domain changed after inventory')
+    from audit import run_command
+    requests = {'empty-query': [feature, '__audit_absent_android__']}
+    if feature == 'resource-usages':
+        requests['empty-unused'] = [feature, '--unused', '--module', '__audit_absent_android__']
+    message = 'XML usages not indexed.' if feature == 'xml-usages' else 'Resources not indexed.'
+    actual = {key: run_command([str(fixture.binary), *arguments], fixture.root, fixture.environment).strip()
+              == message + " Run 'ast-index rebuild' first." for key, arguments in requests.items()}
+    return empty_domain_samples(feature), actual
+
+
+def directory_link_scope(state):
+    """Bind Java's exact-root no-follow scope to every inventoried link.
+
+    Native source/resource/module walks do not follow directory links. Their
+    contents are outside this contract, not absent and not passing coverage.
+    Internal targets are still inventoried at their real in-root paths. File
+    links retain their separate unresolved contract. No link target is read.
+    """
+    metadata = dict(state.execute('SELECT key,value FROM metadata'))
+    if metadata.get('audit_scope') != 'java' or not metadata.get('inventory_sha256'):
+        return None
+    digest = hashlib.sha256()
+    count = 0
+    for row in state.execute("SELECT * FROM file_inventory WHERE kind='link-directory' ORDER BY path"):
+        path = Path(row['path'])
+        if source_traits(path, row['extension'])[1] or path.name in mobile_contracts.JAVA_BUILD_DESCRIPTORS:
+            # The link's own resource/source/manifest spelling is applicable
+            # metadata even though its directory contents are not traversed.
+            return None
+        digest.update((canonical_json(tuple(row)) + '\n').encode())
+        count += 1
+    if not count:
+        return None
+    return {'contract': 'java-exact-root-no-directory-links-v1',
+            'inventory_sha256': metadata['inventory_sha256'],
+            'excluded_directory_links': count, 'links_sha256': digest.hexdigest(),
+            'scope': 'directory-link contents excluded; not absence or passing coverage; file links unresolved'}
 
 
 def source_traits(path, extension):
@@ -36,6 +180,14 @@ def source_traits(path, extension):
 def verify_absence_evidence(state):
     """Read-only proof check; current file contents are bound by inventory SHA."""
     metadata = dict(state.execute('SELECT key,value FROM metadata'))
+    scope = directory_link_scope(state)
+    if scope is not None:
+        try:
+            recorded = json.loads(metadata.get('android_directory_link_scope', 'null'))
+        except ValueError:
+            raise ToolError('Android directory-link scope evidence is invalid') from None
+        if recorded != scope:
+            raise ToolError('Android directory-link scope evidence is missing or changed')
     inventory_digest = hashlib.sha256()
     count = size = 0
     for row in state.execute('SELECT * FROM file_inventory ORDER BY rowid'):
@@ -43,7 +195,9 @@ def verify_absence_evidence(state):
         path = Path(row['path'])
         resource, relevant = source_traits(path, row['extension'])
         if row['kind'] == 'link-directory':
-            raise ToolError('Android absence evidence contains an unfollowed directory link')
+            if scope is None:
+                raise ToolError('Android absence evidence contains an unfollowed directory link')
+            continue
         if not relevant:
             continue
         count += 1
@@ -70,14 +224,20 @@ def applicability(state, root):
     with state:
         state.execute('DELETE FROM android_applicability')
         state.execute("DELETE FROM metadata WHERE key='android_applicability_sha256'")
+        state.execute("DELETE FROM metadata WHERE key='android_directory_link_scope'")
     if not state.execute("SELECT 1 FROM metadata WHERE key='inventory_sha256'").fetchone():
         return 'pending', 'full file-type inventory is required'
-    if state.execute("SELECT 1 FROM file_inventory WHERE kind='link-directory' LIMIT 1").fetchone():
+    scope = directory_link_scope(state)
+    if scope is None and state.execute("SELECT 1 FROM file_inventory WHERE kind='link-directory' LIMIT 1").fetchone():
         return 'pending', 'unfollowed directory links prevent Android absence evidence'
     digest = hashlib.sha256()
     count = size = markers = 0
     with state:
+        if scope is not None:
+            state.execute("INSERT INTO metadata VALUES ('android_directory_link_scope',?)", (canonical_json(scope),))
         for row in state.execute('SELECT * FROM file_inventory ORDER BY path'):
+            if row['kind'] == 'link-directory' and scope is not None:
+                continue
             path = Path(row['path'])
             resource, relevant = source_traits(path, row['extension'])
             if not relevant:
@@ -117,7 +277,10 @@ def applicability(state, root):
                       (digest.hexdigest(),))
     if markers:
         return 'pending', 'Android markers are present; target resource syntax/ownership oracle remains unresolved'
-    return 'inapplicable', 'independent full inventory and bounded framework scan: no Android resources, manifests or source/build markers; empty CLI checked separately'
+    reason = 'independent full inventory and bounded framework scan: no Android resources, manifests or source/build markers; empty CLI checked separately'
+    if scope is not None and scope['excluded_directory_links']:
+        reason += '; recorded Java exact-root scope excludes directory-link contents, not passing coverage'
+    return 'inapplicable', reason
 
 
 def plan_android(state, root):
@@ -127,13 +290,24 @@ def plan_android(state, root):
         mobile_contracts.inventory(state, root)
     status, reason = applicability(state, root)
     with state:
+        empty_domain = empty_source_domain(state, root) if status == 'pending' else None
+        state.execute("DELETE FROM metadata WHERE key='android_empty_source_domain'")
+        if empty_domain is not None:
+            state.execute("INSERT INTO metadata VALUES ('android_empty_source_domain',?)",
+                          (canonical_json(empty_domain),))
         for feature in sorted(FEATURES):
             state.execute('INSERT OR REPLACE INTO coverage VALUES (?,?,?)', (feature, 'implemented', REASON))
             subject = 'disposable-java-android'
             state.execute('INSERT OR IGNORE INTO checks(id,feature,subject) VALUES (?,?,?)',
                           (stable_id({'feature': feature, 'subject': subject}), feature, subject))
             target = feature + ':target'
-            state.execute('INSERT OR REPLACE INTO coverage VALUES (?,?,?)', (target, status, reason))
+            state.execute('INSERT OR REPLACE INTO coverage VALUES (?,?,?)',
+                          (target, 'implemented' if empty_domain is not None else status,
+                           EMPTY_DOMAIN_REASON if empty_domain is not None else reason))
+            if empty_domain is not None:
+                state.execute('INSERT OR IGNORE INTO checks(id,feature,subject) VALUES (?,?,?)',
+                              (stable_id({'feature': feature, 'subject': EMPTY_DOMAIN_SUBJECT}),
+                               feature, EMPTY_DOMAIN_SUBJECT))
             if status == 'inapplicable':
                 state.execute('INSERT OR IGNORE INTO checks(id,feature,subject) VALUES (?,?,?)',
                               (stable_id({'feature': feature, 'subject': 'target-absence'}), feature, 'target-absence'))

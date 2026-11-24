@@ -189,8 +189,20 @@ def readiness(state, bindings):
             want = {'items': expected['items']}
             if row['feature'] == callers.FEATURE:
                 declarations = state.execute('SELECT count(*) FROM call_hierarchy_anchors WHERE name=?', (row['subject'],)).fetchone()[0]
-                queries = state.execute('SELECT count(*) FROM oracle_pages WHERE check_id=?', (row['id'],)).fetchone()[0]
+                # Full-name scope probes are diagnostic dependencies, not
+                # additional caller truth. Match the direct fixture's count
+                # while retaining and checking their separate scope ledger.
+                queries = state.execute("SELECT count(*) FROM pages WHERE check_id=? "
+                                        "AND tool IN ('ide_call_hierarchy','ide_find_references')",
+                                        (row['id'],)).fetchone()[0]
                 if not declarations or expected.get('declarations') != declarations or not queries or expected.get('queries') != queries:
+                    raise ValueError()
+                if state.execute("SELECT 1 FROM call_hierarchy_source_scopes WHERE check_id=? "
+                                 "AND status!='confirmed' LIMIT 1", (row['id'],)).fetchone():
+                    raise ValueError()
+                if state.execute("SELECT 1 FROM pages WHERE check_id=? AND tool NOT IN "
+                                 "('ide_call_hierarchy','ide_find_references','ide_find_definition') LIMIT 1",
+                                 (row['id'],)).fetchone():
                     raise ValueError()
             else:
                 if not isinstance(expected.get('branches'), list) or not isinstance(expected.get('dependencies'), list) \

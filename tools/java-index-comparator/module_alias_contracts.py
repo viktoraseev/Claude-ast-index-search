@@ -194,7 +194,7 @@ def exercise(binary, base):
                                           '--to', live, acceptable=(0, 1))
             record(ERRORS, 'route-endpoints:' + app + ':' + fmt,
                    {'code': 1, 'stdout': ''}, {'code': code, 'stdout': output})
-    record(SCOPE, 'queries-read-only', fingerprint, file_sha256(directory / 'index.sqlite'))
+    record(SCOPE, 'queries-read-only', True, file_sha256(directory / 'index.sqlite') == fingerprint)
     # Registration removal changes alias cardinality, not exact-name rules.
     runner.json('subtree', 'remove', 'other')
     sample('two-owners', [], ':scope_:app', ':scope_:live', 'project', ambiguous=True)

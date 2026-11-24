@@ -651,6 +651,9 @@ struct SymNode {
 struct Resolution {
     confidence: Confidence,
     targets: Vec<u32>,
+    /// A creation can resolve its class while retaining uncertain overloads.
+    /// Keep these separate so the class edge does not inherit their ambiguity.
+    alternatives: Vec<u32>,
 }
 
 impl Resolution {
@@ -658,6 +661,7 @@ impl Resolution {
         Resolution {
             confidence,
             targets,
+            alternatives: Vec::new(),
         }
     }
 }
@@ -2225,6 +2229,26 @@ impl Builder {
         let parameters =
             self.java_invocation_classes(parameter_owner, parameter, parameter_position);
         let ([input_class], [parameter_class]) = (inputs.as_slice(), parameters.as_slice()) else {
+            // A project declaration cannot be a subtype of a final JDK scalar.
+            // Keep interfaces and extensible library classes unresolved.
+            if inputs.len() == 1
+                && parameter_jdk.as_deref().is_some_and(|ty| {
+                    matches!(
+                        ty,
+                        "java::lang::String"
+                            | "java::lang::Boolean"
+                            | "java::lang::Byte"
+                            | "java::lang::Short"
+                            | "java::lang::Character"
+                            | "java::lang::Integer"
+                            | "java::lang::Long"
+                            | "java::lang::Float"
+                            | "java::lang::Double"
+                    )
+                })
+            {
+                return Some(false);
+            }
             // Final library scalars cannot extend/implement a project declaration.
             if input_jdk
                 .as_deref()
@@ -2990,6 +3014,20 @@ impl Builder {
         else {
             return;
         };
+        self.java_narrow_targets_for_arguments(source, name, line, targets, arguments);
+    }
+
+    fn java_narrow_targets_for_arguments(
+        &self,
+        source: u32,
+        name: &str,
+        line: i64,
+        targets: &mut Vec<u32>,
+        arguments: &[Option<InvocationArgument>],
+    ) {
+        if targets.len() < 2 {
+            return;
+        }
         let Some(phase) = (0..3).find(|&phase| {
             targets.iter().any(|&target| {
                 self.java_invocation_applicability(source, target, name, line, arguments, phase)
@@ -3848,6 +3886,90 @@ impl Builder {
                     })
             })
             .collect()
+    }
+
+    /// Constructors belong to their declaring class and may instantiate their
+    /// own overload. Ordinary inherited-member lookup excludes that self edge.
+    fn java_constructors(&self, source: u32, class: u32, arguments: Option<usize>) -> Vec<u32> {
+        let owner = &self.syms[class as usize];
+        let key = format!("{}::{}", owner.qual, owner.name);
+        self.by_qual
+            .get(&key)
+            .into_iter()
+            .flatten()
+            .copied()
+            .filter(|&target| {
+                let symbol = &self.syms[target as usize];
+                symbol.kind == "function"
+                    && symbol.container == Some(class)
+                    && self.visible_from(self.syms[source as usize].file, target)
+                    && self.files[symbol.file as usize]
+                        .java
+                        .as_ref()
+                        .is_some_and(|java| {
+                            java.is_constructor(&symbol.name, symbol.line, symbol.java_site)
+                                && arguments.is_none_or(|count| {
+                                    java.accepts_arguments_at(
+                                        &symbol.name,
+                                        symbol.line,
+                                        symbol.java_callable_ordinal,
+                                        count,
+                                    )
+                                })
+                        })
+            })
+            .collect()
+    }
+
+    /// Prove an explicit record overload when the old literal-only guard
+    /// cannot classify an argument, retaining the implicit canonical competitor.
+    fn java_record_overload_proven(&self, source: u32, target: u32, name: &str, line: i64) -> bool {
+        let owner = &self.syms[source as usize];
+        let Some(inputs) = self.files[owner.file as usize]
+            .java
+            .as_ref()
+            .and_then(|java| {
+                java.invocation_arguments(&owner.name, owner.line, owner.java_site, line, name)
+            })
+        else {
+            return false;
+        };
+        self.java_record_overload_for_arguments(source, target, name, line, inputs)
+    }
+
+    fn java_record_overload_for_arguments(
+        &self,
+        source: u32,
+        target: u32,
+        name: &str,
+        line: i64,
+        inputs: &[Option<InvocationArgument>],
+    ) -> bool {
+        let symbol = &self.syms[target as usize];
+        let Some(java) = &self.files[symbol.file as usize].java else {
+            return false;
+        };
+        let Some(canonical) = java.canonical_parameters(symbol.java_site) else {
+            return false;
+        };
+        if canonical.len() != inputs.len() {
+            return false;
+        }
+        (0..3).any(|phase| {
+            self.java_invocation_applicability(source, target, name, line, inputs, phase)
+                == Some(true)
+                && inputs.iter().zip(canonical).any(|(input, parameter)| {
+                    input.as_ref().and_then(|input| {
+                        let (context, ty) = self.java_invocation_argument(source, input)?;
+                        self.java_invocation_conversion_at(
+                            (context, &ty, None),
+                            (target, parameter, symbol.java_site),
+                            phase > 0,
+                            0,
+                        )
+                    }) == Some(false)
+                })
+        })
     }
 
     fn java_receiver_classes(
@@ -6360,6 +6482,44 @@ impl Builder {
         .then_some(inputs)
     }
 
+    /// Constructor references consume SAM inputs without an instance receiver.
+    fn java_constructor_reference_inputs(
+        &self,
+        source: u32,
+        context: &JavaReceiver,
+    ) -> Option<Vec<Option<InvocationArgument>>> {
+        let count = self.java_functional_arity(source, context)?;
+        let path = match context {
+            JavaReceiver::Type(path) | JavaReceiver::Parameterized { path, .. } => path,
+            _ => return None,
+        };
+        let primitive = match path.rsplit("::").next()? {
+            "IntFunction" | "IntConsumer" | "IntPredicate" | "IntUnaryOperator"
+            | "IntBinaryOperator" => Some("int"),
+            "LongFunction" | "LongConsumer" | "LongPredicate" | "LongUnaryOperator"
+            | "LongBinaryOperator" => Some("long"),
+            "DoubleFunction"
+            | "DoubleConsumer"
+            | "DoublePredicate"
+            | "DoubleUnaryOperator"
+            | "DoubleBinaryOperator" => Some("double"),
+            _ => None,
+        };
+        Some(
+            (0..count)
+                .map(|index| {
+                    primitive
+                        .map(|ty| InvocationArgument::Type(ty.to_owned()))
+                        .or_else(|| {
+                            Self::java_functional_input(context, index)
+                                .cloned()
+                                .map(InvocationArgument::Value)
+                        })
+                })
+                .collect(),
+        )
+    }
+
     fn resolve_reference(
         &self,
         file: u32,
@@ -6369,6 +6529,101 @@ impl Builder {
         context: Option<&str>,
     ) -> Result<Resolution, DropReason> {
         let node = &self.files[file as usize];
+        let owner = &self.syms[source as usize];
+        if let Some(variants) = node
+            .java
+            .as_ref()
+            .and_then(|java| {
+                java.constructor_variants(&owner.name, owner.line, owner.java_site, line, name)
+            })
+            .filter(|variants| {
+                variants.len() > 1
+                    || variants
+                        .iter()
+                        .any(|variant| variant.reference_context.is_some())
+            })
+        {
+            let mut resolved = Resolution::new(Confidence::Scoped, Vec::new());
+            for variant in variants {
+                let reference_inputs = variant
+                    .reference_context
+                    .as_ref()
+                    .and_then(|context| self.java_constructor_reference_inputs(source, context));
+                let inputs = variant.inputs.as_ref().or(reference_inputs.as_ref());
+                let reference_types = reference_inputs.as_ref().map(|inputs| {
+                    inputs
+                        .iter()
+                        .map(|input| {
+                            input.as_ref().and_then(|input| {
+                                self.java_invocation_argument(source, input)
+                                    .map(|(_, ty)| ty)
+                            })
+                        })
+                        .collect::<Vec<_>>()
+                });
+                let classes = self.resolve_java_type_at(
+                    source,
+                    self.namespace_of(source),
+                    &variant.call.receiver,
+                    None,
+                    Some(line),
+                );
+                let [class] = classes.as_slice() else {
+                    continue;
+                };
+                resolved.targets.push(*class);
+                let mut constructors = self.java_constructors(
+                    source,
+                    *class,
+                    inputs.map(Vec::len).or(variant.call.arguments),
+                );
+                constructors.retain(|&target| {
+                    let symbol = &self.syms[target as usize];
+                    let java = self.files[symbol.file as usize].java.as_ref().unwrap();
+                    (java.accepts_creation_types(
+                        (&symbol.name, symbol.line, symbol.java_callable_ordinal),
+                        variant
+                            .creation_types
+                            .as_deref()
+                            .or(reference_types.as_deref()),
+                    ) || inputs.is_some_and(|inputs| {
+                        self.java_record_overload_for_arguments(source, target, name, line, inputs)
+                    })) && inputs.is_none_or(|inputs| {
+                        (0..3).any(|phase| {
+                            self.java_invocation_applicability(
+                                source, target, name, line, inputs, phase,
+                            ) != Some(false)
+                        })
+                    })
+                });
+                if let Some(inputs) = inputs {
+                    self.java_narrow_targets_for_arguments(
+                        source,
+                        name,
+                        line,
+                        &mut constructors,
+                        inputs,
+                    );
+                }
+                if constructors.len() == 1 {
+                    resolved.targets.extend(constructors);
+                } else {
+                    resolved.alternatives.extend(constructors);
+                }
+            }
+            resolved.targets.sort_unstable();
+            resolved.targets.dedup();
+            resolved.alternatives.sort_unstable();
+            resolved.alternatives.dedup();
+            resolved
+                .alternatives
+                .retain(|target| !resolved.targets.contains(target));
+            return if resolved.targets.is_empty() {
+                Err(DropReason::ReceiverUnresolved)
+            } else {
+                Ok(resolved)
+            };
+        }
         if let Some(Some(call)) = node
             .java
             .as_ref()
@@ -6396,14 +6651,7 @@ impl Builder {
                 .collect();
             let targets: Vec<_> = classes
                 .iter()
-                .flat_map(|class| {
-                    self.java_receiver_members(
-                        source,
-                        &[*class],
-                        &self.syms[*class as usize].name,
-                        call.arguments,
-                    )
-                })
+                .flat_map(|class| self.java_constructors(source, *class, call.arguments))
                 .filter(|&target| {
                     let symbol = &self.syms[target as usize];
                     self.files[symbol.file as usize]
@@ -6434,12 +6682,7 @@ impl Builder {
             if let [class] = classes.as_slice() {
                 let mut types = classes.clone();
                 let mut constructors: Vec<_> = self
-                    .java_receiver_members(
-                        source,
-                        &[*class],
-                        &self.syms[*class as usize].name,
-                        call.arguments,
-                    )
+                    .java_constructors(source, *class, call.arguments)
                     .into_iter()
                     .filter(|&target| {
                         let symbol = &self.syms[target as usize];
@@ -6469,28 +6712,34 @@ impl Builder {
                                             }
                                             true
                                         }));
-                                    compatible && java.accepts_creation(
+                                    compatible && (java.accepts_creation(
                                         (&symbol.name, symbol.line, symbol.java_callable_ordinal),
                                         call_java,
                                         &owner.name,
                                         owner.line,
                                         owner.java_site,
                                         line,
-                                    )
+                                    ) || self.java_record_overload_proven(source, target, name, line))
                                 })
                             })
                     })
+                    .filter(|&target| self.java_invocation_compatible(source, target, name, line))
                     .collect();
                 self.java_narrow_invocation_targets(source, name, line, &mut constructors);
-                if constructors.len() == 1 {
+                let alternatives = if constructors.len() > 1 {
+                    constructors
+                } else {
                     types.extend(constructors);
-                }
+                    Vec::new()
+                };
                 types.sort_unstable();
                 types.dedup();
                 // A creation uses both its class and its selected constructor.
                 // These are two deterministic dependencies, not overload ambiguity.
                 if !types.is_empty() {
-                    return Ok(Resolution::new(Confidence::Scoped, types));
+                    let mut resolution = Resolution::new(Confidence::Scoped, types);
+                    resolution.alternatives = alternatives;
+                    return Ok(resolution);
                 }
             }
         }
@@ -6996,7 +7245,7 @@ impl Builder {
                 .filter_map(|owner| {
                     let mut candidates = file.symbols.iter().copied().filter(|&candidate| {
                         let symbol = &self.syms[candidate as usize];
-                        symbol.kind == "function"
+                        symbol.kind == owner.kind
                             && symbol.name == owner.name
                             && symbol.line == owner.line
                             && symbol.java_callable_ordinal == owner.ordinal
@@ -7221,6 +7470,7 @@ fn resolve_file(
                             resolution
                                 .targets
                                 .retain(|&target| builder.syms[target as usize].kind != "function");
+                            resolution.alternatives.clear();
                         }
                     }
                     let recursive_java_call = owner.kind == "function"
@@ -7228,10 +7478,30 @@ fn resolve_file(
                         && file_node.java.as_ref().is_some_and(|java| {
                             java.recursive_arguments(&owner.name, owner.line, owner.java_site, line)
                                 .is_some()
+                                || java
+                                    .constructor_call(
+                                        &owner.name,
+                                        owner.line,
+                                        owner.java_site,
+                                        line,
+                                        &name,
+                                    )
+                                    .and_then(|call| call.as_ref())
+                                    .is_some_and(|call| {
+                                        !matches!(call.receiver.as_str(), "this" | "super")
+                                    })
                         });
                     resolution
                         .targets
                         .retain(|&t| t != source || recursive_java_call);
+                    resolution
+                        .alternatives
+                        .retain(|&t| t != source || recursive_java_call);
+                    if resolution.alternatives.len() > AMBIGUITY_CAP {
+                        // Bound uncertain overloads without losing the resolved
+                        // class dependency carried by this same occurrence.
+                        resolution.alternatives.clear();
+                    }
                     if resolution.targets.is_empty() {
                         Err(DropReason::SelfReference)
                     } else if !resolution.confidence.is_resolved()
@@ -7252,24 +7522,29 @@ fn resolve_file(
                     {
                         out.column_references += 1;
                     }
-                    let candidates = if resolution.confidence.is_resolved() {
-                        1
-                    } else {
-                        resolution.targets.len() as u32
-                    };
-                    for target in resolution.targets {
-                        let entry = out.edges.entry((source, target)).or_insert(EdgeAcc {
-                            confidence: resolution.confidence,
-                            candidates,
-                            refs: 0,
-                            line,
-                        });
-                        if resolution.confidence < entry.confidence {
-                            entry.confidence = resolution.confidence;
-                            entry.candidates = candidates;
+                    for (confidence, targets) in [
+                        (resolution.confidence, resolution.targets),
+                        (Confidence::Ambiguous, resolution.alternatives),
+                    ] {
+                        let candidates = if confidence.is_resolved() {
+                            1
+                        } else {
+                            targets.len() as u32
+                        };
+                        for target in targets {
+                            let entry = out.edges.entry((source, target)).or_insert(EdgeAcc {
+                                confidence,
+                                candidates,
+                                refs: 0,
+                                line,
+                            });
+                            if confidence < entry.confidence {
+                                entry.confidence = confidence;
+                                entry.candidates = candidates;
+                            }
+                            entry.refs += 1;
+                            entry.line = entry.line.min(line);
                         }
-                        entry.refs += 1;
-                        entry.line = entry.line.min(line);
                     }
                 }
             }

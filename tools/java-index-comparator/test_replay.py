@@ -1,3 +1,4 @@
+from contextlib import closing
 import os
 from pathlib import Path
 import tempfile
@@ -121,6 +122,29 @@ class ReplayTests(unittest.TestCase):
             result = replay(self.evidence, self.root, self.binary, output)
             self.assertTrue(result["verified"])
             self.assertEqual(result["counts"], {"pass": 1})
+
+    def test_legacy_full_name_symbol_replay_uses_the_captured_request(self):
+        arguments = {key: value for key, value in self.arguments.items() if key != 'matchMode'}
+        arguments['query'] = 'Example'
+        item = {'name': 'Example', 'file': 'A.java', 'line': 1, 'kind': 'class'}
+        symbols = [item, {**item, 'name': 'ExampleHelper'}]
+        with self.source:
+            self.source.execute('DROP VIEW pages')
+            self.source.execute('CREATE TABLE pages(check_id, page, request_json, response_json)')
+            self.source.execute("UPDATE checks SET feature='symbol', subject='Example', expected_json=?",
+                                (canonical_json(symbols),))
+            self.source.execute("INSERT INTO pages VALUES ('case', 0, ?, ?)", (
+                canonical_json(arguments), canonical_json({'symbols': symbols})))
+
+        with patch('replay.build_ast_index'), patch('audit.Fixture.cli', return_value={'items': []}) as cli:
+            result = replay(self.evidence, self.root, self.binary, self.directory / 'replays')
+
+        self.assertEqual(result['counts'], {'fail': 1})
+        self.assertEqual(result['oracle_expectation_conflicts'], 0)
+        cli.assert_called_once_with('symbol', 'Example', '--limit', '1000000')
+        with closing(connect(Path(result['verification']), read_only=True)) as verification:
+            diff = verification.execute("SELECT diff_json FROM checks WHERE id='case'").fetchone()[0]
+        self.assertNotIn('ExampleHelper', diff)
 
     def test_replay_preserves_the_captured_java_scope(self):
         with self.source:

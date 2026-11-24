@@ -1,12 +1,31 @@
+from argparse import Namespace
 import json
 from collections import Counter
 from pathlib import Path
 import tempfile
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
-from audit import Fixture, InvocationOracle, SCHEMA, Unsupported, declaration_keys, plan, type_keys
-from common import connect
+from audit import Fixture, InvocationOracle, SCHEMA, Unsupported, declaration_keys, plan, scan_locked, type_keys
+from common import ToolError, connect
+
+
+class ScanPreflightTests(unittest.TestCase):
+    def test_missing_mcp_configuration_stops_before_source_inventory(self):
+        with tempfile.TemporaryDirectory() as directory:
+            workspace = Path(directory)
+            project = workspace / 'project'
+            project.mkdir()
+            binary = workspace / 'ast-index'
+            binary.touch()
+            arguments = Namespace(project_root=project, ast_index=binary,
+                                  output_dir=workspace / 'artifacts',
+                                  mcp_url=None, mcp_name='intellij-index')
+            with patch('audit.discover_mcp_url', side_effect=ToolError('missing MCP')), \
+                    patch('audit.source_snapshot') as snapshot:
+                with self.assertRaisesRegex(ToolError, 'missing MCP'):
+                    scan_locked(arguments)
+                snapshot.assert_not_called()
 
 
 class LiveFixtureTests(unittest.TestCase):

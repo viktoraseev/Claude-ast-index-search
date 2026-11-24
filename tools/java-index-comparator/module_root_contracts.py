@@ -159,7 +159,7 @@ def exercise(binary, base):
                [runner.path(r['path']) for r in rows])
     finally:
         moved.rename(live)
-    record('queries-read-only', fingerprint, file_sha256(database))
+    record('queries-read-only', True, file_sha256(database) == fingerprint)
     # Modules-only refresh must retain root ownership and local Maven edges.
     runner.command('rebuild', '--type', 'modules')
     for label, flags, selected_owners in scopes:

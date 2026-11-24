@@ -120,6 +120,35 @@ def child_command(arguments, target):
     return command
 
 
+def target_order(repository, targets, head):
+    """Resume the owner of unfinished dirty repairs before older target proofs."""
+    ordered = list(enumerate(targets, 1))
+    if not cycle.changed_files(repository):
+        return ordered
+    active = []
+    for ordinal, target in ordered:
+        root, output = target
+        journal = output / 'cycle.sqlite'
+        if not journal.exists():
+            continue
+        state = connect(journal, read_only=True)
+        try:
+            row = state.execute('SELECT phase,base_head FROM rounds ORDER BY id DESC LIMIT 1').fetchone()
+            if not row or row['phase'] == 'done':
+                continue
+            identity = state.execute("SELECT value FROM configuration WHERE key='identity'").fetchone()
+            expected = {'root': str(root), 'repository': str(repository),
+                        'branch': cycle.git(repository, 'branch', '--show-current')}
+            if not identity or json.loads(identity[0]) != expected or row['base_head'] != head:
+                raise ToolError('unfinished dirty checkpoint belongs to another target or HEAD')
+            active.append((ordinal, target))
+        finally:
+            state.close()
+    if len(active) > 1:
+        raise ToolError('several unfinished checkpoints cannot own one dirty worktree')
+    return active + [item for item in ordered if item not in active]
+
+
 def run(arguments):
     repository = Path(__file__).resolve().parents[2]
     boundary = (repository / '.artifacts').resolve()
@@ -160,7 +189,7 @@ def run(arguments):
         while True:
             head = cycle.git(repository, 'rev-parse', 'HEAD')
             refreshed = False
-            for ordinal, target in enumerate(targets, 1):
+            for ordinal, target in target_order(repository, targets, head):
                 wait_for_child(target[1], ordinal)
                 if cycle.git(repository, 'rev-parse', 'HEAD') != head:
                     refreshed = True

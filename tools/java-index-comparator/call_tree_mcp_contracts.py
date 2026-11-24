@@ -81,8 +81,12 @@ def expectations(fixture, check):
         exact = fixture.state.execute('SELECT * FROM call_hierarchy_anchors '
                                       'WHERE path=? AND line=? AND name=? LIMIT 2',
                                       caller).fetchall()
+        # Direct reference proofs also retain named class initializer and
+        # implicit-default-super owners. They have no callable token to expand;
+        # a same-name method elsewhere must not supply a second-level branch.
         terminals = [entry for entry in fixture.structure(path)
-                     if entry['kind'] in {'property', 'constant'}
+                     if (entry['kind'] in {'property', 'constant'}
+                         or not exact and entry['kind'] in {'class', 'enum'})
                      and entry['line'] == line and entry['name'] == name]
         if exact and terminals:
             raise ScopeUnsupported('same-line callable and initializer owner identities collide')

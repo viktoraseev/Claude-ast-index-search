@@ -67,6 +67,27 @@ def changed_files(repository: Path) -> list[str]:
     return paths
 
 
+def repair_snapshot(repository: Path) -> dict[str, tuple[int, str] | None]:
+    """Hash current repair inputs, not the pre-existing dirty-worktree flag.
+
+    Artifacts and documentation alone cannot advance a coding attempt. Stream
+    file hashes and do not follow symlinks into a target or external filesystem.
+    """
+    snapshot = {}
+    for name in changed_files(repository):
+        if not name.startswith(("src/", "tests/", "tools/", "crates/")) and name not in {"Cargo.toml", "Cargo.lock"}:
+            continue
+        path = repository / name
+        try:
+            mode = path.lstat().st_mode
+        except FileNotFoundError:
+            snapshot[name] = None
+            continue
+        value = os.readlink(path) if path.is_symlink() else file_sha256(path)
+        snapshot[name] = (mode, value)
+    return snapshot
+
+
 def logged(command: list[str], repository: Path, directory: Path, name: str,
            *, prompt: str | None = None, timeout: float | None = None,
            acceptable_exit_codes: tuple[int, ...] = (0,)) -> None:
@@ -130,6 +151,7 @@ def agent_prompt(summary: dict, root: Path) -> str:
     problems = any(summary.get('counts', {}).get(kind, 0)
                    for kind in ('fail', 'unsupported', 'error'))
     failed_verification = summary.get('verification', {}).get('verified') is False
+    no_progress = summary.get('agent_progress', {}).get('changed') is False
     if problems or failed_verification:
         priority = "Round priority: repair the recorded problem batch or failed verification first."
     else:
@@ -162,6 +184,13 @@ passing fixtures is forbidden. Finish the chosen family's listed gaps together,
 and report the concrete remaining items if it cannot yet be closed.
 Do not mark a parent implemented by relabeling or dropping uncertain behaviours;
 require executed evidence for its acceptance checklist and preserve every existing case ID."""
+    if no_progress:
+        priority += """
+The previous coding attempt changed no production, adapter or test inputs.
+Existing dirty files from earlier attempts do not count as new progress.
+Private diagnostics or a report alone cannot advance to verification. Add a
+reproducing regression test and repair the recorded Java failure; preserve the
+existing batch, oracle truth and earlier fixes. Do not merely rerun passing tests."""
     return f"""Read AGENTS.md and repository contributor rules. This is one round of an
 automated differential repair, not permission to redefine the goal.
 Scope is JAVA ONLY, including shared ast-index functionality on Java sources.
@@ -409,12 +438,17 @@ def run(arguments: argparse.Namespace) -> int:
                     elif phase == "agent":
                         summary = {**json.loads(row["summary_json"]), "round_logs": str(directory),
                                    "oracle": {"mcp_url": arguments.mcp_url, "mcp_name": arguments.mcp_name}}
+                        before = repair_snapshot(repository)
                         logged(agent_command, repository, directory, "agent", prompt=agent_prompt(summary, root), timeout=arguments.agent_timeout)
                         if git(repository, "rev-parse", "HEAD") != row["base_head"]:
                             raise ToolError("HEAD changed during agent work; review before continuing")
-                        if not changed_files(repository):
-                            raise ToolError("agent made no code changes; the incomplete audit cannot count as success")
-                        set_phase(state, round_id, "verify")
+                        changed = repair_snapshot(repository) != before
+                        summary['agent_progress'] = {'changed': changed}
+                        if not changed:
+                            set_phase(state, round_id, "agent", summary_json=canonical_json(summary))
+                            print(canonical_json({'round': round_id, 'phase': 'agent-no-progress'}), flush=True)
+                            continue
+                        set_phase(state, round_id, "verify", summary_json=canonical_json(summary))
                         reload_driver(completed)
                     elif phase == "verify":
                         summary = json.loads(row["summary_json"])
@@ -427,6 +461,16 @@ def run(arguments: argparse.Namespace) -> int:
                                 summary['verification'] = additional
                                 set_phase(state, round_id, 'agent', summary_json=canonical_json(summary))
                                 continue
+                            # Reject an unresolved recorded batch before costly
+                            # full tests. The post-test replay below still binds
+                            # acceptance to the executable/adapters after tests.
+                            if summary["counts"].get("fail") or summary["counts"].get("unsupported"):
+                                preflight = replay(Path(summary["evidence"]), root, repository / "target/release/ast-index", directory / "batch-verification", mcp_url=arguments.mcp_url or discover_mcp_url(arguments.mcp_name),
+                                                   oracle_evidence=Path(summary['verification']['verification']) if summary.get('verification', {}).get('verification') else None)
+                                if not preflight["verified"]:
+                                    summary['verification'] = preflight
+                                    set_phase(state, round_id, 'agent', summary_json=canonical_json(summary))
+                                    continue
                             # Fixture tests invoke the production release CLI;
                             # never test new adapters against a stale executable.
                             logged([sys.executable, "-m", "unittest", "discover", "-s", "tools/java-index-comparator", "-p", "test_*.py"], repository, directory, "tool-tests")

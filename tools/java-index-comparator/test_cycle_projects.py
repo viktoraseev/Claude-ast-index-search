@@ -48,6 +48,30 @@ class ProjectCyclesTests(unittest.TestCase):
         finally:
             state.close()
 
+    def test_dirty_resume_prioritizes_the_unfinished_target_only(self):
+        self.journal(self.targets[0])
+        self.journal(self.targets[1], complete=False, phase='agent')
+        with patch.object(cycle, 'changed_files', return_value=['src/java.rs']), patch.object(cycle, 'git', return_value='feature'):
+            self.assertEqual([ordinal for ordinal, _ in projects.target_order(self.repository, self.targets, 'head')], [2, 1])
+        with patch.object(cycle, 'changed_files', return_value=[]):
+            self.assertEqual([ordinal for ordinal, _ in projects.target_order(self.repository, self.targets, 'head')], [1, 2])
+
+    def test_dirty_resume_does_not_guess_between_two_unfinished_targets(self):
+        for target in self.targets:
+            self.journal(target, complete=False, phase='agent')
+        with patch.object(cycle, 'changed_files', return_value=['src/java.rs']), patch.object(cycle, 'git', return_value='feature'):
+            with self.assertRaisesRegex(ToolError, 'several unfinished'):
+                projects.target_order(self.repository, self.targets, 'head')
+
+    def test_dirty_resume_rejects_a_stale_or_wrong_target_checkpoint(self):
+        self.journal(self.targets[1], head='old', complete=False, phase='agent')
+        with patch.object(cycle, 'changed_files', return_value=['src/java.rs']), patch.object(cycle, 'git', return_value='feature'):
+            with self.assertRaisesRegex(ToolError, 'another target or HEAD'):
+                projects.target_order(self.repository, self.targets, 'head')
+
+    def test_dirty_second_target_is_resumed_then_both_are_rechecked_for_the_pr(self):
+        self.exercise(resume_dirty=True)
+
     def test_journal_and_current_gate_both_required_without_importing_cached_audit(self):
         target = self.targets[0]
         with patch.object(cycle, 'git', return_value='feature'), \
@@ -153,14 +177,20 @@ class ProjectCyclesTests(unittest.TestCase):
                 projects.proof(self.repository, self.targets[0], 'head', self.output)
             gate.assert_not_called()
 
-    def exercise(self, *, changed_during_final=False, failed_child=False, defer=False, incomplete_child=False):
+    def exercise(self, *, changed_during_final=False, failed_child=False, defer=False, incomplete_child=False, resume_dirty=False):
         self.arguments.defer_pr = defer
-        state = {'head': 'initial', 'proofs': {}, 'calls': [], 'mutation': False}
+        state = {'head': 'initial', 'proofs': {}, 'calls': [], 'mutation': False, 'dirty': resume_dirty}
+        if resume_dirty:
+            self.journal(self.targets[0], head='initial')
+            self.journal(self.targets[1], head='initial', complete=False, phase='agent')
+            state['proofs'][self.roots[0]] = 'initial'
 
         def git(repository, *args):
             return 'feature' if args[0] == 'branch' else state['head']
 
         def proof(repository, target, head, logs):
+            if state['dirty']:
+                return None
             if state['proofs'].get(target[0]) != head:
                 return None
             return {'evidence': str(target[1] / 'evidence.sqlite'), 'head': head, 'checks': 10}
@@ -174,6 +204,7 @@ class ProjectCyclesTests(unittest.TestCase):
                 self.assertIn('--defer-pr', command)
                 if root == self.roots[1] and state['head'] == 'initial':
                     state['head'] = 'fixed'
+                    state['dirty'] = False
                 if not incomplete_child:
                     state['proofs'][root] = state['head']
             if label == 'final-tests' and changed_during_final:
@@ -182,7 +213,7 @@ class ProjectCyclesTests(unittest.TestCase):
         with patch.object(cycle, 'git', side_effect=git), \
                 patch.object(projects, 'proof', side_effect=proof), \
                 patch.object(cycle, 'logged', side_effect=logged), \
-                patch.object(cycle, 'changed_files', return_value=[]), \
+                patch.object(cycle, 'changed_files', side_effect=lambda _: ['src/java.rs'] if state['dirty'] else []), \
                 patch.object(cycle, 'create_or_find_pr', return_value='public-pr') as create, \
                 contextlib.redirect_stdout(io.StringIO()):
             if changed_during_final or failed_child or incomplete_child:
@@ -197,7 +228,7 @@ class ProjectCyclesTests(unittest.TestCase):
                     create.assert_called_once()
                 children = [cmd for label, cmd in state['calls'] if label == 'child-cycle']
                 self.assertEqual([Path(cmd[cmd.index('--project-root') + 1]) for cmd in children],
-                                 [self.roots[0], self.roots[1], self.roots[0]])
+                                 [self.roots[1], self.roots[0]] if resume_dirty else [self.roots[0], self.roots[1], self.roots[0]])
                 self.assertEqual(set(state['proofs'].values()), {'fixed'})
                 journal = connect(self.output / 'projects.sqlite', read_only=True)
                 try:

@@ -822,14 +822,16 @@ class Fixture:
 
     def symbol_check(self, check: sqlite3.Row) -> tuple[Any, Any, set[Any], set[Any]]:
         subject = check["subject"]
-        expected = self.oracle_symbols(check, subject)
+        legacy_full_name = getattr(self.client, 'legacy_full_name_symbol', False) is True
+        expected = self.oracle_symbols(check, subject, full_name=legacy_full_name)
         actual = self.cli("symbol", subject, "--limit", "1000000")
         if not isinstance(actual, dict) or not isinstance(actual.get("items"), list):
             raise Unsupported("symbol JSON has no items")
         if any(actual.get("pagination", {}).get(key) for key in ("has_more", "hasMore", "truncated")):
             raise Unsupported("ast-index symbol results are truncated")
         actual_keys = declaration_keys(self.native_navigation_items(actual["items"]), self.root, subject)
-        expected = self.validate_navigation(check, subject, expected, actual_keys)
+        if not legacy_full_name:
+            expected = self.validate_navigation(check, subject, expected, actual_keys)
         return expected, actual, declaration_keys(expected, self.root, subject), actual_keys
 
     def file_check(self, check: sqlite3.Row) -> tuple[Any, Any, set[Any], set[Any]]:
@@ -845,7 +847,8 @@ class Fixture:
         actual_keys = {relative_path(path, self.root) for path in actual if Path(path).name == subject}
         return expected, actual, expected_keys, actual_keys
 
-    def oracle_symbols(self, check: sqlite3.Row, name: str, *, types: bool = False) -> list[dict[str, Any]]:
+    def oracle_symbols(self, check: sqlite3.Row, name: str, *, types: bool = False,
+                       full_name: bool = False) -> list[dict[str, Any]]:
         arguments = {
             "project_path": str(self.root), "query": name, "language": "Java",
             "scope": "project_files", "includeGenerated": False, "pageSize": 500,
@@ -853,6 +856,10 @@ class Fixture:
         if types:
             arguments["matchMode"] = "exact"
             items = self.paginated(check["id"], "ide_find_class", arguments, "classes")
+        elif full_name:
+            # Legacy captures stored the full response as their expectation.
+            # Symbol comparison still selects exact Java declarations by name.
+            return self.paginated(check['id'], 'ide_find_symbol', arguments, 'symbols')
         else:
             # Outline used to prime this shared cache first. Delaying outline
             # must not serialize the same expensive searches in search/refs.
@@ -1837,13 +1844,17 @@ class Fixture:
             {(key, canonical_json(value)) for key, value in actual.items()}
 
     def android_check(self, check: sqlite3.Row):
+        reason = android_contracts.REASON
         if check['subject'] == 'target-absence':
             expected, actual = android_contracts.verify_absence(self, check['feature'])
+        elif check['subject'] == android_contracts.EMPTY_DOMAIN_SUBJECT:
+            expected, actual = android_contracts.exercise_empty_source_domain(self, check['feature'])
+            reason = android_contracts.EMPTY_DOMAIN_REASON
         else:
             if self._android_results is None:
                 self._android_results = android_contracts.exercise(self.binary, self.database.parent)
             expected, actual = (section[check['feature']] for section in self._android_results)
-        return {'source': android_contracts.REASON, 'samples': expected}, actual, \
+        return {'source': reason, 'samples': expected}, actual, \
             {(key, canonical_json(value)) for key, value in expected.items()}, \
             {(key, canonical_json(value)) for key, value in actual.items()}
 
@@ -3032,6 +3043,7 @@ def scan_locked(arguments: argparse.Namespace) -> dict[str, Any]:
     output = Path(arguments.output_dir).expanduser().resolve()
     if output == root or root in output.parents:
         raise ToolError("artifact directory must be outside the target project")
+    url = arguments.mcp_url or discover_mcp_url(arguments.mcp_name)
     snapshot, source_files = source_snapshot(root)
     inventory_hash = mobile_contracts.inventory_snapshot(root)
     if not source_files:
@@ -3057,7 +3069,6 @@ def scan_locked(arguments: argparse.Namespace) -> dict[str, Any]:
             state.execute("UPDATE checks SET status='pending' WHERE status='running'")
             # Keep case evidence, not cached answers from an earlier IDE session.
             state.execute("DELETE FROM invocation_cache")
-        url = arguments.mcp_url or discover_mcp_url(arguments.mcp_name)
         metrics = Metrics(state)
         client = StreamableHttpMcpClient(url, arguments.timeout, metrics=metrics)
         server = client.initialize()

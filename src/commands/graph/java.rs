@@ -62,6 +62,7 @@ type CallKey = (String, i64, usize, i64, String);
 pub(super) struct InvocationOwner {
     pub name: String,
     pub line: i64,
+    pub kind: &'static str,
     pub ordinal: usize,
 }
 
@@ -107,12 +108,13 @@ pub(super) struct JavaSource {
     expressions: HashMap<CallKey, Option<ExpressionCall>>,
     expression_variants: HashMap<CallKey, Vec<ExpressionCall>>,
     constructors: HashMap<CallKey, Option<ConstructorCall>>,
+    constructor_variants: HashMap<CallKey, Vec<ConstructorSite>>,
     constructor_types: HashMap<(String, i64), Vec<Vec<String>>>,
     callback_parameters: HashMap<(String, i64, usize), Vec<Option<JavaReceiver>>>,
     reference_parameters: HashMap<(String, i64, usize), Vec<Option<JavaReceiver>>>,
     static_methods: HashSet<(String, i64, usize)>,
     constructor_declarations: HashSet<(String, i64, usize)>,
-    canonical_types: HashMap<String, Vec<String>>,
+    canonical_types: HashMap<usize, Vec<String>>,
     creation_types: HashMap<CallKey, Vec<Option<String>>>,
     invocation_types: HashMap<CallKey, Option<InvocationArguments>>,
     invocation_witnesses: HashMap<CallKey, Option<Vec<String>>>,
@@ -243,6 +245,14 @@ pub(super) struct ParameterCall {
 pub(super) struct ConstructorCall {
     pub receiver: String,
     pub arguments: Option<usize>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub(super) struct ConstructorSite {
+    pub call: ConstructorCall,
+    pub inputs: Option<InvocationArguments>,
+    pub creation_types: Option<Vec<Option<String>>>,
+    pub reference_context: Option<JavaReceiver>,
 }
 
 struct VariableBinding {
@@ -746,7 +756,10 @@ fn receiver_type_site(
                 owner: text(name, source).to_owned(),
                 owner_line: name.start_position().row as i64 + 1,
                 owner_site: name.start_byte(),
-                owner_ordinal: declarations.get(&owner.id()).map(|owner| owner.ordinal),
+                owner_ordinal: declarations
+                    .get(&owner.id())
+                    .filter(|owner| owner.kind == "function")
+                    .map(|owner| owner.ordinal),
             });
         }
         ancestor = owner.parent();
@@ -837,11 +850,12 @@ fn type_name(node: Node<'_>, source: &str) -> Option<String> {
 }
 
 fn callable(mut node: Node<'_>) -> Option<Node<'_>> {
+    let mut initializer = false;
     while let Some(parent) = node.parent() {
         if parent.kind() == "variable_declarator"
-            && parent
-                .parent()
-                .is_some_and(|parent| parent.kind() == "field_declaration")
+            && parent.parent().is_some_and(|parent| {
+                matches!(parent.kind(), "field_declaration" | "constant_declaration")
+            })
         {
             return Some(parent);
         }
@@ -854,35 +868,64 @@ fn callable(mut node: Node<'_>) -> Option<Node<'_>> {
         ) {
             return Some(parent);
         }
-        if parent.kind() == "class_body" {
-            return None;
+        initializer |= parent.kind() == "static_initializer"
+            || parent.kind() == "block"
+                && parent.parent().is_some_and(|owner| {
+                    matches!(owner.kind(), "class_body" | "enum_body_declarations")
+                });
+        if matches!(parent.kind(), "class_body" | "enum_body") {
+            if !initializer {
+                return None;
+            }
+            if let Some(declaration) = parent.parent().filter(|declaration| {
+                matches!(
+                    declaration.kind(),
+                    "class_declaration" | "record_declaration" | "enum_declaration"
+                )
+            }) {
+                return Some(declaration);
+            }
+            // An anonymous initializer has no named declaration of its own.
+            // Its calls belong to the source owner of the creation expression.
         }
         node = parent;
     }
     None
 }
 
-/// Retain source-order callable identities instead of breaking line-range ties.
+/// Retain source-order invocation owners instead of breaking line-range ties.
 fn callable_declarations(root: Node<'_>, source: &str) -> HashMap<usize, InvocationOwner> {
     let mut declarations = HashMap::new();
-    let mut ordinals: HashMap<(String, i64), usize> = HashMap::new();
+    let mut ordinals: HashMap<(String, i64, &str), usize> = HashMap::new();
     walk_tree_preorder(&root, |node| {
-        if matches!(
-            node.kind(),
+        let kind = match node.kind() {
+            "class_declaration" | "record_declaration" => Some("class"),
+            "enum_declaration" => Some("enum"),
             "method_declaration"
-                | "constructor_declaration"
-                | "compact_constructor_declaration"
-                | "annotation_type_element_declaration"
-        ) {
+            | "constructor_declaration"
+            | "compact_constructor_declaration"
+            | "annotation_type_element_declaration" => Some("function"),
+            "enum_constant" => Some("constant"),
+            "variable_declarator"
+                if node.parent().is_some_and(|parent| {
+                    matches!(parent.kind(), "field_declaration" | "constant_declaration")
+                }) =>
+            {
+                Some("property")
+            }
+            _ => None,
+        };
+        if let Some(kind) = kind {
             if let Some(name) = node.child_by_field_name("name") {
                 let line = name.start_position().row as i64 + 1;
                 let name = text(name, source).to_owned();
-                let next = ordinals.entry((name.clone(), line)).or_default();
+                let next = ordinals.entry((name.clone(), line, kind)).or_default();
                 declarations.insert(
                     node.id(),
                     InvocationOwner {
                         name,
                         line,
+                        kind,
                         ordinal: *next,
                     },
                 );
@@ -892,6 +935,31 @@ fn callable_declarations(root: Node<'_>, source: &str) -> HashMap<usize, Invocat
         WalkControl::Continue
     });
     declarations
+}
+
+/// A source constructor invokes its superclass unless it delegates explicitly.
+fn implicit_super_constructor(node: Node<'_>) -> bool {
+    node.kind() == "constructor_declaration"
+        && node.child_by_field_name("body").is_some_and(|body| {
+            let mut cursor = body.walk();
+            let delegates = body
+                .named_children(&mut cursor)
+                .any(|statement| statement.kind() == "explicit_constructor_invocation");
+            !delegates
+        })
+}
+
+/// A class without source constructors still invokes its direct superclass.
+fn implicit_default_constructor(node: Node<'_>) -> bool {
+    node.kind() == "class_declaration"
+        && node.child_by_field_name("superclass").is_some()
+        && node.child_by_field_name("body").is_some_and(|body| {
+            let mut cursor = body.walk();
+            let declared = body
+                .named_children(&mut cursor)
+                .any(|member| member.kind() == "constructor_declaration");
+            !declared
+        })
 }
 
 /// Attribute invocations with the same callable identities as receiver sites.
@@ -904,6 +972,14 @@ fn invocation_owners(
     walk_tree_preorder(&root, |node| {
         if node.has_error() {
             return WalkControl::Continue;
+        }
+        if implicit_super_constructor(node) || implicit_default_constructor(node) {
+            if let Some(owner) = declarations.get(&node.id()) {
+                sites
+                    .entry((owner.line, "super".to_owned()))
+                    .or_default()
+                    .push(owner.clone());
+            }
         }
         let identifier = match node.kind() {
             "method_invocation" => node.child_by_field_name("name"),
@@ -3410,6 +3486,14 @@ impl JavaSource {
                         .and_then(|body| body.parent())
                         .and_then(|declaration| declaration.child_by_field_name("name")),
                 ) {
+                    result.member_invocation_types.insert(
+                        (
+                            text(name, source).to_owned(),
+                            name.start_position().row as i64 + 1,
+                            name.start_byte(),
+                        ),
+                        Some(text(declaration, source).to_owned()),
+                    );
                     result.member_receivers.insert(
                         (
                             text(name, source).to_owned(),
@@ -3669,7 +3753,10 @@ impl JavaSource {
                         .parent()
                         .filter(|parent| {
                             declaration.kind() == "variable_declarator"
-                                && parent.kind() == "field_declaration"
+                                && matches!(
+                                    parent.kind(),
+                                    "field_declaration" | "constant_declaration"
+                                )
                         })
                         .unwrap_or(declaration)
                         .byte_range();
@@ -3684,9 +3771,9 @@ impl JavaSource {
                         | "compact_constructor_declaration" => Some("function"),
                         "enum_constant" => Some("constant"),
                         "variable_declarator"
-                            if declaration
-                                .parent()
-                                .is_some_and(|p| p.kind() == "field_declaration") =>
+                            if declaration.parent().is_some_and(|p| {
+                                matches!(p.kind(), "field_declaration" | "constant_declaration")
+                            }) =>
                         {
                             Some("property")
                         }
@@ -3878,6 +3965,23 @@ impl JavaSource {
         result.types.retain(|key, _| type_sites.contains(key));
         let mut tracked = HashSet::new();
         walk_tree_preorder(&tree.root_node(), |node| {
+            if implicit_default_constructor(node) {
+                if let Some(name) = node.child_by_field_name("name") {
+                    result.constructors.insert(
+                        (
+                            text(name, source).to_owned(),
+                            name.start_position().row as i64 + 1,
+                            name.start_byte(),
+                            name.start_position().row as i64 + 1,
+                            "super".to_owned(),
+                        ),
+                        Some(ConstructorCall {
+                            receiver: "super".to_owned(),
+                            arguments: Some(0),
+                        }),
+                    );
+                }
+            }
             if matches!(
                 node.kind(),
                 "constructor_declaration" | "compact_constructor_declaration"
@@ -3888,6 +3992,21 @@ impl JavaSource {
                         name.start_position().row as i64 + 1,
                         name.start_byte(),
                     ));
+                    if implicit_super_constructor(node) {
+                        result.constructors.insert(
+                            (
+                                text(name, source).to_owned(),
+                                name.start_position().row as i64 + 1,
+                                name.start_byte(),
+                                name.start_position().row as i64 + 1,
+                                "super".to_owned(),
+                            ),
+                            Some(ConstructorCall {
+                                receiver: "super".to_owned(),
+                                arguments: Some(0),
+                            }),
+                        );
+                    }
                 }
             }
             if node.kind() == "record_declaration" {
@@ -3896,15 +4015,17 @@ impl JavaSource {
                         let mut cursor = parameters.walk();
                         let types = parameters
                             .named_children(&mut cursor)
+                            .filter(|parameter| {
+                                matches!(parameter.kind(), "formal_parameter" | "spread_parameter")
+                            })
                             .filter_map(|parameter| {
-                                parameter
-                                    .child_by_field_name("type")
-                                    .and_then(|ty| type_name(ty, source))
+                                parameter_type(parameter).and_then(|ty| {
+                                    declared_invocation_type(ty, parameter, source)
+                                        .or_else(|| type_name(ty, source))
+                                })
                             })
                             .collect();
-                        result
-                            .canonical_types
-                            .insert(text(name, source).to_owned(), types);
+                        result.canonical_types.insert(name.start_byte(), types);
                     }
                     let mut cursor = parameters.walk();
                     for component in parameters.named_children(&mut cursor) {
@@ -4186,10 +4307,14 @@ impl JavaSource {
                         let mut cursor = parameters.walk();
                         let types = parameters
                             .named_children(&mut cursor)
+                            .filter(|parameter| {
+                                matches!(parameter.kind(), "formal_parameter" | "spread_parameter")
+                            })
                             .filter_map(|parameter| {
-                                parameter
-                                    .child_by_field_name("type")
-                                    .and_then(|ty| type_name(ty, source))
+                                parameter_type(parameter).and_then(|ty| {
+                                    declared_invocation_type(ty, parameter, source)
+                                        .or_else(|| type_name(ty, source))
+                                })
                             })
                             .collect();
                         result
@@ -4317,18 +4442,31 @@ impl JavaSource {
                             identifier.start_position().row as i64 + 1,
                             declared.rsplit("::").next().unwrap_or_default().to_owned(),
                         );
-                        let call = Some(ConstructorCall {
+                        let call = ConstructorCall {
                             receiver: declared,
                             arguments,
-                        });
-                        if node.child_by_field_name("arguments").is_some() {
-                            result.creation_types.insert(
-                                key.clone(),
-                                creation_argument_types(node, owner, source, &scopes),
-                            );
+                        };
+                        let creation_types = node
+                            .child_by_field_name("arguments")
+                            .map(|_| creation_argument_types(node, owner, source, &scopes));
+                        if let Some(types) = &creation_types {
+                            result.creation_types.insert(key.clone(), types.clone());
                         }
                         let argument_types =
                             invocation_argument_types(node, owner, source, &scopes);
+                        let variant = ConstructorSite {
+                            call: call.clone(),
+                            inputs: argument_types.clone(),
+                            creation_types,
+                            reference_context: constructor_reference
+                                .then(|| method_reference_context(node, owner, source, &scopes))
+                                .flatten(),
+                        };
+                        let variants = result.constructor_variants.entry(key.clone()).or_default();
+                        if !variants.contains(&variant) {
+                            variants.push(variant);
+                        }
+                        let call = Some(call);
                         result
                             .invocation_types
                             .entry(key.clone())
@@ -4710,6 +4848,19 @@ impl JavaSource {
             .map(|(_, _, _, line, name)| (name.as_str(), *line))
     }
 
+    pub fn constructor_variants(
+        &self,
+        owner: &str,
+        owner_line: i64,
+        site: Option<usize>,
+        line: i64,
+        name: &str,
+    ) -> Option<&[ConstructorSite]> {
+        self.constructor_variants
+            .get(&self.call_key(owner, owner_line, site, line, name)?)
+            .map(Vec::as_slice)
+    }
+
     pub fn accepts_creation(
         &self,
         declaration: (&str, i64, usize),
@@ -4719,26 +4870,41 @@ impl JavaSource {
         owner_site: Option<usize>,
         call_line: i64,
     ) -> bool {
+        let (name, _, _) = declaration;
+        let arguments = call_file
+            .call_key(owner, owner_line, owner_site, call_line, name)
+            .and_then(|key| call_file.creation_types.get(&key));
+        self.accepts_creation_types(declaration, arguments.map(Vec::as_slice))
+    }
+
+    pub fn accepts_creation_types(
+        &self,
+        declaration: (&str, i64, usize),
+        arguments: Option<&[Option<String>]>,
+    ) -> bool {
         let (name, line, ordinal) = declaration;
         let Some(parameters) = self.constructor_parameters(name, line, ordinal) else {
             return true;
         };
-        let canonical_collision = self.canonical_types.get(name).is_some_and(|canonical| {
-            canonical.len() == parameters.len() && canonical != parameters
-        });
+        let canonical_collision = self
+            .symbol_site(name, line, "function", ordinal)
+            .and_then(|site| self.canonical_parameters(Some(site)))
+            .is_some_and(|canonical| {
+                canonical.len() == parameters.len()
+                    && canonical != parameters
+                    && arguments.is_none_or(|arguments| arguments.len() == canonical.len())
+            });
         if !canonical_collision {
             return true;
         }
-        let Some(arguments) = call_file
-            .call_key(owner, owner_line, owner_site, call_line, name)
-            .and_then(|key| call_file.creation_types.get(&key))
-        else {
+        let Some(arguments) = arguments else {
             return false;
         };
         arguments
             .iter()
             .zip(parameters)
-            .all(|(argument, parameter)| match argument {
+            .enumerate()
+            .all(|(index, (argument, parameter))| match argument {
                 None => !canonical_collision,
                 Some(argument) if argument == "null" => !matches!(
                     parameter.as_str(),
@@ -4746,12 +4912,26 @@ impl JavaSource {
                 ),
                 Some(argument) => {
                     argument.rsplit("::").next() == parameter.rsplit("::").next()
+                        || self
+                            .invocation_signature_at(name, line, ordinal)
+                            .is_some_and(|(_, variadic)| {
+                                variadic
+                                    && index + 1 == parameters.len()
+                                    && parameter.strip_suffix("[]").is_some_and(|element| {
+                                        argument.rsplit("::").next() == element.rsplit("::").next()
+                                    })
+                            })
                         || matches!(
                             (argument.as_str(), parameter.as_str()),
                             ("int", "long" | "float" | "double")
                         )
                 }
             })
+    }
+
+    pub fn canonical_parameters(&self, constructor_site: Option<usize>) -> Option<&[String]> {
+        let owner = self.site_containers.get(&constructor_site?)?.as_ref()?;
+        self.canonical_types.get(owner).map(Vec::as_slice)
     }
 
     pub fn constructor_parameters(
