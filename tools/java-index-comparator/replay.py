@@ -333,6 +333,11 @@ def replay(evidence: Path, root: Path, binary: Path, output: Path, limit: int = 
             live = None
             if mcp_url:
                 client = StreamableHttpMcpClient(mcp_url)
+                if model := metadata.get('mcp_idea_model'):
+                    from idea_model import IdeaModelClient
+                    client = IdeaModelClient(mcp_url, 120, model=Path(model), root=root, metrics=None)
+                    if client.fingerprint != metadata.get('mcp_idea_model_sha256'):
+                        raise ToolError('IntelliJ model differs from captured evidence')
                 client.initialize()
                 live = InvocationOracle(client, state)
                 with state:

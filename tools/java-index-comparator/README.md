@@ -103,6 +103,12 @@ evidence and failure logs, without committing. After a complete audit it reruns 
 verifies an upstream PR at the tested commit. Missing contracts prevent that
 final step.
 
+When Index MCP uses a separately generated IntelliJ project, pass its opened
+directory with `--mcp-idea-model` to `audit.py` or `cycle.py`. Keep
+`--project-root` pointed at the original source tree. The audit identifies the
+model by its module configuration and translates module-relative paths to source
+paths. Live batch replay uses the same model recorded in the audit evidence.
+
 For several folders, use `cycle_projects.py` with one `--project-root` per folder
 in the desired repair order. All folders must pass at the same commit before one
 PR is opened. A fix for a later folder makes earlier results obsolete and requires

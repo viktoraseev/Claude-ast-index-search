@@ -3067,9 +3067,16 @@ def scan_locked(arguments: argparse.Namespace) -> dict[str, Any]:
         raise Unsupported("target has no Java source files; language contract needed")
     binary, binary_hash = capture_binary(binary, output / 'binaries')
     contract = adapter_digest()
+    model_arg = getattr(arguments, 'mcp_idea_model', None)
+    model = Path(model_arg).expanduser().resolve() if model_arg else None
+    model_client = None
+    if model is not None:
+        from idea_model import IdeaModelClient
+        model_client = IdeaModelClient(url, arguments.timeout, model=model, root=root, metrics=None)
     text_mode = getattr(arguments, 'text_mode', 'batch')
     epoch = stable_id({"root": str(root), "snapshot": snapshot, "inventory": inventory_hash, "text_mode": text_mode,
-                       "binary": binary_hash, "contract": contract})[:20]
+                       "binary": binary_hash, "contract": contract,
+                       **({'idea_model': [str(model), model_client.fingerprint]} if model_client else {})})[:20]
     directory = output / epoch
     directory.mkdir(parents=True, exist_ok=True)
     binary = freeze_binary(binary, directory, binary_hash)
@@ -3081,13 +3088,16 @@ def scan_locked(arguments: argparse.Namespace) -> dict[str, Any]:
             "binary_sha256": binary_hash, "java_files": str(len(source_files)),
             "fixture_sha256": contract, "text_mode": text_mode,
         }
+        if model_client is not None:
+            metadata.update(mcp_idea_model=str(model), mcp_idea_model_sha256=model_client.fingerprint)
         with state:
             state.executemany("INSERT OR REPLACE INTO metadata VALUES (?,?)", metadata.items())
             state.execute("UPDATE checks SET status='pending' WHERE status='running'")
             # Keep case evidence, not cached answers from an earlier IDE session.
             state.execute("DELETE FROM invocation_cache")
         metrics = Metrics(state)
-        client = StreamableHttpMcpClient(url, arguments.timeout, metrics=metrics)
+        client = model_client or StreamableHttpMcpClient(url, arguments.timeout, metrics=metrics)
+        client.metrics = metrics
         server = client.initialize()
         tools = client.tools()
         required = {"ide_find_class", "ide_find_symbol", "ide_find_file", "ide_find_references",
@@ -3097,7 +3107,7 @@ def scan_locked(arguments: argparse.Namespace) -> dict[str, Any]:
             raise Unsupported("Index MCP Server lacks tools required by live contracts: " + ", ".join(sorted(missing)))
         if "ide_project_status" in tools:
             status = client.call("ide_project_status", {'project_path': str(root)})
-            if not any(os.path.normpath(p.get("path", "")) == str(root) and p.get("open") for p in status.get("projects", [])):
+            if not any(os.path.normpath(p.get("path", "")) == str(model or root) and p.get("open") for p in status.get("projects", [])):
                 raise ToolError("target project is not open in Index MCP Server")
         with state:
             state.execute("INSERT OR REPLACE INTO metadata VALUES ('mcp_server',?)", (canonical_json(server),))
@@ -3140,6 +3150,8 @@ def scan_locked(arguments: argparse.Namespace) -> dict[str, Any]:
         # Source changes invalidate evidence rather than manufacturing defects.
         if source_snapshot(root)[0] != snapshot or mobile_contracts.inventory_snapshot(root) != inventory_hash or file_sha256(binary) != binary_hash:
             raise ToolError("target sources or binary changed while scanning; evidence is invalid")
+        if model_client is not None and model_client.model_fingerprint() != model_client.fingerprint:
+            raise ToolError("IntelliJ model changed while scanning; evidence is invalid")
         counts = {row[0]: row[1] for row in state.execute(
             f"SELECT verdict,count(*) FROM checks WHERE status='complete' AND {check_scope} GROUP BY verdict", scope_parameters
         )}
@@ -3176,6 +3188,7 @@ def main() -> int:
     parser.add_argument("--ast-index", default="target/release/ast-index")
     parser.add_argument("--mcp-name", default="intellij-index")
     parser.add_argument("--mcp-url")
+    parser.add_argument("--mcp-idea-model", help="Opened IntelliJ model directory for an external source tree")
     parser.add_argument("--timeout", type=float, default=120)
     parser.add_argument('--text-mode', choices=('batch', 'scalar'), default='batch',
                         help='MCP full-line acquisition or legacy per-name searches; native CLI checks stay unchanged')

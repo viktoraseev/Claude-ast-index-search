@@ -66,14 +66,14 @@ class SearchSections(unittest.TestCase):
                 state.commit()
                 class CappedOracle:
                     def call(self, tool, arguments):
-                        if 'paths' not in arguments:
+                        if len(arguments.get('paths', [])) != 1:
                             return {'matches': [{'file': 'A.java', 'line': 1}] * 5000, 'totalCollected': 5000}
                         return {'matches': [{'file': arguments['paths'][0], 'line': 1}]}
                 fixture = Fixture(root, binary, database, state, CappedOracle())
                 fixture.evaluate(state.execute('SELECT * FROM checks').fetchone())
                 result = state.execute('SELECT verdict,diff_json,error FROM checks').fetchone()
                 self.assertEqual(result[0], 'pass', tuple(result))
-                self.assertEqual(state.execute('SELECT count(*) FROM pages').fetchone()[0], 3)
+                self.assertEqual(state.execute('SELECT count(*) FROM pages').fetchone()[0], 4)
             finally:
                 state.close()
 

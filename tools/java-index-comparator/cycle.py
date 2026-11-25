@@ -123,6 +123,8 @@ def scan(arguments: argparse.Namespace) -> dict:
     command.extend(['--text-mode', getattr(arguments, 'text_mode', 'batch')])
     if arguments.mcp_url:
         command.extend(["--mcp-url", arguments.mcp_url])
+    if model := getattr(arguments, 'mcp_idea_model', None):
+        command.extend(['--mcp-idea-model', model])
     if arguments.case_limit is not None:
         command.extend(["--case-limit", str(arguments.case_limit)])
     return command_summary(command, Path(arguments.output_dir) / "logs", "audit")
@@ -426,6 +428,7 @@ def run(arguments: argparse.Namespace) -> int:
                             mcp_url=arguments.mcp_url, mcp_name=arguments.mcp_name,
                             timeout=arguments.timeout, case_limit=None, problem_limit=100,
                             text_mode=getattr(arguments, 'text_mode', 'batch'),
+                            mcp_idea_model=getattr(arguments, 'mcp_idea_model', None),
                         )
                         summary = scan(scan_arguments)
                         print(canonical_json({**{key: summary[key] for key in ("counts", "remaining_checks", "unimplemented_features", "complete")},
@@ -569,6 +572,7 @@ def main() -> int:
     parser.add_argument("--output-dir", required=True)
     parser.add_argument("--mcp-url")
     parser.add_argument("--mcp-name", default="intellij-index")
+    parser.add_argument("--mcp-idea-model", help="Opened IntelliJ model directory for the target")
     parser.add_argument("--pr-repo", default="defendend/Claude-ast-index-search")
     pr_policy = parser.add_mutually_exclusive_group()
     pr_policy.add_argument('--defer-pr', dest='defer_pr', action='store_true', default=None,
