@@ -81,6 +81,44 @@ fn file_cli_emits_json_when_requested() {
     );
 }
 
+#[test]
+fn api_directory_preserves_the_overridden_index_owner() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let database = root.join("api.sqlite");
+    fs::create_dir(root.join("module")).unwrap();
+    fs::write(root.join("module/Inside.java"), "public class Inside {}").unwrap();
+    fs::write(root.join("Outside.java"), "public class Outside {}").unwrap();
+
+    let run = |args: &[&str]| {
+        let output = Command::new(env!("CARGO_BIN_EXE_ast-index"))
+            .current_dir(&root)
+            .env("AST_INDEX_ROOT", &root)
+            .env("AST_INDEX_DB_PATH", &database)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{:?}", output);
+        String::from_utf8(output.stdout).unwrap()
+    };
+
+    run(&["rebuild", "--force"]);
+    let output = run(&["api", "module", "--limit", "0"]);
+    assert!(output.contains("(0):"), "{output}");
+    let conn = rusqlite::Connection::open(&database).unwrap();
+    let owner: String = conn
+        .query_row(
+            "SELECT value FROM metadata WHERE key = 'project_root'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(owner, db::normalize_root_for_storage(&root));
+    let output = run(&["api", "module", "--limit", "5"]);
+    assert!(output.contains("module/Inside.java:1"), "{output}");
+    assert!(!output.contains("Outside.java"), "{output}");
+}
+
 // ----------------------------------------------------------------------
 // cmd_outline
 // ----------------------------------------------------------------------

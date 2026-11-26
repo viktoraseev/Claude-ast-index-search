@@ -16,7 +16,7 @@ use rusqlite::OptionalExtension;
 
 use crate::db::SymbolKind;
 
-use super::{relative_path, search_files, PathResolver};
+use super::{relative_path, search_files_in, PathResolver};
 use crate::db;
 
 /// Selected source roots, including source-only use before the first rebuild.
@@ -599,22 +599,30 @@ pub fn cmd_api_with_format(
         }
     }
 
-    let pattern = r"(public\s+)?(class|interface|object|fun)\s+\w+";
+    if items.len() < limit {
+        let pattern = r"(public\s+)?(class|interface|object|fun)\s+\w+";
+        // Keep the project database identity while walking the module.
+        search_files_in(
+            root,
+            std::slice::from_ref(module_dir),
+            pattern,
+            &["kt"],
+            |path, line_num, line| {
+                if items.len() >= limit {
+                    return;
+                }
 
-    search_files(module_dir, pattern, &["kt"], |path, line_num, line| {
-        if items.len() >= limit {
-            return;
-        }
+                // Skip private/internal
+                if line.contains("private ") || line.contains("internal ") {
+                    return;
+                }
 
-        // Skip private/internal
-        if line.contains("private ") || line.contains("internal ") {
-            return;
-        }
-
-        let rel_path = relative_path(root, path);
-        let content: String = line.trim().chars().take(100).collect();
-        items.push((rel_path, line_num, content));
-    })?;
+                let rel_path = relative_path(root, path);
+                let content: String = line.trim().chars().take(100).collect();
+                items.push((rel_path, line_num, content));
+            },
+        )?;
+    }
 
     if items.len() < limit {
         items.extend(swift_public_api(root, module_dir, limit - items.len())?);
