@@ -6056,7 +6056,12 @@ impl Builder {
             JavaReceiver::Type(path) => {
                 let classes = self.resolve_java_type(source, self.namespace_of(source), path, None);
                 if let [class] = classes.as_slice() {
-                    JavaReceiver::Type(self.syms[*class as usize].qual.clone())
+                    // A generic projection can carry this type into a different
+                    // lexical scope. Keep its resolved declaration identity.
+                    JavaReceiver::BoundType {
+                        class: *class,
+                        arguments: None,
+                    }
                 } else {
                     receiver.clone()
                 }

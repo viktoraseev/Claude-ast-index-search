@@ -435,6 +435,26 @@ class Probe {
 }
 
 #[test]
+fn callback_projection_keeps_a_private_type_from_its_declaration_scope() {
+    check_direct_callers(
+        r#"package example;
+import java.util.function.Predicate;
+class Filter<T> {
+ Filter<T> next() { return this; }
+ boolean exists(Predicate<T> test) { return false; }
+}
+class Probe {
+ private record Item(int leaf) {}
+ Filter<Item> filter() { return new Filter<>(); }
+ boolean use() { return filter().next().exists(item -> item.leaf() > 0); }
+}
+"#,
+        "leaf",
+        &[("use", 10)],
+    );
+}
+
+#[test]
 fn constructor_arguments_convert_through_nonleading_intersection_bounds() {
     check_direct_callers(
         r#"interface First {}
