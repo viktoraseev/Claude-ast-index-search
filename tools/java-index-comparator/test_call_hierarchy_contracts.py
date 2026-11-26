@@ -73,6 +73,29 @@ class CallHierarchyContractsTests(unittest.TestCase):
             "SELECT 1 FROM call_hierarchy_anchors WHERE path='Second.java' AND name='renamed'",
         ).fetchone())
 
+    def test_jdk_conflict_is_recorded_without_changing_the_caller_verdict(self):
+        (self.root / 'Probe.java').write_text('class Probe {\n'
+            ' int length() { return 1; }\n'
+            ' int entry(String text) { return text.length(); }\n}\n')
+        self.fixture.text_cli('rebuild', '--force')
+        self.plan()
+        self.oracle.call.side_effect = None
+        self.oracle.call.return_value = {
+            'element': {'file': 'Probe.java', 'line': 2},
+            'calls': [{'file': 'Probe.java', 'line': 3, 'children': []}],
+        }
+        row = self.state.execute('SELECT * FROM checks WHERE feature=? AND subject=?',
+                                 (contracts.FEATURE, 'length')).fetchone()
+        self.fixture.evaluate(row)
+        checked = self.state.execute('SELECT * FROM checks WHERE id=?', (row['id'],)).fetchone()
+        self.assertEqual(checked['verdict'], 'fail')
+        self.assertEqual(json.loads(checked['expected_json'])['items'], [['Probe.java', 3, 'entry']])
+        self.assertEqual(json.loads(checked['actual_json'])['items'], [])
+        proof = self.state.execute(
+            'SELECT bindings_json FROM call_hierarchy_jdk_conflicts WHERE check_id=?', (row['id'],),
+        ).fetchone()
+        self.assertEqual(json.loads(proof[0])[0]['owner'], 'java.lang.String')
+
     def response(self, tool, request):
         if tool == 'ide_find_references':
             return {'resolvedSymbol': {'kind': 'method', 'name': 'leaf',

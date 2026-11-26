@@ -428,12 +428,69 @@ public class JavaStructure {
     }
 
     public static void main(String[] args) throws Exception {
+        if (args.length == 4 && args[0].equals("--jdk-invocation")) {
+            try {
+                System.out.println(jdkInvocation(Path.of(args[1]), Long.parseLong(args[2]), Long.parseLong(args[3])));
+            } catch (Exception error) {
+                System.out.println("null");
+            }
+            return;
+        }
         try (BufferedReader input = new BufferedReader(new InputStreamReader(System.in))) {
             for (String path; (path = input.readLine()) != null;) {
                 try { System.out.println(parse(Path.of(path))); }
                 catch (Exception error) { System.out.println("{\"error\":\"Independent Java structure parse failed\"}"); }
                 System.out.flush();
             }
+        }
+    }
+
+    /** Positional proof from the platform classpath, without loading project dependencies. */
+    static String jdkInvocation(Path file, long line, long column) throws Exception {
+        JavaCompiler compiler = ToolProvider.getSystemJavaCompiler();
+        if (compiler == null) return "null";
+        DiagnosticCollector<JavaFileObject> diagnostics = new DiagnosticCollector<>();
+        try (StandardJavaFileManager manager = compiler.getStandardFileManager(diagnostics, null, null)) {
+            manager.setLocationFromPaths(StandardLocation.CLASS_PATH, List.of());
+            manager.setLocationFromPaths(StandardLocation.SOURCE_PATH, List.of());
+            JavacTask task = (JavacTask) compiler.getTask(null, manager, diagnostics,
+                List.of("-proc:none", "--enable-preview", "--source", Integer.toString(Runtime.version().feature())),
+                null, manager.getJavaFileObjects(file));
+            CompilationUnitTree unit = task.parse().iterator().next();
+            task.analyze();
+            Trees trees = Trees.instance(task);
+            SourcePositions positions = trees.getSourcePositions();
+            List<String> matches = new ArrayList<>();
+            new TreePathScanner<Void, Void>() {
+                @Override public Void visitMethodInvocation(MethodInvocationTree call, Void unused) {
+                    Tree select = call.getMethodSelect();
+                    long caret = select instanceof MemberSelectTree member
+                        ? positions.getEndPosition(unit, member) - member.getIdentifier().length()
+                        : positions.getStartPosition(unit, select);
+                    if (caret >= 0 && unit.getLineMap().getLineNumber(caret) == line
+                        && unit.getLineMap().getColumnNumber(caret) == column) {
+                        var target = trees.getElement(getCurrentPath());
+                        if (target != null && target.getKind() == javax.lang.model.element.ElementKind.METHOD
+                            && target.getEnclosingElement() instanceof javax.lang.model.element.TypeElement owner) {
+                            var module = task.getElements().getModuleOf(owner);
+                            long start = positions.getStartPosition(unit, call);
+                            long end = positions.getEndPosition(unit, call);
+                            boolean error = diagnostics.getDiagnostics().stream().anyMatch(d ->
+                                d.getKind() == Diagnostic.Kind.ERROR && d.getSource() != null
+                                && d.getSource().toUri().equals(unit.getSourceFile().toUri())
+                                && d.getPosition() >= start && d.getPosition() < end);
+                            if (start >= 0 && end > start && !error && module != null && !module.isUnnamed()
+                                && module.getQualifiedName().toString().startsWith("java.")) {
+                                matches.add("{\"owner\":" + quote(owner.getQualifiedName().toString())
+                                    + ",\"method\":" + quote(target.getSimpleName().toString())
+                                    + ",\"module\":" + quote(module.getQualifiedName().toString()) + "}");
+                            }
+                        }
+                    }
+                    return super.visitMethodInvocation(call, unused);
+                }
+            }.scan(unit, null);
+            return matches.size() == 1 ? matches.get(0) : "null";
         }
     }
 }

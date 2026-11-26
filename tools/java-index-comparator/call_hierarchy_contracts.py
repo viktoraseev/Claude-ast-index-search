@@ -11,7 +11,8 @@ import json
 import re
 import subprocess
 
-from common import McpRemoteError, ToolError, canonical_json, is_archive_member_path, stable_id
+from common import McpRemoteError, ToolError, canonical_json, file_sha256, is_archive_member_path, stable_id
+from java_structure import structure_server
 
 FEATURE = 'call-tree:mcp-direct-callers'
 FEATURES = {FEATURE}
@@ -60,6 +61,11 @@ CREATE TABLE IF NOT EXISTS call_hierarchy_source_scopes(
 CREATE TABLE IF NOT EXISTS call_hierarchy_constructor_proofs(
  check_id TEXT NOT NULL,path TEXT NOT NULL,line INTEGER NOT NULL,name TEXT NOT NULL,
  proof_json TEXT NOT NULL, PRIMARY KEY(check_id,path,line,name)
+);
+CREATE TABLE IF NOT EXISTS call_hierarchy_jdk_conflicts(
+ check_id TEXT NOT NULL,path TEXT NOT NULL,caller_line INTEGER NOT NULL,caller_name TEXT NOT NULL,
+ source_sha256 TEXT NOT NULL, bindings_json TEXT NOT NULL,
+ PRIMARY KEY(check_id,path,caller_line,caller_name)
 );
 '''
 
@@ -667,6 +673,43 @@ def caller_query_count(state, check_id):
         (check_id,)).fetchone()[0]
 
 
+def record_jdk_conflicts(fixture, check, missing):
+    """Save independent caller evidence while retaining both comparison sets."""
+    remaining = 16
+    for path, line, caller in sorted(missing):
+        entries = fixture.structure(path)
+        sites = []
+        owner = (path, line, caller)
+        for entry in entries:
+            if entry.get('usage_kind') not in {'call', 'method_reference'} or entry['name'] != check['subject']:
+                continue
+            try:
+                if invocation_owner(path, entry['line'], entries) == owner:
+                    sites.append(entry)
+            except UnsupportedHierarchy:
+                # An ambiguous site could belong to this caller.
+                sites = []
+                break
+        if not sites or any(site['usage_kind'] != 'call' for site in sites):
+            continue
+        if len(sites) > remaining:
+            break
+        source = fixture.root / path
+        fingerprint = file_sha256(source)
+        server = structure_server(fixture.database.parent)
+        bindings = []
+        for site in sites:
+            remaining -= 1
+            proof = server.jdk_invocation(source, site['line'], site['column'])
+            if proof is None or proof.get('method') != check['subject']:
+                break
+            bindings.append({'line': site['line'], 'column': site['column'], **proof})
+        if len(bindings) == len(sites) and file_sha256(source) == fingerprint:
+            fixture.state.execute(
+                "INSERT OR REPLACE INTO call_hierarchy_jdk_conflicts VALUES (?,?,?,?,?,?)",
+                (check['id'], *owner, fingerprint, canonical_json(bindings)))
+
+
 def constructor_delegation_owners(fixture, check, known):
     """Recover explicit this(...) callers omitted from incoming MCP searches."""
     name = check['subject']
@@ -1011,6 +1054,7 @@ def exercise(fixture, check):
     with fixture.state:
         fixture.state.execute('DELETE FROM call_hierarchy_source_scopes WHERE check_id=?', (check['id'],))
         fixture.state.execute('DELETE FROM call_hierarchy_constructor_proofs WHERE check_id=?', (check['id'],))
+        fixture.state.execute('DELETE FROM call_hierarchy_jdk_conflicts WHERE check_id=?', (check['id'],))
     for anchor in fixture.state.execute(
         'SELECT * FROM call_hierarchy_anchors WHERE name=? ORDER BY path,line,column,kind',
         (check['subject'],)):
@@ -1048,6 +1092,8 @@ def exercise(fixture, check):
     if not declarations:
         raise UnsupportedHierarchy('call hierarchy check has no independently scheduled declarations')
     actual = native_callers(fixture, check)
+    if expected - actual:
+        record_jdk_conflicts(fixture, check, expected - actual)
     if actual == expected and not unresolved_source_scope:
         # Empty/local-only constructor truth previously checked only its
         # declaring type. Its searchable identity does not establish scope for

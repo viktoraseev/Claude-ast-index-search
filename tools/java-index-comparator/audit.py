@@ -1770,11 +1770,17 @@ class Fixture:
         source = connect(self.database, read_only=True)
         expected = set()
         try:
-            for row in source.execute("SELECT path FROM files WHERE path LIKE '%.java' ORDER BY path"):
+            query = "SELECT path FROM files WHERE path LIKE '%.java'"
+            parameters = ()
+            if prefix:
+                # A directory prefix ends in '/'. The next ASCII character
+                # gives the exclusive high bound for its indexed path range.
+                query += " AND path >= ? AND path < ?"
+                parameters = (prefix, prefix[:-1] + '0')
+            for row in source.execute(query + " ORDER BY path", parameters):
                 file = row['path']
-                if file.startswith(prefix):
-                    expected.update((file, entry['line']) for entry in self.structure(file)
-                                    if entry.get('public_api'))
+                expected.update((file, entry['line']) for entry in self.structure(file)
+                                if entry.get('public_api'))
         finally:
             source.close()
         outputs, expected_keys, actual_keys = {}, set(), set()

@@ -26,6 +26,7 @@ class JavaStructure:
                     if result.returncode:
                         raise ToolError('JDK 17+ is required for independent Java structure checks')
                     os.replace(staging, classes)
+        self.classes = classes
         self.process = subprocess.Popen(['java', '-cp', str(classes), 'JavaStructure'],
                                         stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                         stderr=subprocess.DEVNULL, text=True)
@@ -48,6 +49,18 @@ class JavaStructure:
         if 'error' in value:
             raise ToolError(value['error'])
         return value if document else value['entries']
+
+    def jdk_invocation(self, path: Path, line: int, column: int):
+        command = ['java', '-cp', str(self.classes), 'JavaStructure', '--jdk-invocation',
+                   str(path), str(line), str(column)]
+        try:
+            result = subprocess.run(command, capture_output=True, text=True, timeout=30)
+        except subprocess.TimeoutExpired:
+            return None
+        if result.returncode:
+            return None
+        value = json.loads(result.stdout)
+        return value if isinstance(value, dict) else None
 
     def close(self):
         atexit.unregister(self.close)
