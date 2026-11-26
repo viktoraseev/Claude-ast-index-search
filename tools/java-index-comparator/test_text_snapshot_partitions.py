@@ -1,5 +1,6 @@
-import re
+from contextlib import closing
 from pathlib import Path
+import re
 import tempfile
 import unittest
 
@@ -65,7 +66,8 @@ class TextSnapshotPartitions(unittest.TestCase):
                         result['nextCursor'] = cursor
                     return result
 
-            with connect(directory / 'source.sqlite') as source, connect(directory / 'replay.sqlite') as destination:
+            with closing(connect(directory / 'source.sqlite')) as source, \
+                    closing(connect(directory / 'replay.sqlite')) as destination:
                 source.executescript(SCHEMA)
                 destination.executescript(SCHEMA)
                 TextSnapshot(root, source, Client(), Metrics(source)).ensure()
