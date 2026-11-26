@@ -563,7 +563,7 @@ pub fn cmd_api_with_format(
     // Parse each Java file once; declaration-looking comments are not API.
     let mut items: Vec<(String, usize, String)> = vec![];
     if limit > 0 {
-        let mut paths = super::project_source_files(root, &["java"])?;
+        let mut paths = super::project_source_files_in(root, &["java"], &module_dirs)?;
         // Path ordering compares components, placing Branch/Nested.java before
         // Branch.java. API pages order the rendered path spelling instead.
         paths.sort_unstable_by(|a, b| a.as_os_str().cmp(b.as_os_str()));

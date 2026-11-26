@@ -43,6 +43,9 @@ const JS_LANGUAGES: [&str; 10] = [
 ///   under `app/` or `lib/`, and a Ruby file in `tests/`
 ///   ([`RUBY_LANGUAGES`]).
 ///
+/// For Java, the nearest standard `src/main/java` or `src/test/java`
+/// source set takes precedence over path naming conventions.
+///
 /// `latest.rb`, `contest.py` and `Testimonial.kt` are not tests.
 pub fn is_test_path(path: &str) -> bool {
     let (dirs, file) = path.rsplit_once('/').unwrap_or(("", path));
@@ -50,6 +53,20 @@ pub fn is_test_path(path: &str) -> bool {
         .rsplit_once('.')
         .map(|(_, ext)| ext.to_ascii_lowercase())
         .unwrap_or_default();
+    if extension == "java" {
+        for (index, _) in path.rmatch_indices("src/") {
+            if index > 0 && path.as_bytes()[index - 1] != b'/' {
+                continue;
+            }
+            let source_set = &path[index + "src/".len()..];
+            if source_set.starts_with("main/java/") {
+                return false;
+            }
+            if source_set.starts_with("test/java/") {
+                return true;
+            }
+        }
+    }
     is_test_file_name(file, &extension) || in_test_directory(dirs, &extension)
 }
 
@@ -171,6 +188,7 @@ mod tests {
             "src/main/scala/FooSpec.scala",
             "Tests/AppTests/Helpers.swift",
             "app/src/test/java/com/acme/FakeRepository.kt",
+            "app/src/test/java/com/acme/FakeRepository.java",
             "lib/matplotlib/tests/test_axes.py",
             "backend/app/tests/utils.py",
             "app/javascript/components/__tests__/card.js",
@@ -189,6 +207,8 @@ mod tests {
             "src/contest.py",
             "src/main/kotlin/Testimonial.kt",
             "src/main/kotlin/Test.kt",
+            "src/main/java/com/acme/OrderSpec.java",
+            "module/src/main/java/com/acme/test/OrderTest.java",
             "src/testing.rs",
             "src/attest.go",
             // A domain named "tests" in a Rails application and its engine.

@@ -40,6 +40,9 @@ class Use {
                 return {'element': {'file': 'Probe.java', 'line': 3},
                         'calls': [{'file': 'Probe.java', 'line': 4, 'children': []}]}
             if tool == 'ide_find_references':
+                if request['line'] == 2:
+                    return {'resolvedSymbol': {'kind': 'record', 'name': 'Item', 'file': 'Probe.java', 'line': 2},
+                            'usages': [], 'totalIsExact': True}
                 return {'resolvedSymbol': {'kind': 'constructor', 'name': 'Item',
                                           'file': 'Probe.java', 'line': 3},
                         'usages': [{'file': 'Probe.java', 'line': 4, 'type': 'METHOD_CALL'}],

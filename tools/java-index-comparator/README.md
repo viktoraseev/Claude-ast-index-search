@@ -94,6 +94,16 @@ or error contract. Each check executes the current CLI against a rebuilt index;
 all recorded oracle operations and pagination requests are bound to their
 original scope. Reference checks are planned only for confirmed project
 declarations, rather than lexical keywords and unresolved external names.
+Use `replay.py --mcp-name intellij-index` to resolve the server through Codex
+and refresh checks that need oracle requests absent from the saved evidence.
+Replay retains the original caller expectation and records additive constructor
+corrections only when each added caller has matching MCP and JDK source evidence.
+When the adapter needs additional queries, `--oracle-evidence` can supply them
+from another capture of the same source snapshot and IntelliJ model.
+Repeat `--java-dependency-root` with `audit.py`, `replay.py` or `cycle.py` to
+attach explicit Java source directories to a separate graph. The graph uses
+their signatures, and caller queries report only main-project files. Audit
+and replay fingerprint these sources and rebuild the graph when they change.
 
 The cycle driver automates build, audit, agent work, original-batch replay,
 workspace tests, commit and push. It requires a feature branch and a clean
@@ -102,6 +112,9 @@ replaceable. Failed repair tests or builds return to the agent with the original
 evidence and failure logs, without committing. After a complete audit it reruns workspace tests and creates or
 verifies an upstream PR at the tested commit. Missing contracts prevent that
 final step.
+
+The audit's `--problem-limit` counts mismatches. Unsupported checks stay in
+the evidence and prevent completion.
 
 When Index MCP uses a separately generated IntelliJ project, pass its opened
 directory with `--mcp-idea-model` to `audit.py` or `cycle.py`. Keep

@@ -17,6 +17,60 @@ class ConstructorScopeCompletenessTests(unittest.TestCase):
     check_name = partial.ConstructorPartialScopeTests.check_name
     prepare = partial.ConstructorPartialScopeTests.prepare
 
+    def test_local_class_constructor_does_not_require_cross_file_scope(self):
+        (self.root / 'Probe.java').write_text('''package fixture;
+class Probe {
+ static Object local() {
+  class Item {
+   Item(int value) {}
+  }
+  return new Item(1);
+ }
+}
+''')
+        (self.root / 'Use.java').write_text('''package fixture;
+class Use {
+ static Object external() { return new Other.Item(1); }
+}
+class Other { record Item(int value) {} }
+''')
+        compiled = subprocess.run(['javac', '-d', str(self.directory / 'compiled'),
+                                   str(self.root / 'Probe.java'), str(self.root / 'Use.java')],
+                                  capture_output=True, timeout=30)
+        self.assertEqual(compiled.returncode, 0, 'authored local constructor sources must compile')
+        self.fixture.cli('rebuild', '--force')
+        self.plan()
+
+        def response(tool, request):
+            if tool == 'ide_call_hierarchy':
+                return {'element': {'file': 'Probe.java', 'line': 5},
+                        'calls': [{'file': 'Probe.java', 'line': 3, 'children': []}]}
+            self.assertEqual(tool, 'ide_find_references')
+            return {'resolvedSymbol': {'kind': 'constructor', 'name': 'Item',
+                                      'file': 'Probe.java', 'line': 5},
+                    'usages': [{'file': 'Probe.java', 'line': 7, 'type': 'METHOD_CALL'}],
+                    'totalIsExact': True}
+
+        self.oracle.call.side_effect = response
+        result = self.check_name('Item')
+        self.assertEqual(result['verdict'], 'pass', (result['error'], result['diff_json']))
+        self.assertEqual(json.loads(result['actual_json'])['items'], [['Probe.java', 3, 'local']])
+
+        probe = self.root / 'Probe.java'
+        probe.write_text(probe.read_text().replace('return new Item(1);', 'return null;'))
+        self.fixture.cli('rebuild', '--force')
+        self.plan()
+
+        def no_callers(tool, request):
+            reply = response(tool, request)
+            reply['calls' if tool == 'ide_call_hierarchy' else 'usages'] = []
+            return reply
+
+        self.oracle.call.side_effect = no_callers
+        result = self.check_name('Item')
+        self.assertEqual(result['verdict'], 'pass', (result['error'], result['diff_json']))
+        self.assertEqual(json.loads(result['actual_json'])['items'], [])
+
     def test_searchable_constructor_cannot_certify_an_unsearchable_external_caller(self):
         self.prepare()
         original = self.oracle.call.side_effect

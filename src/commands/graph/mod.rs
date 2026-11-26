@@ -2349,6 +2349,41 @@ mod tests {
     use super::*;
 
     #[test]
+    fn java_constructor_aliases_resolve_without_stored_references() {
+        let base = Path::new(env!("CARGO_MANIFEST_DIR")).join(".artifacts/tests");
+        std::fs::create_dir_all(&base).unwrap();
+        let root = tempfile::tempdir_in(base).unwrap();
+        std::fs::write(
+            root.path().join("Probe.java"),
+            "class Probe {\n Probe() {}\n Probe(int value) { this(); }\n}\n",
+        )
+        .unwrap();
+        let mut conn = Connection::open_in_memory().unwrap();
+        db::init_db(&conn).unwrap();
+        crate::indexer::index_directory(&mut conn, root.path(), false, false).unwrap();
+        let refs: i64 = conn
+            .query_row("SELECT count(*) FROM refs", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(refs, 0);
+        let seed = db::get_file_symbols(&conn, root.path().to_str(), "Probe.java")
+            .unwrap()
+            .into_iter()
+            .find(|symbol| symbol.kind == "function" && symbol.line == 2)
+            .unwrap();
+        let seeds = [seed];
+        let transient =
+            transient_java_dependents(&conn, root.path(), &seeds, 10, |_| true).unwrap();
+        resolve::build_symbol_graph(&mut conn, root.path(), false).unwrap();
+        let stored = resolved_dependents_of_filtered(&conn, &seeds, 10, |_| true)
+            .unwrap()
+            .unwrap();
+        for pages in [transient, stored] {
+            assert_eq!(pages[0].len(), 1);
+            assert_eq!(pages[0][0].line, 3);
+        }
+    }
+
+    #[test]
     fn java_seed_union_keeps_owners_kinds_scope_and_limits() {
         let base = Path::new(env!("CARGO_MANIFEST_DIR")).join(".artifacts/tests");
         std::fs::create_dir_all(&base).unwrap();

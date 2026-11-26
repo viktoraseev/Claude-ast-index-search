@@ -1110,7 +1110,15 @@ where
 /// The tree is walked in parallel and sorted afterwards, so the order does not
 /// depend on which thread reached a file first.
 pub fn project_source_files(root: &Path, extensions: &[&str]) -> Result<Vec<PathBuf>> {
-    let Some(walker) = project_walker(root)? else {
+    project_source_files_in(root, extensions, &[])
+}
+
+fn project_source_files_in(
+    root: &Path,
+    extensions: &[&str],
+    directories: &[PathBuf],
+) -> Result<Vec<PathBuf>> {
+    let Some(walker) = project_walker_in(root, directories)? else {
         return Ok(Vec::new());
     };
     let extensions: HashSet<&str> = extensions.iter().copied().collect();
@@ -1391,6 +1399,10 @@ where
 /// Parallel walker over selected roots, using the indexer's ignore rules.
 /// Unknown or missing subtrees have no walker.
 fn project_walker(root: &Path) -> Result<Option<ignore::WalkParallel>> {
+    project_walker_in(root, &[])
+}
+
+fn project_walker_in(root: &Path, directories: &[PathBuf]) -> Result<Option<ignore::WalkParallel>> {
     let roots = project_search_roots(root)?;
     let Some(first) = roots.first() else {
         return Ok(None);
@@ -1408,12 +1420,20 @@ fn project_walker(root: &Path) -> Result<Option<ignore::WalkParallel>> {
         wb.add(extra);
     }
     let walk_roots: HashSet<PathBuf> = roots.iter().cloned().collect();
+    // Retain ancestors of a selected directory so its inherited ignore rules
+    // are read from the same roots as an unscoped walk.
+    let directories = directories.to_vec();
     wb.hidden(true)
         .git_ignore(use_git)
         .git_exclude(use_git)
         .filter_entry(move |entry| {
             !crate::indexer::is_excluded_dir(entry)
                 && !(entry.depth() > 0 && walk_roots.contains(entry.path()))
+                && (directories.is_empty()
+                    || directories.iter().any(|directory| {
+                        entry.path().starts_with(directory)
+                            || directory.starts_with(entry.path())
+                    }))
         })
         .threads(num_cpus());
     if let Some(ref arc) = arc_root {

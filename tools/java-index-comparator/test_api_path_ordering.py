@@ -19,6 +19,10 @@ class ApiPathOrderingTests(unittest.TestCase):
             root = directory / 'project'
             (root / '.git').mkdir(parents=True)
             (root / 'api/Branch').mkdir(parents=True)
+            (root / 'api-extra').mkdir()
+            (root / 'api-extra/Outside.java').write_text('public class Outside {}\n')
+            (root / '.gitignore').write_text('/api/Hidden.java\n')
+            (root / 'api/Hidden.java').write_text('public class Hidden {}\n')
             sources = {'api/Branch.java': 'public class Branch {}\n',
                        'api/Branch/Nested.java': 'public class Nested {}\n',
                        'api/BranchExtra.java': 'public class BranchExtra {}\n'}
@@ -37,6 +41,10 @@ class ApiPathOrderingTests(unittest.TestCase):
                 page = fixture.cli('api', 'api', '--limit', str(limit))
                 self.assertEqual([(row['path'], row['line']) for row in page['items']],
                                  expected['locations'][:limit])
+            (root / 'api/Branch/Unindexed.java').write_text('public class Unindexed {}\n')
+            nested = fixture.cli('api', 'api/Branch', '--limit', '10')
+            self.assertEqual([row['path'] for row in nested['items']],
+                             ['api/Branch/Nested.java', 'api/Branch/Unindexed.java'])
 
 
 if __name__ == '__main__':

@@ -111,3 +111,57 @@ fn callers_local_flag_excludes_subtrees() {
         "subtree must be excluded under --local: {out}"
     );
 }
+
+#[test]
+fn java_call_tree_local_scope_excludes_same_named_subtree_seeds() {
+    let tmp = TempDir::new().unwrap();
+    let cache = TempDir::new().unwrap();
+    let project = tmp.path().join("project");
+    write(
+        &project.join("Probe.java"),
+        "import dependency.Library;
+class Probe {
+    void leaf() {}
+    void localCaller() { leaf(); }
+    void libraryCaller(Library library) { library.leaf(); }
+}
+",
+    );
+    write(
+        &tmp.path().join("dependency/Library.java"),
+        "package dependency; public class Library { public void leaf() {} }",
+    );
+    for args in [
+        &["rebuild", "--force"][..],
+        &["subtree", "add", "dependency", "../dependency"][..],
+        &["rebuild", "--force"][..],
+        &["graph", "build"][..],
+    ] {
+        let result = run(&project, cache.path(), args);
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+    }
+    let unrestricted = run(
+        &project,
+        cache.path(),
+        &["call-tree", "leaf", "--depth", "1"],
+    );
+    assert!(unrestricted.status.success());
+    let output = stdout(&unrestricted);
+    assert!(
+        output.contains("localCaller") && output.contains("libraryCaller"),
+        "{output}"
+    );
+    let scoped = run(
+        &project,
+        cache.path(),
+        &["--local", "call-tree", "leaf", "--depth", "1"],
+    );
+    assert!(scoped.status.success());
+    let output = stdout(&scoped);
+    assert!(output.contains("localCaller"), "{output}");
+    assert!(!output.contains("libraryCaller"), "{output}");
+}

@@ -59,7 +59,7 @@ class AccessorPaginationTests(unittest.TestCase):
 
     def test_incomplete_terminal_page_never_becomes_empty_truth(self):
         for flags in ({'truncated': True}, {'stale': True}, {'incomplete': True},
-                      {'hasMore': True}, {'totalIsExact': False}):
+                      {'hasMore': True}, {'totalIsExact': False}, {'totalCount': 1}):
             with self.subTest(flags=flags):
                 self.fixture.client.call.side_effect = None
                 self.fixture.client.call.return_value = self.first_page([], **flags)
@@ -72,6 +72,50 @@ class AccessorPaginationTests(unittest.TestCase):
         with self.assertRaises(contracts.UnsupportedHierarchy):
             self.owners()
         self.assertEqual(self.fixture.client.call.call_count, 2)
+
+    def test_abstract_method_references_bind_the_selected_method_identity(self):
+        self.anchor['kind'] = 'method'
+        response = self.first_page([self.usage(4)])
+        response['resolvedSymbol']['kind'] = 'abstract method'
+        self.fixture.client.call.return_value = response
+        self.assertEqual(self.owners(), {('Use.java', 3, 'first')})
+
+    def test_variable_reference_requires_exact_value_syntax(self):
+        self.fixture.client.call.return_value = self.first_page([
+            self.usage(4, 'VARIABLE'), self.usage(8),
+        ])
+        with self.assertRaisesRegex(contracts.UnsupportedHierarchy, 'exact value syntax'):
+            self.owners()
+        self.fixture.structure.return_value.append({
+            'kind': 'usage', 'usage_kind': 'value', 'name': 'value', 'line': 4, 'column': 12,
+        })
+        self.assertEqual(self.owners(), {('Use.java', 7, 'second')})
+
+    def test_truncated_search_retries_disjoint_filename_groups(self):
+        with self.fixture.state:
+            self.fixture.state.executemany('INSERT INTO file_inventory VALUES (?,?,?,?,?,?)', [
+                (path, '.java', 'file', 0, 0, '') for path in ('box/Box.java', 'other/Use.java')])
+        truncated = self.first_page([self.usage(4)], truncated=True, totalCount=1000)
+        self.fixture.client.call.side_effect = [
+            truncated, truncated, self.first_page([]),
+            self.first_page([{**self.usage(8), 'file': 'other/Use.java'}]),
+        ]
+        self.assertEqual(self.owners(), {('other/Use.java', 7, 'second')})
+        calls = self.fixture.client.call.call_args_list
+        self.assertEqual([call.args[1].get('paths') for call in calls],
+                         [None, ['**/Box.java', '**/Use.java'], ['**/Box.java'], ['**/Use.java']])
+        self.assertEqual(self.fixture.state.execute('SELECT count(*) FROM pages').fetchone()[0], 4)
+
+    def test_partition_cannot_accept_truncated_single_filename_or_uninventoried_hit(self):
+        with self.fixture.state:
+            self.fixture.state.execute('INSERT INTO file_inventory VALUES (?,?,?,?,?,?)',
+                                       ('nested/Use.java', '.java', 'file', 0, 0, ''))
+        truncated = self.first_page([], truncated=True)
+        for partition in (truncated, self.first_page([self.usage(4)])):
+            with self.subTest(partition=partition):
+                self.fixture.client.call.side_effect = [truncated, partition]
+                with self.assertRaises(contracts.UnsupportedHierarchy):
+                    self.owners()
 
     def test_independent_syntax_distinguishes_calls_from_field_values(self):
         self.fixture.structure.return_value += [

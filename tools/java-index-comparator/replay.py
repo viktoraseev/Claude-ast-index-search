@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
 """Replay a stored problem batch through the live production CLI fixture."""
 import argparse
+from collections import Counter
+from contextlib import ExitStack
+import fcntl
 import hashlib
 import json
 from pathlib import Path
@@ -8,8 +11,13 @@ import sqlite3
 import sys
 
 from audit import Fixture, InvocationOracle, SCHEMA, check_scope_filter
-from build_index import build_ast_index, capture_binary, freeze_binary
-from common import McpRemoteError, StreamableHttpMcpClient, ToolError, adapter_digest, canonical_json, connect, file_sha256, source_snapshot, stable_id
+from build_index import (build_ast_index, capture_binary, freeze_binary,
+                         java_dependency_snapshots, prepare_java_dependency_graph)
+from common import (
+    McpRemoteError, StreamableHttpMcpClient, ToolError, adapter_digest, canonical_json,
+    connect, discover_mcp_url, file_sha256, reject_invalid_adapter_snapshot, source_snapshot,
+    stable_id, verify_adapter_snapshot,
+)
 from oracle_store import OracleStore
 import mobile_contracts
 import text_snapshot
@@ -88,12 +96,31 @@ class ArchiveOracle:
     def __init__(self, source, check_id, live=None, *, diagnostics=None):
         self.source, self.check_id, self.live = source, check_id, live
         self.diagnostics = diagnostics
+        self.request_table = None
+        self.lookup_sql = ("SELECT response_json FROM pages WHERE check_id=? "
+                           "AND tool=? AND request_json=? ORDER BY page LIMIT 1")
+        if source.execute("SELECT 1 FROM pages WHERE check_id=? AND page>=512 LIMIT 1",
+                          (check_id,)).fetchone():
+            # Keep the archived database read-only. Index request keys and page
+            # numbers on the replay connection, with response bodies left in place.
+            table = 'replay_requests_' + hashlib.sha256(check_id.encode()).hexdigest()
+            self.request_table = table
+            source.execute(f"""CREATE TEMP TABLE IF NOT EXISTS {table} AS
+                SELECT tool,request_json,min(page) AS page FROM pages WHERE check_id=?
+                GROUP BY tool,request_json""", (check_id,))
+            source.execute(f"CREATE UNIQUE INDEX IF NOT EXISTS temp.{table}_key ON {table}(tool,request_json)")
+            self.lookup_sql = (f"SELECT response_json FROM pages WHERE check_id=? AND page="
+                               f"(SELECT page FROM temp.{table} WHERE tool=? AND request_json=?)")
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        if self.request_table is not None:
+            self.source.execute(f'DROP TABLE IF EXISTS temp.{self.request_table}')
 
     def call(self, tool, arguments):
-        row = self.source.execute(
-            "SELECT response_json FROM pages WHERE check_id=? AND tool=? AND request_json=? ORDER BY page LIMIT 1",
-            (self.check_id, tool, canonical_json(arguments)),
-        ).fetchone()
+        row = self.source.execute(self.lookup_sql, (self.check_id, tool, canonical_json(arguments))).fetchone()
         if row is not None:
             return json.loads(row[0])
         if self.live is None:
@@ -242,6 +269,79 @@ def constructor_reference_correction(source, state, check, current):
         return None
 
 
+def constructor_source_correction(state, check, current):
+    """Keep the archived caller set and justify each new constructor caller."""
+    if check['feature'] != call_hierarchy_contracts.FEATURE or current['verdict'] != 'pass':
+        return None
+    try:
+        old, new = json.loads(check['expected_json']), json.loads(current['expected_json'])
+        if old.keys() != new.keys() or any(old[key] != new[key] for key in old.keys() - {'source', 'items'}):
+            return None
+        prefix = old['source'] + '; '
+        if not new['source'].startswith(prefix):
+            return None
+        proof_kinds = {
+            call_hierarchy_contracts.TYPE_REFERENCE_SOURCE: {'constructor_call', 'constructor_reference'},
+            call_hierarchy_contracts.DELEGATION_SOURCE: {'this_delegation'},
+            call_hierarchy_contracts.SUPER_SOURCE: {'super_constructor'},
+            call_hierarchy_contracts.ENUM_SOURCE: {'enum_constant'},
+        }
+        sources = new['source'].removeprefix(prefix).split('; ')
+        if any(item not in proof_kinds for item in sources):
+            return None
+        syntax = set().union(*(proof_kinds[item] for item in sources))
+        before, after = set(map(tuple, old['items'])), set(map(tuple, new['items']))
+        added = after - before
+        difference = json.loads(check['diff_json'])
+        if not added or before - after or len(after) > call_hierarchy_contracts.MAX_CALLERS \
+                or difference.get('missing') or not added <= set(map(tuple, difference['unexpected'])) \
+                or json.loads(current['actual_json']) != {'items': new['items']}:
+            return None
+        bindings = []
+        for owner in sorted(added):
+            row = state.execute('''SELECT proof_json FROM call_hierarchy_constructor_proofs
+                WHERE check_id=? AND path=? AND line=? AND name=?''', (check['id'], *owner)).fetchone()
+            if row is None:
+                return None
+            proof = json.loads(row[0])
+            if proof['syntax'] not in syntax:
+                return None
+            bindings.append({'item': list(owner), **proof})
+        return {'source': 'exact-mcp-position+jdk-construction', 'bindings': bindings}
+    except (KeyError, IndexError, TypeError, ValueError, sqlite3.Error):
+        return None
+
+
+def additional_caller_queries_proof(source, state, check, current):
+    """Verify a count change by retaining every complete archived query and reply."""
+    if source is None or check['feature'] != call_hierarchy_contracts.FEATURE or current['verdict'] != 'pass':
+        return None
+    old, new = json.loads(check['expected_json']), json.loads(current['expected_json'])
+    if not isinstance(old, dict) or not isinstance(new, dict):
+        return None
+    old_count, new_count = old.get('queries'), new.get('queries')
+    if type(old_count) is not int or type(new_count) is not int \
+            or not 0 < old_count < new_count <= call_hierarchy_contracts.MAX_CALLERS \
+            or dict(old, queries=new_count) != new \
+            or json.loads(current['actual_json']) != {'items': new.get('items')}:
+        return None
+
+    def fingerprints(connection):
+        rows = connection.execute("""SELECT tool,request_json,response_json FROM pages
+            WHERE check_id=? AND tool IN ('ide_call_hierarchy','ide_find_references') LIMIT ?""",
+                                  (check['id'], new_count + 1))
+        return Counter(hashlib.sha256(canonical_json(tuple(row)).encode()).digest() for row in rows)
+
+    try:
+        original, replayed = fingerprints(source), fingerprints(state)
+    except sqlite3.Error:
+        return None
+    if sum(original.values()) != old_count or sum(replayed.values()) != new_count or original - replayed:
+        return None
+    return {'source': 'complete-archived-caller-queries', 'retained_queries': old_count,
+            'additional_queries': new_count - old_count}
+
+
 def preserve_expected_truth(state, check, source=None):
     """Keep archived failure truth separate from a newer adapter's expectation.
 
@@ -257,7 +357,11 @@ def preserve_expected_truth(state, check, source=None):
         return
     changed = (current['expected_json'] is not None
                and json.loads(current['expected_json']) != json.loads(check['expected_json']))
-    correction = constructor_reference_correction(source, state, check, current) if changed else None
+    correction = None
+    if changed:
+        correction = (constructor_reference_correction(source, state, check, current)
+                      or constructor_source_correction(state, check, current)
+                      or additional_caller_queries_proof(source, state, check, current))
     with state:
         if correction is not None:
             state.execute('INSERT OR REPLACE INTO replay_expectation_corrections VALUES (?,?,?,?)',
@@ -280,14 +384,20 @@ def preserve_expected_truth(state, check, source=None):
                       (check['expected_json'], check['id']))
 
 
-def replay(evidence: Path, root: Path, binary: Path, output: Path, limit: int = 100, *, mcp_url: str | None = None, oracle_evidence: Path | None = None) -> dict:
+def replay(evidence: Path, root: Path, binary: Path, output: Path, limit: int = 100, *,
+           mcp_url: str | None = None, oracle_evidence: Path | None = None,
+           java_dependency_roots: tuple[Path, ...] = ()) -> dict:
     root, binary, output = root.resolve(), binary.resolve(), output.resolve()
     if output == root or root in output.parents:
         raise ToolError("replay artifacts must be outside the target project")
+    dependency_snapshots = java_dependency_snapshots(root, java_dependency_roots)
     source = connect(evidence, read_only=True)
     archive = None
+    batch_source = None
+    lock = None
     try:
         metadata = dict(source.execute("SELECT key,value FROM metadata"))
+        reject_invalid_adapter_snapshot(metadata)
         snapshot, source_files = source_snapshot(root)
         inventory_hash = mobile_contracts.inventory_snapshot(root)
         if str(root) != metadata.get("project_root") or snapshot != metadata.get("snapshot_sha256"):
@@ -297,37 +407,58 @@ def replay(evidence: Path, root: Path, binary: Path, output: Path, limit: int = 
         if oracle_evidence is not None:
             archive = connect(oracle_evidence, read_only=True)
             archived_metadata = dict(archive.execute("SELECT key,value FROM metadata"))
+            reject_invalid_adapter_snapshot(archived_metadata)
             if archived_metadata.get('project_root') != str(root) or archived_metadata.get('snapshot_sha256') != snapshot:
                 raise ToolError('supplemental oracle target differs from the captured source snapshot')
             if archived_metadata.get('inventory_sha256', inventory_hash) != inventory_hash:
                 raise ToolError('supplemental oracle file-type inventory differs from target')
+            if archived_metadata.get('mcp_idea_model_sha256') != metadata.get('mcp_idea_model_sha256'):
+                raise ToolError('supplemental oracle IntelliJ model differs from captured evidence')
         binary, binary_hash = capture_binary(binary, output / 'binaries')
+        contract = adapter_digest()
         epoch = stable_id({"evidence": str(evidence.resolve()), "snapshot": snapshot, "inventory": inventory_hash, "binary": binary_hash, "limit": limit,
-                           "fixture": adapter_digest(), "mcp_url": mcp_url,
+                           "fixture": contract, "mcp_url": mcp_url,
+                           "java_dependency_sources": dependency_snapshots,
                            "oracle_evidence": str(oracle_evidence.resolve()) if oracle_evidence else None})[:20]
         directory = output / epoch
+        directory.mkdir(parents=True, exist_ok=True)
+        lock = (directory / 'replay.lock').open('a')
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as error:
+            raise ToolError('another replay is already running for this input snapshot') from error
         binary = freeze_binary(binary, directory, binary_hash)
         database = directory / "index.sqlite"
         build_ast_index(str(binary), root, database, snapshot)
+        dependency_graph = prepare_java_dependency_graph(binary, root, database, snapshot, dependency_snapshots)
         state = connect(directory / "verification.sqlite")
         try:
             state.executescript(SCHEMA)
-            state.execute('''CREATE TABLE IF NOT EXISTS replay_expectation_conflicts(
+            reject_invalid_adapter_snapshot(dict(state.execute("SELECT key,value FROM metadata")))
+            state.executescript('''CREATE TABLE IF NOT EXISTS replay_finished(
+                check_id TEXT PRIMARY KEY REFERENCES checks(id), refreshed INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS replay_expectation_conflicts(
                 check_id TEXT PRIMARY KEY REFERENCES checks(id), expected_json TEXT NOT NULL,
                 verdict TEXT, diff_json TEXT, error TEXT
-            )''')
-            state.execute('''CREATE TABLE IF NOT EXISTS replay_expectation_corrections(
+            );
+            CREATE TABLE IF NOT EXISTS replay_expectation_corrections(
                 check_id TEXT PRIMARY KEY REFERENCES checks(id), original_expected_json TEXT NOT NULL,
                 expected_json TEXT NOT NULL, proof_json TEXT NOT NULL
-            )''')
+            );''')
             with state:
                 state.executemany("INSERT OR REPLACE INTO metadata VALUES (?,?)", {
                     "project_root": str(root), "snapshot_sha256": snapshot,
                     "binary_sha256": binary_hash, "original_evidence": str(evidence.resolve()),
-                    "fixture_sha256": adapter_digest(),
+                    "fixture_sha256": contract,
                     "inventory_sha256": inventory_hash,
                     "audit_scope": metadata.get('audit_scope', 'all'),
+                    "java_dependency_sources": canonical_json(dependency_snapshots),
                 }.items())
+                state.executemany("INSERT OR REPLACE INTO metadata VALUES (?,?)", (
+                    (key, metadata[key]) for key in ('mcp_idea_model', 'mcp_idea_model_sha256')
+                    if key in metadata
+                ))
                 state.executemany("INSERT OR REPLACE INTO coverage VALUES (?,?,?)",
                                   source.execute("SELECT feature,status,reason FROM coverage"))
             live = None
@@ -345,18 +476,20 @@ def replay(evidence: Path, root: Path, binary: Path, output: Path, limit: int = 
             if oracle_evidence is not None:
                 with state:
                     state.execute("INSERT OR REPLACE INTO metadata VALUES ('supplemental_oracle_evidence',?)", (str(oracle_evidence.resolve()),))
-            refreshed = 0
             snapshot_copied = False
             fixture = None
             hierarchy_ready = False
             has_text_snapshot = source.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='text_snapshot_dependencies'").fetchone()
-            for check in problem_batch(source, limit):
-                existing = state.execute("SELECT status FROM checks WHERE id=?", (check["id"],)).fetchone()
-                if existing and existing[0] == "complete":
-                    preserve_expected_truth(state, check, source)
+            # The streamed cursor must use a separate connection so refreshing a
+            # case can create and drop temporary request indexes on source.
+            batch_source = connect(evidence, read_only=True)
+            for processed, check in enumerate(problem_batch(batch_source, limit), 1):
+                if processed % 128 == 0:
+                    verify_adapter_snapshot(state, contract, adapter_digest())
+                if state.execute("SELECT 1 FROM replay_finished WHERE check_id=?", (check["id"],)).fetchone():
                     continue
                 with state:
-                    state.execute("INSERT OR REPLACE INTO checks(id,feature,subject) VALUES (?,?,?)", (check["id"], check["feature"], check["subject"]))
+                    state.execute("INSERT OR IGNORE INTO checks(id,feature,subject) VALUES (?,?,?)", (check["id"], check["feature"], check["subject"]))
                 oracle = StoredOracle(source, check["id"], diagnostics=state, subject=check['subject'])
                 batch_text = bool(has_text_snapshot and source.execute('SELECT 1 FROM text_snapshot_dependencies WHERE check_id=?', (check['id'],)).fetchone())
                 if batch_text and not snapshot_copied:
@@ -364,7 +497,7 @@ def replay(evidence: Path, root: Path, binary: Path, output: Path, limit: int = 
                     snapshot_copied = True
                 if fixture is None:
                     fixture = Fixture(root, binary, database, state, oracle, schedule_followups=False,
-                                      batch_text=batch_text)
+                                      batch_text=batch_text, dependency_graph=dependency_graph)
                 else:
                     # One immutable source/index session, not one full-project
                     # fingerprint validation per case. Keep each recorded
@@ -374,6 +507,10 @@ def replay(evidence: Path, root: Path, binary: Path, output: Path, limit: int = 
                     if fixture._text_snapshot is not None:
                         fixture._text_snapshot.client = oracle
                 if check['feature'] in call_hierarchy_contracts.FEATURES | graph_mcp_contracts.FEATURES | call_tree_mcp_contracts.FEATURES and not hierarchy_ready:
+                    if source.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='file_inventory'").fetchone():
+                        with state:
+                            state.executemany('INSERT OR IGNORE INTO file_inventory VALUES (?,?,?,?,?,?)',
+                                source.execute("SELECT * FROM file_inventory WHERE extension='.java'"))
                     call_hierarchy_contracts.plan_methods(state, root, source_files, fixture.structure,
                                                           schedule_checks=False)
                     hierarchy_ready = True
@@ -411,36 +548,70 @@ def replay(evidence: Path, root: Path, binary: Path, output: Path, limit: int = 
                 except ToolError as error:
                     with state:
                         state.execute("UPDATE checks SET verdict='error',error=? WHERE id=?", (str(error), check["id"]))
-                outcome = state.execute("SELECT verdict FROM checks WHERE id=?", (check['id'],)).fetchone()[0]
-                if (live is not None or archive is not None) and outcome in {'unsupported', 'error'}:
+                outcome, error = state.execute("SELECT verdict,error FROM checks WHERE id=?",
+                                               (check['id'],)).fetchone()
+                refreshed = (live is not None or archive is not None) and outcome in {'unsupported', 'error'}
+                if refreshed:
                     # New normalization may need narrower queries or references
                     # beyond a formerly unsupported response. Recollect the same
                     # feature/subject live; retain the original evidence unchanged.
-                    refreshed_oracle = ArchiveOracle(archive, check['id'], live, diagnostics=state) if archive is not None else live
-                    refreshed_fixture = Fixture(root, binary, database, state, refreshed_oracle, schedule_followups=False)
-                    # The replay pins its source/index/binary for the whole batch.
-                    # Changing only the oracle must not rebuild the same graph.
-                    if check['feature'] in call_hierarchy_contracts.FEATURES | graph_mcp_contracts.FEATURES \
-                            and getattr(fixture, '_call_hierarchy_graph_ready', False):
-                        refreshed_fixture._call_hierarchy_graph_ready = True
-                    refreshed_fixture.evaluate(check)
-                    refreshed += 1
+                    with ExitStack() as oracle_context:
+                        refreshed_oracle = live
+                        if archive is not None:
+                            refreshed_oracle = oracle_context.enter_context(
+                                ArchiveOracle(archive, check['id'], live, diagnostics=state))
+                        refreshed_fixture = Fixture(root, binary, database, state, refreshed_oracle,
+                                                    schedule_followups=False, dependency_graph=dependency_graph)
+                        # Reuse the graph pinned to this replay's source and binary.
+                        if check['feature'] in call_hierarchy_contracts.FEATURES | graph_mcp_contracts.FEATURES \
+                                and getattr(fixture, '_call_hierarchy_graph_ready', False):
+                            refreshed_fixture._call_hierarchy_graph_ready = True
+                        if archive is not None and error in {
+                            'recorded oracle page is missing',
+                            'replay tool differs from the recorded oracle operation',
+                            'replay request differs from the recorded oracle scope/query',
+                            'recorded oracle operations were not all replayed',
+                        } and oracle.has_tool:
+                            # A changed request sequence can extend the original
+                            # evidence without replacing its exact replies.
+                            with ArchiveOracle(source, check['id'], refreshed_oracle, diagnostics=state) as combined:
+                                refreshed_fixture.client = combined
+                                refreshed_fixture.evaluate(check)
+                            outcome = state.execute('SELECT verdict FROM checks WHERE id=?',
+                                                    (check['id'],)).fetchone()[0]
+                        if outcome in {'unsupported', 'error'}:
+                            refreshed_fixture.client = refreshed_oracle
+                            if refreshed_fixture._text_snapshot is not None:
+                                refreshed_fixture._text_snapshot.client = refreshed_oracle
+                            refreshed_fixture.evaluate(check)
                 preserve_expected_truth(state, check, source)
+                # Evaluation can checkpoint an intermediate verdict before
+                # archived-page validation and the live oracle retry.
+                with state:
+                    state.execute("INSERT INTO replay_finished VALUES (?,?)", (check["id"], refreshed))
+            verify_adapter_snapshot(state, contract, adapter_digest())
+            if java_dependency_snapshots(root, java_dependency_roots) != dependency_snapshots:
+                raise ToolError('Java dependency sources changed during replay. Verification is invalid')
             if source_snapshot(root)[0] != snapshot or mobile_contracts.inventory_snapshot(root) != inventory_hash or file_sha256(binary) != binary_hash:
                 raise ToolError("sources or binary changed during replay; verification is invalid")
             counts = {row[0]: row[1] for row in state.execute("SELECT verdict,count(*) FROM checks GROUP BY verdict")}
             remaining = state.execute("SELECT count(*) FROM checks WHERE status!='complete'").fetchone()[0]
             conflicts = state.execute('SELECT count(*) FROM replay_expectation_conflicts').fetchone()[0]
             corrections = state.execute('SELECT count(*) FROM replay_expectation_corrections').fetchone()[0]
-            return {"counts": counts, "refreshed_checks": refreshed, "oracle_expectation_conflicts": conflicts,
+            refreshed_checks = state.execute('SELECT coalesce(sum(refreshed),0) FROM replay_finished').fetchone()[0]
+            return {"counts": counts, "refreshed_checks": refreshed_checks, "oracle_expectation_conflicts": conflicts,
                     "oracle_expectation_corrections": corrections,
                     "verified": bool(counts.get("pass")) and not remaining and not conflicts and not any(counts.get(key) for key in ("fail", "unsupported", "error")),
                     "verification": str(directory / "verification.sqlite")}
         finally:
             state.close()
     finally:
+        if lock is not None:
+            lock.close()
         if archive is not None:
             archive.close()
+        if batch_source is not None:
+            batch_source.close()
         source.close()
 
 
@@ -452,12 +623,19 @@ def main():
     parser.add_argument("--output-dir", required=True, type=Path)
     parser.add_argument("--limit", type=int, default=100)
     parser.add_argument("--oracle-evidence", type=Path, help="Supplemental captured operations from the identical target snapshot")
-    parser.add_argument("--mcp-url", help="Read-only oracle for checks requiring new partition/normalization requests")
+    parser.add_argument("--java-dependency-root", type=Path, action='append', default=[],
+                        help="Attach an explicit Java source directory to the replay graph")
+    oracle = parser.add_mutually_exclusive_group()
+    oracle.add_argument("--mcp-url", help="Read-only oracle for checks requiring new partition/normalization requests")
+    oracle.add_argument("--mcp-name", help="Read-only MCP server name from the Codex configuration")
     args = parser.parse_args()
     if args.limit < 1:
         parser.error("limit must be positive")
     try:
-        result = replay(args.evidence, args.project_root, args.ast_index, args.output_dir, args.limit, mcp_url=args.mcp_url, oracle_evidence=args.oracle_evidence)
+        mcp_url = discover_mcp_url(args.mcp_name) if args.mcp_name else args.mcp_url
+        result = replay(args.evidence, args.project_root, args.ast_index, args.output_dir, args.limit,
+                        mcp_url=mcp_url, oracle_evidence=args.oracle_evidence,
+                        java_dependency_roots=tuple(args.java_dependency_root))
         print(canonical_json(result))
         return 0 if result["verified"] else 1
     except (ToolError, OSError) as error:

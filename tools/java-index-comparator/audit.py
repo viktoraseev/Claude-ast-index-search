@@ -31,9 +31,11 @@ from common import (
     StreamableHttpMcpClient, ToolError, McpRemoteError, canonical_json, connect,
     discover_mcp_url, java_identifier_candidates, now_ms, source_snapshot, stable_id,
     java_code_without_literals, adapter_digest,
-    file_sha256, java_files,
+    file_sha256, is_archive_member_path, java_files, reject_invalid_adapter_snapshot,
+    verify_adapter_snapshot,
 )
-from build_index import build_ast_index, capture_binary, freeze_binary
+from build_index import (build_ast_index, capture_binary, freeze_binary,
+                         java_dependency_snapshots, prepare_java_dependency_graph)
 from java_structure import structure_server
 from oracle_store import Metrics, OracleStore, Reply, ReplyCache, SCHEMA as ORACLE_SCHEMA
 import mobile_contracts
@@ -213,7 +215,7 @@ def next_check(state: sqlite3.Connection):
 
 
 class InvocationOracle:
-    READ_ONLY = {"ide_find_class", "ide_find_symbol", "ide_find_file", "ide_find_references",
+    READ_ONLY = {"ide_find_class", "ide_find_symbol", "ide_find_file", "ide_find_definition", "ide_find_references",
                  "ide_find_implementations", "ide_type_hierarchy", "ide_search_text", "ide_call_hierarchy"}
 
     def __init__(self, client: Any, state: sqlite3.Connection, *, metrics=None,
@@ -271,7 +273,7 @@ class InvocationOracle:
             bounded_prefix = (isinstance(rows, list) and len(rows) >= 500
                               and all(isinstance(row, dict) for row in rows)
                               and not (capture.get('hasMore') and not capture.get('nextCursor')))
-            if key is not None and isinstance(capture, Reply) and not any(capture.get(flag) for flag in ('stale', 'truncated')) and \
+            if key is not None and isinstance(capture, Reply) and not any(capture.get(flag) for flag in ('stale', 'truncated', 'incomplete')) and \
                     (bounded_prefix or not any(capture.get(flag) for flag in ('hasMore', 'nextCursor'))):
                 self.state.execute('INSERT OR REPLACE INTO oracle_cache VALUES (?,?)', (key, capture.response_id))
                 self.memory.put(key, capture)
@@ -410,7 +412,12 @@ def complete_items(value: Any, field: str = "items") -> list[dict[str, Any]]:
     return value[field]
 
 
-def run_command(command: list[str], root: Path, environment: dict[str, str], timeout: int = 120) -> str:
+def run_command(command: list[str], root: Path, environment: dict[str, str], timeout: int | None = None) -> str:
+    if timeout is None:
+        arguments = command[3:] if command[1:2] == ['--format'] else command[1:]
+        # Graph construction visits the full project before the first caller
+        # check. Keep the shorter deadline for individual CLI operations.
+        timeout = 600 if arguments[:2] == ['graph', 'build'] else 120
     result = subprocess.run(command, cwd=root, env=environment, capture_output=True, text=True, timeout=timeout)
     if result.returncode:
         # Project data may be present in stdout; keep it in evidence, not logs.
@@ -421,6 +428,8 @@ def run_command(command: list[str], root: Path, environment: dict[str, str], tim
 def relative_path(value: Any, root: Path) -> str:
     if not isinstance(value, str) or not value:
         raise Unsupported("missing file path")
+    if is_archive_member_path(value):
+        raise Unsupported("result belongs to a library archive outside the target source tree")
     path = Path(value)
     if path.is_absolute():
         try:
@@ -560,12 +569,13 @@ def declaration_keys(items: list[dict[str, Any]], root: Path, name: str) -> Coun
 class Fixture:
     def __init__(self, root: Path, binary: Path, database: Path, state: sqlite3.Connection, client: Any,
                  *, schedule_followups: bool = True, batch_text: bool = False,
-                 symbol_initials: set[str] | None = None):
+                 symbol_initials: set[str] | None = None, dependency_graph: Path | None = None):
         self.root, self.binary, self.state, self.client = root, binary, state, client
         client_metrics = getattr(client, 'metrics', None)
         self.metrics = client_metrics if isinstance(client_metrics, Metrics) else Metrics(state)
         self.oracle_store = OracleStore(state, self.metrics)
         self.database = database
+        self.dependency_graph = dependency_graph
         structure_digest = file_sha256(Path(__file__).with_name('JavaStructure.java'))
         old_structure = state.execute("SELECT value FROM metadata WHERE key='structure_sha256'").fetchone()
         if old_structure is None or old_structure[0] != structure_digest:
@@ -725,10 +735,23 @@ class Fixture:
                     actual_keys[(section, item['name'], item['kind'], item['line'])] += 1
         return entries, actual, expected_keys, actual_keys
 
+    def native_command(self, *arguments: str) -> tuple[list[str], dict[str, str]]:
+        if self.dependency_graph is not None and arguments[0] in {'graph', 'call-tree'}:
+            environment = {
+                **self.environment, "AST_INDEX_DB_PATH": str(self.dependency_graph),
+                "AST_INDEX_CACHE_DIR": str(self.dependency_graph.parent / 'cache'),
+            }
+            if arguments[:2] not in {('graph', 'build'), ('graph', 'status')}:
+                return [str(self.binary), '--local', *arguments], environment
+            return [str(self.binary), *arguments], environment
+        return [str(self.binary), *arguments], self.environment
+
     def cli(self, *arguments: str) -> Any:
         started = time.perf_counter()
+        command, environment = self.native_command(*arguments)
+        command[1:1] = ["--format", "json"]
         try:
-            value = run_command([str(self.binary), "--format", "json", *arguments], self.root, self.environment)
+            value = run_command(command, self.root, environment)
         finally:
             self.metrics.record('cli.' + arguments[0], time.perf_counter() - started)
         try:
@@ -739,8 +762,9 @@ class Fixture:
 
     def text_cli(self, *arguments: str) -> str:
         started = time.perf_counter()
+        command, environment = self.native_command(*arguments)
         try:
-            return run_command([str(self.binary), *arguments], self.root, self.environment)
+            return run_command(command, self.root, environment)
         finally:
             self.metrics.record('cli.' + arguments[0], time.perf_counter() - started)
 
@@ -3074,8 +3098,11 @@ def scan_locked(arguments: argparse.Namespace) -> dict[str, Any]:
         from idea_model import IdeaModelClient
         model_client = IdeaModelClient(url, arguments.timeout, model=model, root=root, metrics=None)
     text_mode = getattr(arguments, 'text_mode', 'batch')
+    dependency_roots = getattr(arguments, 'java_dependency_root', ())
+    dependencies = java_dependency_snapshots(root, dependency_roots)
     epoch = stable_id({"root": str(root), "snapshot": snapshot, "inventory": inventory_hash, "text_mode": text_mode,
                        "binary": binary_hash, "contract": contract,
+                       **({'java_dependency_sources': dependencies} if dependencies else {}),
                        **({'idea_model': [str(model), model_client.fingerprint]} if model_client else {})})[:20]
     directory = output / epoch
     directory.mkdir(parents=True, exist_ok=True)
@@ -3083,11 +3110,14 @@ def scan_locked(arguments: argparse.Namespace) -> dict[str, Any]:
     state = connect(directory / "evidence.sqlite")
     try:
         state.executescript(SCHEMA)
+        reject_invalid_adapter_snapshot(dict(state.execute('SELECT key,value FROM metadata')))
         metadata = {
             "project_root": str(root), "snapshot_sha256": snapshot,
             "binary_sha256": binary_hash, "java_files": str(len(source_files)),
             "fixture_sha256": contract, "text_mode": text_mode,
         }
+        if dependencies:
+            metadata['java_dependency_sources'] = canonical_json(dependencies)
         if model_client is not None:
             metadata.update(mcp_idea_model=str(model), mcp_idea_model_sha256=model_client.fingerprint)
         with state:
@@ -3113,9 +3143,11 @@ def scan_locked(arguments: argparse.Namespace) -> dict[str, Any]:
             state.execute("INSERT OR REPLACE INTO metadata VALUES ('mcp_server',?)", (canonical_json(server),))
         database = directory / "index.sqlite"
         build_ast_index(str(binary), root, database, snapshot, 4, False)
+        dependency_graph = prepare_java_dependency_graph(binary, root, database, snapshot, dependencies)
         candidates = java_identifier_candidates(root)
         fixture = Fixture(root, binary, database, state, InvocationOracle(client, state, metrics=metrics),
-                          batch_text=text_mode == 'batch', symbol_initials={name[0] for name in candidates})
+                          batch_text=text_mode == 'batch', symbol_initials={name[0] for name in candidates},
+                          dependency_graph=dependency_graph)
         help_text = run_command([str(binary), "--help"], root, fixture.environment)
         plan(state, source_files, help_text, candidates, root, java_only=True)
         call_hierarchy_contracts.plan_methods(state, root, source_files, fixture.structure)
@@ -3128,7 +3160,7 @@ def scan_locked(arguments: argparse.Namespace) -> dict[str, Any]:
         smoke_checks = []
         processed = 0
         check_scope, scope_parameters = check_scope_filter(state)
-        problem_query = f"SELECT count(*) FROM checks WHERE verdict IN ('fail','unsupported') AND {check_scope}"
+        problem_query = f"SELECT count(*) FROM checks WHERE verdict='fail' AND {check_scope}"
         problems = state.execute(problem_query, scope_parameters).fetchone()[0]
         while problems < arguments.problem_limit and (limit is None or processed < limit):
             if smoke:
@@ -3141,12 +3173,17 @@ def scan_locked(arguments: argparse.Namespace) -> dict[str, Any]:
                 break
             fixture.evaluate(check)
             processed += 1
+            if processed % 128 == 0:
+                verify_adapter_snapshot(state, contract, adapter_digest())
             problems = state.execute(problem_query, scope_parameters).fetchone()[0]
             verdict = state.execute("SELECT verdict FROM checks WHERE id=?", (check["id"],)).fetchone()[0]
             if smoke and len(smoke_checks) < 10:
                 smoke_checks.append({"feature": check["feature"], "verdict": verdict})
             if verdict == "error":
                 break
+        verify_adapter_snapshot(state, contract, adapter_digest())
+        if java_dependency_snapshots(root, dependency_roots) != dependencies:
+            raise ToolError('Java dependency sources changed during scan. Evidence is invalid')
         # Source changes invalidate evidence rather than manufacturing defects.
         if source_snapshot(root)[0] != snapshot or mobile_contracts.inventory_snapshot(root) != inventory_hash or file_sha256(binary) != binary_hash:
             raise ToolError("target sources or binary changed while scanning; evidence is invalid")
@@ -3189,13 +3226,16 @@ def main() -> int:
     parser.add_argument("--mcp-name", default="intellij-index")
     parser.add_argument("--mcp-url")
     parser.add_argument("--mcp-idea-model", help="Opened IntelliJ model directory for an external source tree")
+    parser.add_argument('--java-dependency-root', action='append', default=[],
+                        help='Separate Java source directory used for graph and call-tree resolution')
     parser.add_argument("--timeout", type=float, default=120)
     parser.add_argument('--text-mode', choices=('batch', 'scalar'), default='batch',
                         help='MCP full-line acquisition or legacy per-name searches; native CLI checks stay unchanged')
     parser.add_argument("--case-limit", type=int)
     parser.add_argument("--mcp-smoke", action="store_true",
                         help="Compare ten real Java class lookups with Index MCP")
-    parser.add_argument("--problem-limit", type=int, default=100)
+    parser.add_argument("--problem-limit", type=int, default=100,
+                        help="Stop after this many mismatches. Unsupported checks remain in the evidence.")
     arguments = parser.parse_args()
     if arguments.mcp_smoke and arguments.case_limit is None:
         arguments.case_limit = 10

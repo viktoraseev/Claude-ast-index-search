@@ -136,10 +136,18 @@ fn invocation_formals_are_bound_before_same_name_body_local_types() {
             &["--format", "json", "call-tree", "leaf", "--depth", "2"],
         );
         let tree: Value = serde_json::from_slice(&output.stdout).unwrap();
-        let branches: Vec<_> = tree["items"].as_array().unwrap().iter().map(|item| {
-            (item["depth"].as_u64().unwrap(), item["name"].as_str().unwrap(),
-             item["line"].as_u64().unwrap())
-        }).collect();
+        let branches: Vec<_> = tree["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| {
+                (
+                    item["depth"].as_u64().unwrap(),
+                    item["name"].as_str().unwrap(),
+                    item["line"].as_u64().unwrap(),
+                )
+            })
+            .collect();
         assert_eq!(branches, [(1, "step", 2), (2, "good", 3)], "{middle}");
     }
 }
@@ -260,6 +268,189 @@ class Probe {
 "#,
         "leaf",
         &[("qualified", 8), ("constructed", 9), ("external", 10)],
+    );
+}
+
+#[test]
+fn constructor_callback_types_the_input_from_a_project_interface() {
+    check_direct_callers(
+        r#"record Item(int leaf) {}
+interface Callback {
+ void accept(Item item);
+ default int size() { return 1; }
+ static void reset() {}
+}
+class Helper {
+ Helper(String name, Callback callback, int index) {}
+}
+class Probe {
+ void use() { new Helper("value", it -> it.leaf(), 0); }
+}
+"#,
+        "leaf",
+        &[("use", 11)],
+    );
+}
+
+#[test]
+fn source_filter_types_a_callback_through_its_own_signature() {
+    check_direct_callers(
+        r#"record Item(int leaf) {}
+interface Condition<T> extends java.util.function.Predicate<T> {
+ boolean accepts(T value);
+ default boolean test(T value) { return accepts(value); }
+}
+class ProjectFilter<T> {
+ ProjectFilter<T> filter(Condition<T> predicate) { return this; }
+ ProjectFilter<T> filter(java.util.function.Predicate<T> predicate) { return this; }
+}
+class Probe {
+ void use(ProjectFilter<Item> filter) {
+  filter.filter(item -> item.leaf() > 0);
+ }
+}
+"#,
+        "leaf",
+        &[("use", 11)],
+    );
+}
+
+#[test]
+fn source_callback_infers_the_second_input_of_a_biconsumer_bridge() {
+    check_direct_callers(
+        r#"import java.util.function.BiConsumer;
+import java.util.function.Consumer;
+record Item(int leaf) {}
+interface Callback<A, B> extends BiConsumer<A, B> {
+ void handle(A meta, B item);
+ default void accept(A meta, B item) { handle(meta, item); }
+}
+class Helper {
+ boolean use(Consumer<Item> one, Callback<String, Item> two) { return false; }
+}
+class Probe {
+ void entry(Helper helper) {
+  helper.use(value -> {}, (meta, item) -> item.leaf());
+ }
+}
+"#,
+        "leaf",
+        &[("entry", 12)],
+    );
+}
+
+#[test]
+fn inherited_default_method_result_uses_the_declaring_interface_slot() {
+    check_direct_callers(
+        r#"record Item(int leaf) {}
+interface Parent<T> {
+ default T value() { return null; }
+}
+interface Child<Noise, Value> extends Parent<Value> {}
+class Probe {
+ int entry(Child<String, Item> child) { return child.value().leaf(); }
+}
+"#,
+        "leaf",
+        &[("entry", 7)],
+    );
+}
+
+#[test]
+fn chained_call_uses_the_return_type_of_the_compatible_overload() {
+    check_direct_callers(
+        r#"record Item(int leaf) {}
+class Helper {
+ Item value(String key) { return new Item(1); }
+ Integer value(Integer key) { return key; }
+}
+class Probe {
+ int entry(Helper helper) { return helper.value("key").leaf(); }
+}
+"#,
+        "leaf",
+        &[("entry", 7)],
+    );
+}
+
+#[test]
+fn incompatible_local_overload_keeps_the_inherited_initializer() {
+    check_direct_callers(
+        r#"record Item(int leaf) {}
+class Parent {
+ Item create(String key) { return new Item(1); }
+}
+class Probe extends Parent {
+ Integer create(Integer key) { return key; }
+ int entry() { var item = create("key"); return item.leaf(); }
+ int qualified(Probe other) { return other.create("key").leaf(); }
+}
+"#,
+        "leaf",
+        &[("entry", 7), ("qualified", 8)],
+    );
+}
+
+#[test]
+fn inherited_initializer_takes_precedence_over_a_static_import() {
+    check_direct_callers(
+        r#"package example;
+import static example.Library.create;
+record Item(int leaf) {}
+class Library {
+ static Integer create(String key) { return 0; }
+}
+class Parent {
+ Item create(String key) { return new Item(1); }
+}
+class Probe extends Parent {
+ Integer create(Integer key) { return key; }
+ int entry() { return create("key").leaf(); }
+}
+"#,
+        "leaf",
+        &[("entry", 12)],
+    );
+}
+
+#[test]
+fn callback_parameters_use_predicate_inputs() {
+    check_direct_callers(
+        r#"import java.util.function.*;
+record Item(int leaf) {}
+class Helper<T> {
+ boolean exists(Predicate<? super T> test) { return false; }
+ boolean pair(BiPredicate<String, T> test) { return false; }
+}
+class Derived<Noise, Value> extends Helper<Value> {}
+class Probe {
+ boolean unary(Helper<Item> helper) { return helper.exists(item -> item.leaf() > 0); }
+ boolean binary(Helper<Item> helper) { return helper.pair((name, item) -> item.leaf() > 0); }
+ boolean inherited(Derived<String, Item> helper) { return helper.exists(item -> item.leaf() > 0); }
+}
+"#,
+        "leaf",
+        &[("unary", 9), ("binary", 10), ("inherited", 11)],
+    );
+}
+
+#[test]
+fn constructor_arguments_convert_through_nonleading_intersection_bounds() {
+    check_direct_callers(
+        r#"interface First {}
+interface Required {}
+interface Third {}
+class Constructed {
+ Constructed(Required value) {}
+}
+class Probe {
+ <T extends First & Required & Third> Constructed create(T value) {
+  return new Constructed(value);
+ }
+}
+"#,
+        "Constructed",
+        &[("create", 8)],
     );
 }
 
@@ -655,7 +846,9 @@ fn check_direct_callers_in_files(
     fs::create_dir(project.path().join(".git")).unwrap();
     fs::write(project.path().join("Probe.java"), source).unwrap();
     for (path, content) in extra {
-        fs::write(project.path().join(path), content).unwrap();
+        let target = project.path().join(path);
+        fs::create_dir_all(target.parent().unwrap()).unwrap();
+        fs::write(target, content).unwrap();
     }
     run(project.path(), cache.path(), &["rebuild", "--force"]);
     run(project.path(), cache.path(), &["graph", "build"]);
@@ -675,7 +868,122 @@ fn check_direct_callers_in_files(
 fn constructor_invocations_survive_a_fresh_graph() {
     check_direct_callers(
         "class Item {\n Item(int value) {}\n}\nclass Probe {\n Item create() { return new Item(1); }\n}\n",
-        "Item", &[("create", 5)],
+        "Item",
+        &[("create", 5)],
+    );
+}
+
+#[test]
+fn java_main_source_set_can_call_a_constructor_in_a_test_named_file() {
+    check_direct_callers_in_files(
+        "package fixture;\nclass Probe {\n ItemSpec<String> make(String value) { return new ItemSpec<>(value); }\n}\n",
+        "ItemSpec",
+        &[("make", 3)],
+        &[(
+            "app/src/main/java/fixture/ItemSpec.java",
+            "package fixture;\nclass ItemSpec<T> { ItemSpec(T value) {} }\n",
+        )],
+    );
+}
+
+#[test]
+fn target_typed_generic_argument_retains_its_constructor_caller() {
+    let source = r#"interface Base { void beacon(); }
+class Concrete implements Base { public void beacon() {} }
+class Item { Item(Concrete value) {} }
+class Probe {
+ static <T extends Base> T choose() { return null; }
+ Item make() { return new Item(choose()); }
+ void useBound() { choose().beacon(); }
+}
+"#;
+    check_direct_callers(source, "Item", &[("make", 6)]);
+    check_direct_callers(source, "beacon", &[("useBound", 7)]);
+}
+
+#[test]
+fn constructor_reference_in_custom_map_keeps_its_own_arity() {
+    check_direct_callers(
+        r#"interface Factory<T> { T create(String name, int count); }
+class Mapper { <T> T map(Factory<T> factory) { return factory.create("", 1); } }
+class Probe {
+ static class Item { Item(String name, int count) {} }
+ Item make(Mapper mapper) { return mapper.map(Item::new); }
+}
+"#,
+        "Item",
+        &[("make", 5)],
+    );
+}
+
+#[test]
+fn imported_outer_type_qualifies_a_nested_static_call() {
+    check_direct_callers_in_files(
+        "package fixture;\nimport library.Outer;\nclass Probe {\n String use() { return Outer.Nested.leaf(); }\n}\n",
+        "leaf",
+        &[("use", 4)],
+        &[(
+            "library/Outer.java",
+            "package library;\npublic class Outer { public static class Nested { public static String leaf() { return \"\"; } } }\n",
+        )],
+    );
+    check_direct_callers(
+        r#"import outside.External;
+class Outer {
+ static External Nested;
+ static class Nested { static String leaf() { return ""; } }
+}
+class Probe { String use() { return Outer.Nested.leaf(); } }
+"#,
+        "leaf",
+        &[],
+    );
+}
+
+#[test]
+fn nested_static_factory_types_a_var_receiver() {
+    check_direct_callers_in_files(
+        "package fixture;\nimport library.Outer;\nclass Probe { int use() { var item = Outer.Item.create(1); return item.leaf(); } }\n",
+        "leaf",
+        &[("use", 3)],
+        &[(
+            "library/Outer.java",
+            "package library;\npublic class Outer { public record Item(int leaf) { public static Item create(int value) { return new Item(value); } } }\n",
+        )],
+    );
+    check_direct_callers(
+        r#"class Outer {
+ static outside.External Item;
+ static record Item(int leaf) {
+  static Item create(int value) { return new Item(value); }
+ }
+}
+class Probe {
+ int use() { var item = Outer.Item.create(1); return item.leaf(); }
+}
+"#,
+        "leaf",
+        &[],
+    );
+}
+
+#[test]
+fn mockito_verify_keeps_the_mock_type_without_using_unrelated_verify_methods() {
+    check_direct_callers(
+        r#"import org.mockito.Mockito;
+import static org.mockito.Mockito.verify;
+class Mocked { void leaf() {} }
+class Probe {
+ void imported(Mocked mock) { verify(mock).leaf(); }
+ void qualified(Mocked mock) { Mockito.verify(mock).leaf(); }
+}
+class LocalVerify {
+ outside.Other verify(Mocked mock) { return null; }
+ void shadowed(Mocked mock) { verify(mock).leaf(); }
+}
+"#,
+        "leaf",
+        &[("imported", 5), ("qualified", 6)],
     );
 }
 
@@ -683,7 +991,8 @@ fn constructor_invocations_survive_a_fresh_graph() {
 fn a_method_named_like_its_class_is_not_a_constructor() {
     check_direct_callers(
         "class Item {\n void Item() {}\n}\nclass Probe {\n Item create() { return new Item(); }\n java.util.function.Supplier<Item> reference() { return Item::new; }\n}\n",
-        "Item", &[],
+        "Item",
+        &[],
     );
 }
 
@@ -691,7 +1000,8 @@ fn a_method_named_like_its_class_is_not_a_constructor() {
 fn implicit_record_accessor_return_type_binds_chained_calls() {
     check_direct_callers(
         "class Item {\n int leaf() { return 1; }\n}\nrecord Box(Item item) {}\nclass Probe {\n int read(Box box) { return box.item().leaf(); }\n}\n",
-        "leaf", &[("read", 6)],
+        "leaf",
+        &[("read", 6)],
     );
 }
 
@@ -699,7 +1009,8 @@ fn implicit_record_accessor_return_type_binds_chained_calls() {
 fn lambda_capture_callers_keep_enclosing_method_ownership() {
     check_direct_callers(
         "class Item {\n int leaf() { return 1; }\n}\nclass Probe {\n Runnable use(Item value) { return () -> value.leaf(); }\n}\n",
-        "leaf", &[("use", 5)],
+        "leaf",
+        &[("use", 5)],
     );
 }
 
@@ -707,7 +1018,8 @@ fn lambda_capture_callers_keep_enclosing_method_ownership() {
 fn compact_record_constructors_use_component_arity() {
     check_direct_callers(
         "record Item(int value) {\n Item { if (value < 0) throw new IllegalArgumentException(); }\n}\nclass Probe {\n Item create() { return new Item(1); }\n}\n",
-        "Item", &[("create", 5)],
+        "Item",
+        &[("create", 5)],
     );
 }
 
@@ -722,7 +1034,8 @@ fn record_component_fields_bind_receiver_calls_without_calling_the_accessor() {
 fn a_qualified_field_read_cannot_call_a_same_name_method() {
     check_direct_callers(
         "class Item {\n static int value;\n static int value() { return 1; }\n}\nclass Probe {\n int read() { return Item.value; }\n}\n",
-        "value", &[],
+        "value",
+        &[],
     );
 }
 
@@ -730,7 +1043,9 @@ fn a_qualified_field_read_cannot_call_a_same_name_method() {
 fn lambda_value_reads_cannot_borrow_a_same_name_method() {
     check_direct_callers_in_files(
         "class Probe {\n boolean value() { return true; }\n void use() { java.util.List.of(true).forEach(value -> { if (value) {} }); }\n}\n",
-        "value", &[], &[("Item.java", "class Item { static boolean value; }\n")],
+        "value",
+        &[],
+        &[("Item.java", "class Item { static boolean value; }\n")],
     );
 }
 
@@ -738,7 +1053,8 @@ fn lambda_value_reads_cannot_borrow_a_same_name_method() {
 fn lombok_generated_getter_results_keep_the_declared_field_type() {
     check_direct_callers(
         "import lombok.Getter;\nclass Item {\n int leaf() { return 1; }\n}\n@Getter class Box {\n private Item item;\n}\nclass Probe {\n int read(Box box) { return box.getItem().leaf(); }\n}\n",
-        "leaf", &[("read", 9)],
+        "leaf",
+        &[("read", 9)],
     );
 }
 
@@ -746,12 +1062,16 @@ fn lombok_generated_getter_results_keep_the_declared_field_type() {
 fn unrelated_getter_annotations_and_explicit_overrides_cannot_invent_return_types() {
     check_direct_callers(
         "@interface Getter {}\nclass Item {\n public String toString() { return \"item\"; }\n}\n@Getter abstract class Box implements javax.swing.ComboBoxEditor {\n Item item;\n}\nclass Probe {\n String use(Box box) { return box.getItem().toString(); }\n}\n",
-        "toString", &[],
+        "toString",
+        &[],
     );
     for annotation in ["@Getter", "@lombok.Getter"] {
         check_direct_callers(
-            &format!("@interface Getter {{}}\nclass Item {{\n public String toString() {{ return \"item\"; }}\n}}\n{annotation} class Box {{\n Item item;\n Object getItem() {{ return null; }}\n}}\nclass Probe {{\n String use(Box box) {{ return box.getItem().toString(); }}\n}}\n"),
-            "toString", &[],
+            &format!(
+                "@interface Getter {{}}\nclass Item {{\n public String toString() {{ return \"item\"; }}\n}}\n{annotation} class Box {{\n Item item;\n Object getItem() {{ return null; }}\n}}\nclass Probe {{\n String use(Box box) {{ return box.getItem().toString(); }}\n}}\n"
+            ),
+            "toString",
+            &[],
         );
     }
 }
@@ -760,7 +1080,8 @@ fn unrelated_getter_annotations_and_explicit_overrides_cannot_invent_return_type
 fn implicit_canonical_constructor_does_not_borrow_an_explicit_record_overload() {
     check_direct_callers(
         "record Item(String value) {\n Item(int value) { this(String.valueOf(value)); }\n}\nclass Probe {\n Item canonical() { return new Item(\"x\"); }\n Item overloaded() { return new Item(1); }\n}\n",
-        "Item", &[("overloaded", 6)],
+        "Item",
+        &[("overloaded", 6)],
     );
 }
 
@@ -768,7 +1089,52 @@ fn implicit_canonical_constructor_does_not_borrow_an_explicit_record_overload() 
 fn constructor_delegation_and_references_have_callable_edges() {
     check_direct_callers(
         "class Item {\n Item(int value) {}\n}\nclass Child extends Item {\n Child() { super(1); }\n}\nclass Probe {\n java.util.function.IntFunction<Item> reference() { return Item::new; }\n}\n",
-        "Item", &[("Child", 5), ("reference", 8)],
+        "Item",
+        &[("Child", 5), ("reference", 8)],
+    );
+}
+
+#[test]
+fn constructor_delegation_selects_exact_overload_edges() {
+    let artifacts = Path::new(env!("CARGO_MANIFEST_DIR")).join(".artifacts/tests");
+    fs::create_dir_all(&artifacts).unwrap();
+    let project = tempfile::tempdir_in(&artifacts).unwrap();
+    let cache = tempfile::tempdir_in(&artifacts).unwrap();
+    fs::create_dir(project.path().join(".git")).unwrap();
+    fs::write(
+        project.path().join("Probe.java"),
+        r#"class Base {
+ Base(int value) {}
+ Base(String value) {}
+ Base() { this(1); }
+}
+class Derived extends Base {
+ Derived() { super("value"); }
+}
+"#,
+    )
+    .unwrap();
+    run(project.path(), cache.path(), &["rebuild", "--force"]);
+    run(project.path(), cache.path(), &["graph", "build"]);
+    let output = run(
+        project.path(),
+        cache.path(),
+        &[
+            "query",
+            "SELECT source.line AS caller, target.line AS callee FROM symbol_edges e \
+             JOIN symbols source ON source.id=e.source_id \
+             JOIN symbols target ON target.id=e.target_id \
+             WHERE source.line IN (4, 7) AND target.name='Base' AND target.kind='function' \
+             ORDER BY caller, callee",
+        ],
+    );
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(
+        report["rows"],
+        serde_json::json!([
+            {"caller": 4, "callee": 2},
+            {"caller": 7, "callee": 3},
+        ])
     );
 }
 
@@ -776,7 +1142,8 @@ fn constructor_delegation_and_references_have_callable_edges() {
 fn name_only_call_tree_unions_overloads_without_resolving_the_graph_ambiguity() {
     check_direct_callers(
         "class Probe {\n int leaf(int value) { return value; }\n int leaf(String value) { return value.length(); }\n int use() { return leaf(1); }\n}\n",
-        "leaf", &[("use", 4)],
+        "leaf",
+        &[("use", 4)],
     );
 }
 
@@ -784,7 +1151,8 @@ fn name_only_call_tree_unions_overloads_without_resolving_the_graph_ambiguity() 
 fn inferred_local_and_foreach_receivers_keep_their_declared_project_type() {
     check_direct_callers(
         "class Item {\n int leaf() { return 1; }\n}\nclass Probe {\n Item make() { return new Item(); }\n int inferred() { var item = make(); return item.leaf(); }\n int loop(java.util.List<Item> items) { for (Item item : items) return item.leaf(); return 0; }\n}\n",
-        "leaf", &[("inferred", 6), ("loop", 7)],
+        "leaf",
+        &[("inferred", 6), ("loop", 7)],
     );
 }
 
@@ -792,7 +1160,8 @@ fn inferred_local_and_foreach_receivers_keep_their_declared_project_type() {
 fn array_suffix_parameters_cannot_borrow_the_element_classes_method() {
     check_direct_callers(
         "class Item {\n public String toString() { return \"item\"; }\n}\nclass Probe {\n String use(Item values[]) { return values.toString(); }\n}\n",
-        "toString", &[],
+        "toString",
+        &[],
     );
 }
 
@@ -849,7 +1218,8 @@ class Probe {
 fn java_collection_elements_and_stream_lambda_parameters_bind_real_callers() {
     check_direct_callers(
         "import java.util.List;\nclass Item {\n int leaf() { return 1; }\n}\nrecord Box(List<Item> items) {}\nclass Probe {\n int indexed(Box box) { return box.items().get(0).leaf(); }\n void streamed(Box box) { box.items().stream().filter(item -> item.leaf() > 0).forEach(item -> item.leaf()); }\n}\n",
-        "leaf", &[("indexed", 7), ("streamed", 8)],
+        "leaf",
+        &[("indexed", 7), ("streamed", 8)],
     );
 }
 
@@ -857,7 +1227,8 @@ fn java_collection_elements_and_stream_lambda_parameters_bind_real_callers() {
 fn a_project_collection_name_cannot_invent_a_library_element_type() {
     check_direct_callers(
         "class Item {\n public String toString() { return \"item\"; }\n}\nclass List<T> {\n Object get(int index) { return null; }\n}\nclass Probe {\n void use(List<Item> items) { items.get(0).toString(); }\n}\n",
-        "toString", &[],
+        "toString",
+        &[],
     );
 }
 
@@ -865,7 +1236,8 @@ fn a_project_collection_name_cannot_invent_a_library_element_type() {
 fn enum_array_streams_bind_inferred_lambda_receivers() {
     check_direct_callers(
         "import java.util.Arrays;\nenum Item {\n ONE;\n int leaf() { return 1; }\n}\nclass Probe {\n void use() { Arrays.stream(Item.values()).forEach(item -> item.leaf()); }\n}\n",
-        "leaf", &[("use", 7)],
+        "leaf",
+        &[("use", 7)],
     );
 }
 
@@ -882,7 +1254,8 @@ fn a_fresh_graph_retains_constructor_calls_from_field_initializers() {
 fn future_results_and_nested_fields_bind_their_source_declared_types() {
     check_direct_callers(
         "import java.util.concurrent.*;\nclass Item {\n int leaf() { return 1; }\n}\nclass Api {\n CompletableFuture<Item> fetch() { return CompletableFuture.completedFuture(new Item()); }\n Item item;\n}\nclass Probe {\n int future(Api api) { return api.fetch().join().leaf(); }\n int field(Api api) { return api.item.leaf(); }\n}\n",
-        "leaf", &[("future", 10), ("field", 11)],
+        "leaf",
+        &[("future", 10), ("field", 11)],
     );
 }
 
@@ -890,7 +1263,25 @@ fn future_results_and_nested_fields_bind_their_source_declared_types() {
 fn generic_record_results_bind_the_receiver_type_argument() {
     check_direct_callers(
         "class Item {\n int leaf() { return 1; }\n}\nrecord Pair<L,R>(L left, R right) {}\nclass Probe {\n int use(Pair<String,Item> pair) { return pair.right().leaf(); }\n}\n",
-        "leaf", &[("use", 6)],
+        "leaf",
+        &[("use", 6)],
+    );
+}
+
+#[test]
+fn generic_method_result_projects_the_receivers_type_argument() {
+    check_direct_callers(
+        r#"import java.util.Optional;
+record Item(int leaf) {}
+class Box<T> {
+ Optional<T> value() { return Optional.empty(); }
+}
+class Probe {
+ int use(Box<Item> box) { return box.value().orElseThrow().leaf(); }
+}
+"#,
+        "leaf",
+        &[("use", 7)],
     );
 }
 
@@ -898,7 +1289,8 @@ fn generic_record_results_bind_the_receiver_type_argument() {
 fn generic_record_returns_cannot_borrow_a_class_named_like_the_type_parameter() {
     check_direct_callers(
         "class T {\n public String toString() { return \"t\"; }\n}\nrecord Box<T>(T value) {}\nclass Probe {\n String use(Box<Object> box) { return box.value().toString(); }\n}\n",
-        "toString", &[],
+        "toString",
+        &[],
     );
 }
 
@@ -906,7 +1298,8 @@ fn generic_record_returns_cannot_borrow_a_class_named_like_the_type_parameter() 
 fn optional_future_map_and_inferred_loop_elements_keep_their_declared_types() {
     check_direct_callers(
         "import java.util.*;\nimport java.util.concurrent.*;\nclass Item {\n int leaf() { return 1; }\n}\nclass Probe {\n void optional(Optional<Item> value) { value.ifPresent(item -> item.leaf()); }\n void future(CompletableFuture<Item> value) { value.thenAccept(item -> item.leaf()); }\n void map(Map<String,Item> values) { values.values().forEach(item -> item.leaf()); }\n int loop(List<Item> values) { for (var item : values) return item.leaf(); return 0; }\n}\n",
-        "leaf", &[("optional", 7), ("future", 8), ("map", 9), ("loop", 10)],
+        "leaf",
+        &[("optional", 7), ("future", 8), ("map", 9), ("loop", 10)],
     );
 }
 
@@ -914,7 +1307,8 @@ fn optional_future_map_and_inferred_loop_elements_keep_their_declared_types() {
 fn atomic_reference_get_returns_the_declared_element() {
     check_direct_callers(
         "import java.util.concurrent.atomic.*;\nclass Item {\n int leaf() { return 1; }\n}\nclass Probe {\n int use(AtomicReference<Item> value) { return value.get().leaf(); }\n}\n",
-        "leaf", &[("use", 6)],
+        "leaf",
+        &[("use", 6)],
     );
 }
 
@@ -922,7 +1316,8 @@ fn atomic_reference_get_returns_the_declared_element() {
 fn superclass_and_bounded_type_parameter_calls_keep_the_declared_member() {
     check_direct_callers(
         "class Item {\n int leaf() { return 1; }\n}\nclass Probe extends Item {\n int inherited() { return super.leaf(); }\n <T extends Item> int bounded(T item) { return item.leaf(); }\n}\n",
-        "leaf", &[("inherited", 5), ("bounded", 6)],
+        "leaf",
+        &[("inherited", 5), ("bounded", 6)],
     );
 }
 
@@ -930,11 +1325,13 @@ fn superclass_and_bounded_type_parameter_calls_keep_the_declared_member() {
 fn future_callback_result_parameters_are_distinct_from_errors() {
     check_direct_callers(
         "import java.util.concurrent.CompletableFuture;\nclass Item {\n int leaf() { return 1; }\n}\nclass Probe {\n void use(CompletableFuture<Item> value) { value.whenComplete((item, error) -> item.leaf()); }\n void async(CompletableFuture<Item> value) { value.thenAcceptAsync(item -> item.leaf()); }\n}\n",
-        "leaf", &[("use", 6), ("async", 7)],
+        "leaf",
+        &[("use", 6), ("async", 7)],
     );
     check_direct_callers(
         "import java.util.concurrent.CompletableFuture;\nclass Item {\n public String toString() { return \"item\"; }\n}\nclass Probe {\n void use(CompletableFuture<Item> value) { value.whenComplete((item, error) -> error.toString()); }\n}\n",
-        "toString", &[],
+        "toString",
+        &[],
     );
 }
 
@@ -942,7 +1339,13 @@ fn future_callback_result_parameters_are_distinct_from_errors() {
 fn nested_future_optional_and_map_entry_results_keep_element_types() {
     check_direct_callers(
         "import java.util.*;\nimport java.util.concurrent.*;\nclass Item {\n int leaf() { return 1; }\n}\nclass Probe {\n void future(CompletableFuture<List<Item>> value) { value.thenAccept(items -> items.forEach(item -> item.leaf())); }\n void optional(List<Item> items) { Optional.ofNullable(items).orElse(List.of()).stream().forEach(item -> item.leaf()); }\n void entries(Map<String,Item> items) { items.entrySet().stream().forEach(entry -> entry.getValue().leaf()); }\n int entry(Map.Entry<String,Item> item) { return item.getValue().leaf(); }\n}\n",
-        "leaf", &[("future", 7), ("optional", 8), ("entries", 9), ("entry", 10)],
+        "leaf",
+        &[
+            ("future", 7),
+            ("optional", 8),
+            ("entries", 9),
+            ("entry", 10),
+        ],
     );
 }
 
@@ -950,7 +1353,8 @@ fn nested_future_optional_and_map_entry_results_keep_element_types() {
 fn same_line_chains_can_bind_when_every_expression_has_the_same_target() {
     check_direct_callers(
         "class Item {\n int leaf() { return 1; }\n}\nclass Box {\n Item first() { return null; }\n Item second() { return null; }\n}\nclass Probe {\n int use(Box box) { return box.first().leaf() + box.second().leaf(); }\n}\n",
-        "leaf", &[("use", 9)],
+        "leaf",
+        &[("use", 9)],
     );
 }
 
@@ -1114,7 +1518,9 @@ fn check_imported_receiver_arguments(imports: &str, declared: &str, arguments: &
         fs::create_dir(project.path().join(package)).unwrap();
         fs::write(
             project.path().join(package).join("A.java"),
-            format!("package {package};\npublic class A {{\n    public int leaf() {{ return 1; }}\n}}\n"),
+            format!(
+                "package {package};\npublic class A {{\n    public int leaf() {{ return 1; }}\n}}\n"
+            ),
         )
         .unwrap();
     }
@@ -1352,9 +1758,11 @@ fn recursive_java_call_tree_survives_building_a_graph() {
             cache.path(),
             &["call-tree", "recursive", "--depth", "2"],
         );
-        assert_eq!(String::from_utf8(output.stdout).unwrap(),
+        assert_eq!(
+            String::from_utf8(output.stdout).unwrap(),
             "Call tree for 'recursive':\n  recursive\n    ← recursive (Probe.java:2) (expanded above)\n",
-            "recursive call tree changed with graph built={built}");
+            "recursive call tree changed with graph built={built}"
+        );
         let output = run(
             project.path(),
             cache.path(),
@@ -1561,7 +1969,11 @@ fn check_bare_scope_source(source: &str, seed: &str, expected_line: u64) {
 
 #[test]
 fn bare_call_keeps_its_enclosing_classes_member() {
-    check_bare_scope_source("class Outer {\n String getName() { return \"outer\"; }\n class Inner {\n  String library() { return getName(); }\n }\n}\n", "Outer.Inner.library", 2);
+    check_bare_scope_source(
+        "class Outer {\n String getName() { return \"outer\"; }\n class Inner {\n  String library() { return getName(); }\n }\n}\n",
+        "Outer.Inner.library",
+        2,
+    );
 }
 
 #[test]
@@ -1631,27 +2043,42 @@ fn chained_external_call_does_not_borrow_a_project_method() {
 
 #[test]
 fn external_bound_method_reference_does_not_borrow_a_project_method() {
-    check_expression_receiver("class Probe {\n java.util.function.Supplier<String> use(Thread receiver) { return receiver::getName; }\n}\n", &[]);
+    check_expression_receiver(
+        "class Probe {\n java.util.function.Supplier<String> use(Thread receiver) { return receiver::getName; }\n}\n",
+        &[],
+    );
 }
 
 #[test]
 fn chained_project_factory_keeps_its_real_member() {
-    check_expression_receiver("class Probe {\n Decoy make() { return new Decoy(); }\n String use() { return make().getName(); }\n}\n", &["Decoy.java"]);
+    check_expression_receiver(
+        "class Probe {\n Decoy make() { return new Decoy(); }\n String use() { return make().getName(); }\n}\n",
+        &["Decoy.java"],
+    );
 }
 
 #[test]
 fn chained_project_static_factory_keeps_its_real_member() {
-    check_expression_receiver("class Provider {\n static Decoy make() { return new Decoy(); }\n}\nclass Probe {\n String use() { return Provider.make().getName(); }\n}\n", &["Decoy.java"]);
+    check_expression_receiver(
+        "class Provider {\n static Decoy make() { return new Decoy(); }\n}\nclass Probe {\n String use() { return Provider.make().getName(); }\n}\n",
+        &["Decoy.java"],
+    );
 }
 
 #[test]
 fn project_bound_method_reference_keeps_its_real_member() {
-    check_expression_receiver("class Probe {\n java.util.function.Supplier<String> use(Decoy receiver) { return receiver::getName; }\n}\n", &["Decoy.java"]);
+    check_expression_receiver(
+        "class Probe {\n java.util.function.Supplier<String> use(Decoy receiver) { return receiver::getName; }\n}\n",
+        &["Decoy.java"],
+    );
 }
 
 #[test]
 fn project_unbound_method_reference_keeps_its_real_member() {
-    check_expression_receiver("class Probe {\n java.util.function.Function<Decoy,String> use() { return Decoy::getName; }\n}\n", &["Decoy.java"]);
+    check_expression_receiver(
+        "class Probe {\n java.util.function.Function<Decoy,String> use() { return Decoy::getName; }\n}\n",
+        &["Decoy.java"],
+    );
 }
 
 #[test]

@@ -137,15 +137,43 @@ public class JavaStructure {
                     }
                     String name = parent instanceof IdentifierTree identifier ? identifier.getName().toString()
                         : parent instanceof MemberSelectTree member ? member.getIdentifier().toString() : null;
-                    // A lexical alias schedules a scope probe; it is not a resolved edge.
-                    return name == null ? "" : ",\"constructor_type\":" + quote(name);
+                    if (name == null) return "";
+                    int position = end(parent) - name.length();
+                    return ",\"constructor_type\":" + quote(name)
+                        + ",\"parent_line\":" + unit.getLineMap().getLineNumber(position)
+                        + ",\"parent_column\":" + (position - source.lastIndexOf('\n', position - 1));
+                }
+                List<VariableTree> recordComponents(ClassTree owner) {
+                    return owner.getMembers().stream()
+                        .filter(member -> member instanceof VariableTree field
+                            && !field.getModifiers().getFlags()
+                                .contains(javax.lang.model.element.Modifier.STATIC))
+                        .map(member -> (VariableTree) member)
+                        .toList();
                 }
                 @Override public Void visitMethod(MethodTree tree, Void unused) {
                     if (tree.getName().contentEquals("<init>")) {
                         ClassTree owner = (ClassTree) getCurrentPath().getParentPath().getLeaf();
                         String name = owner.getSimpleName().toString();
                         int position = namePosition(tree, name, "\\s*[({]");
-                        emit("constructor", name, position, end(tree));
+                        List<? extends VariableTree> parameters = tree.getParameters();
+                        VariableTree last = parameters.isEmpty() ? null : parameters.get(parameters.size() - 1);
+                        boolean variadic = last != null && last.toString().endsWith("... " + last.getName());
+                        boolean canonical = false;
+                        if (owner.getKind() == Tree.Kind.RECORD) {
+                            var components = recordComponents(owner);
+                            canonical = parameters.size() == components.size();
+                            for (int index = 0; canonical && index < parameters.size(); index++) {
+                                var parameter = parameters.get(index);
+                                var component = components.get(index);
+                                canonical = parameter.getName().contentEquals(component.getName())
+                                    && parameter.getType().toString().equals(component.getType().toString());
+                            }
+                        }
+                        emit("constructor", name, position, end(tree), ",\"arity\":" + parameters.size()
+                            + ",\"variadic\":" + variadic + ",\"canonical\":" + canonical
+                            + ",\"constructor_owner_start\":" + start(owner)
+                            + ",\"constructor_owner_kind\":" + quote(owner.getKind().name()));
                         // javac's parse-only tree omits the implicit super().
                         // IntelliJ anchors that reference at the constructor name.
                         boolean delegates = tree.getBody() != null && tree.getBody().getStatements().stream()
@@ -221,6 +249,9 @@ public class JavaStructure {
                         : parent != null && parent.getLeaf() instanceof MethodInvocationTree call
                           && call.getMethodSelect() == tree ? "call" : "value";
                     String extra = ",\"usage_kind\":" + quote(syntax);
+                    if (syntax.equals("constructor_call") && parent.getLeaf() instanceof NewClassTree creation) {
+                        extra += ",\"arguments\":" + creation.getArguments().size();
+                    }
                     Tree memberReference = tree instanceof MemberReferenceTree ? tree
                         : syntax.equals("constructor_reference") ? parent.getLeaf() : null;
                     if (memberReference != null) {
@@ -246,7 +277,8 @@ public class JavaStructure {
                                 }
                             }
                         }
-                        emit("usage", name, position, position, ",\"usage_kind\":\"constructor_call\"" + extra);
+                        emit("usage", name, position, position, ",\"usage_kind\":\"constructor_call\""
+                            + ",\"arguments\":" + tree.getArguments().size() + extra);
                     }
                     return super.visitMethodInvocation(tree, unused);
                 }
@@ -266,7 +298,8 @@ public class JavaStructure {
                             // javac's enum creation type is synthetic: the real
                             // constructor reference is anchored at the constant.
                             emit("usage", owner.getSimpleName().toString(), start(tree.getType()),
-                                start(tree.getType()), ",\"usage_kind\":\"constructor_call\",\"implicit\":true");
+                                start(tree.getType()), ",\"usage_kind\":\"constructor_call\",\"implicit\":true"
+                                    + ",\"arguments\":" + ((NewClassTree) tree.getInitializer()).getArguments().size());
                         }
                     }
                     return super.visitVariable(tree, unused);
@@ -286,7 +319,12 @@ public class JavaStructure {
                             default -> "class";
                         };
                         int position = start(tree) + anchor.start(1);
-                        emit(kind, typeName, position, end(tree));
+                        String extra = ",\"type_kind\":" + quote(tree.getKind().name())
+                            + ",\"type_start\":" + start(tree);
+                        if (tree.getKind() == Tree.Kind.RECORD)
+                            extra += ",\"record_arity\":" + recordComponents(tree).size()
+                                + ",\"record_owner_start\":" + start(tree);
+                        emit(kind, typeName, position, end(tree), extra);
                         if (tree.getKind() == Tree.Kind.CLASS && tree.getExtendsClause() != null
                             && tree.getMembers().stream().noneMatch(member -> member instanceof MethodTree method
                                 && method.getName().contentEquals("<init>"))) {

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import fcntl
+from functools import partial
 import json
 import os
 from pathlib import Path
@@ -125,12 +126,15 @@ def scan(arguments: argparse.Namespace) -> dict:
         command.extend(["--mcp-url", arguments.mcp_url])
     if model := getattr(arguments, 'mcp_idea_model', None):
         command.extend(['--mcp-idea-model', model])
+    for dependency in getattr(arguments, 'java_dependency_root', ()):
+        command.extend(['--java-dependency-root', str(dependency)])
     if arguments.case_limit is not None:
         command.extend(["--case-limit", str(arguments.case_limit)])
     return command_summary(command, Path(arguments.output_dir) / "logs", "audit")
 
 
-def replay(evidence: Path, root: Path, binary: Path, output: Path, *, mcp_url: str | None = None, oracle_evidence: Path | None = None) -> dict:
+def replay(evidence: Path, root: Path, binary: Path, output: Path, *, mcp_url: str | None = None,
+           oracle_evidence: Path | None = None, java_dependency_roots=()) -> dict:
     command = [sys.executable, str(Path(__file__).with_name("replay.py")),
                "--evidence", str(evidence), "--project-root", str(root),
                "--ast-index", str(binary), "--output-dir", str(output), "--limit", "100"]
@@ -138,6 +142,8 @@ def replay(evidence: Path, root: Path, binary: Path, output: Path, *, mcp_url: s
         command.extend(["--mcp-url", mcp_url])
     if oracle_evidence:
         command.extend(["--oracle-evidence", str(oracle_evidence)])
+    for dependency in java_dependency_roots:
+        command.extend(['--java-dependency-root', str(dependency)])
     return command_summary(command, output / "logs", "replay")
 
 
@@ -351,6 +357,8 @@ def seed_summary(evidence: Path, root: Path, binary: Path) -> dict:
 
 
 def run(arguments: argparse.Namespace) -> int:
+    dependencies = getattr(arguments, 'java_dependency_root', ())
+    replay_batch = partial(replay, java_dependency_roots=dependencies) if dependencies else replay
     repository = Path(__file__).resolve().parents[2]
     root = Path(arguments.project_root).expanduser().resolve()
     output = Path(arguments.output_dir).expanduser().resolve()
@@ -459,7 +467,7 @@ def run(arguments: argparse.Namespace) -> int:
                         try:
                             logged(["cargo", "build", "--release", "--workspace"], repository, directory, "fixed-build")
                             additional = verify_registered(output, root, repository / 'target/release/ast-index',
-                                                           directory / 'registered-verification', replay)
+                                                           directory / 'registered-verification', replay_batch)
                             if additional and additional['verified'] is not True:
                                 summary['verification'] = additional
                                 set_phase(state, round_id, 'agent', summary_json=canonical_json(summary))
@@ -468,7 +476,7 @@ def run(arguments: argparse.Namespace) -> int:
                             # full tests. The post-test replay below still binds
                             # acceptance to the executable/adapters after tests.
                             if summary["counts"].get("fail") or summary["counts"].get("unsupported"):
-                                preflight = replay(Path(summary["evidence"]), root, repository / "target/release/ast-index", directory / "batch-verification", mcp_url=arguments.mcp_url or discover_mcp_url(arguments.mcp_name),
+                                preflight = replay_batch(Path(summary["evidence"]), root, repository / "target/release/ast-index", directory / "batch-verification", mcp_url=arguments.mcp_url or discover_mcp_url(arguments.mcp_name),
                                                    oracle_evidence=Path(summary['verification']['verification']) if summary.get('verification', {}).get('verification') else None)
                                 if not preflight["verified"]:
                                     summary['verification'] = preflight
@@ -478,7 +486,7 @@ def run(arguments: argparse.Namespace) -> int:
                             # never test new adapters against a stale executable.
                             logged([sys.executable, "-m", "unittest", "discover", "-s", "tools/java-index-comparator", "-p", "test_*.py"], repository, directory, "tool-tests")
                             if summary["counts"].get("fail") or summary["counts"].get("unsupported"):
-                                result = replay(Path(summary["evidence"]), root, repository / "target/release/ast-index", directory / "batch-verification", mcp_url=arguments.mcp_url or discover_mcp_url(arguments.mcp_name),
+                                result = replay_batch(Path(summary["evidence"]), root, repository / "target/release/ast-index", directory / "batch-verification", mcp_url=arguments.mcp_url or discover_mcp_url(arguments.mcp_name),
                                                 oracle_evidence=Path(summary['verification']['verification']) if summary.get('verification', {}).get('verification') else None)
                                 if not result["verified"]:
                                     summary["verification"] = result
@@ -573,6 +581,8 @@ def main() -> int:
     parser.add_argument("--mcp-url")
     parser.add_argument("--mcp-name", default="intellij-index")
     parser.add_argument("--mcp-idea-model", help="Opened IntelliJ model directory for the target")
+    parser.add_argument('--java-dependency-root', type=Path, action='append', default=[],
+                        help='Separate Java source directory for scan and replay graph resolution')
     parser.add_argument("--pr-repo", default="defendend/Claude-ast-index-search")
     pr_policy = parser.add_mutually_exclusive_group()
     pr_policy.add_argument('--defer-pr', dest='defer_pr', action='store_true', default=None,

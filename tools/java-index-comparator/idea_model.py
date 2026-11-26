@@ -5,7 +5,7 @@ from pathlib import Path
 from urllib.parse import unquote
 from xml.etree import ElementTree
 
-from common import StreamableHttpMcpClient, ToolError, file_sha256, stable_id
+from common import StreamableHttpMcpClient, ToolError, file_sha256, is_archive_member_path, stable_id
 
 
 class IdeaModelClient(StreamableHttpMcpClient):
@@ -41,7 +41,7 @@ class IdeaModelClient(StreamableHttpMcpClient):
     @lru_cache(maxsize=4096)
     def source_path(self, value):
         path = Path(value)
-        if path.is_absolute() or not path.suffix:
+        if path.is_absolute() or not path.suffix or is_archive_member_path(value):
             return value
         candidates = set()
         for base in self.roots:
@@ -75,7 +75,8 @@ class IdeaModelClient(StreamableHttpMcpClient):
         arguments = {**arguments, 'project_path': str(self.model)}
         if 'file' in arguments:
             arguments['file'] = str(self.root / arguments['file'])
-        if 'paths' in arguments:
+        # Reference filters use project-relative globs across content roots.
+        if 'paths' in arguments and name != 'ide_find_references':
             arguments['paths'] = [str(self.root / path) for path in arguments['paths']]
         reply = super().call(name, arguments)
         return reply if name == 'ide_project_status' else self.normalize(reply)

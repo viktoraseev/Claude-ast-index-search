@@ -44,6 +44,12 @@ class ConstructorCallerScopeTests(unittest.TestCase):
                         'calls': [{'file': path, 'line': line, 'children': []}
                                   for path, line in callers]}
             if tool == 'ide_find_references':
+                if request['line'] == 2:
+                    return {'resolvedSymbol': {'kind': 'class', 'name': 'Item',
+                                               'file': 'Probe.java', 'line': 2},
+                            'usages': [{'file': 'Known.java', 'line': 3, 'type': 'REFERENCE',
+                                       'column': sources['Known.java'].splitlines()[2].rindex('Item') + 1}],
+                            'totalIsExact': True}
                 return {'resolvedSymbol': {'kind': 'constructor', 'name': 'Item',
                                            'file': 'Probe.java', 'line': 3},
                         'usages': [{'file': path, 'line': line, 'type': 'METHOD_CALL'}

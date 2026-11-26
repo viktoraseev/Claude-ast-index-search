@@ -53,6 +53,21 @@ class ReplayTests(unittest.TestCase):
         with self.assertRaisesRegex(ToolError, 'operation is missing'):
             ArchiveOracle(self.source, 'case').call('ide_find_class', {**self.arguments, 'scope': 'project_test_files'})
 
+    def test_large_read_only_archive_indexes_exact_requests_and_keeps_first_reply(self):
+        request = canonical_json(self.arguments)
+        with self.source:
+            self.source.execute("INSERT INTO pages VALUES ('case',512,?,?,?)",
+                                (request, canonical_json({'classes': []}), 'ide_find_class'))
+        with closing(connect(self.evidence, read_only=True)) as archived:
+            with self.assertRaisesRegex(ToolError, 'operation is missing'):
+                with ArchiveOracle(archived, 'case') as oracle:
+                    self.assertTrue(oracle.call('ide_find_class', self.arguments)['classes'])
+                    oracle.call('ide_find_symbol', self.arguments)
+            self.assertIsNone(archived.execute(
+                "SELECT name FROM sqlite_temp_master WHERE type='table' AND name GLOB 'replay_requests_*'"
+            ).fetchone())
+            self.assertEqual(archived.execute('SELECT count(*) FROM pages').fetchone()[0], 2)
+
     def test_supplemental_snapshot_is_validated_before_build(self):
         archive = self.directory / 'archive.sqlite'
         other = connect(archive)
@@ -64,6 +79,79 @@ class ReplayTests(unittest.TestCase):
             with self.assertRaisesRegex(ToolError, 'supplemental oracle target'):
                 replay(self.evidence, self.root, self.binary, self.directory / 'replays', oracle_evidence=archive)
             build.assert_not_called()
+
+    def test_supplemental_archive_requires_the_same_idea_model(self):
+        archive = self.directory / 'archive.sqlite'
+        with self.source:
+            self.source.execute("INSERT INTO metadata VALUES ('mcp_idea_model_sha256','original')")
+        with closing(connect(archive)) as other:
+            other.executescript(SCHEMA)
+            with other:
+                other.executemany('INSERT INTO metadata VALUES (?,?)', [
+                    ('project_root', str(self.root)), ('snapshot_sha256', source_snapshot(self.root)[0]),
+                    ('mcp_idea_model_sha256', 'different'),
+                ])
+        with patch('replay.build_ast_index') as build:
+            with self.assertRaisesRegex(ToolError, 'supplemental oracle IntelliJ model'):
+                replay(self.evidence, self.root, self.binary, self.directory / 'replays', oracle_evidence=archive)
+            build.assert_not_called()
+
+    def test_verification_can_supply_an_archive_for_the_same_idea_model(self):
+        model_metadata = {'mcp_idea_model': str(self.directory / 'idea-model'),
+                          'mcp_idea_model_sha256': 'original-model-fingerprint'}
+        with self.source:
+            self.source.executemany('INSERT INTO metadata VALUES (?,?)', model_metadata.items())
+        with patch('replay.build_ast_index'), patch('audit.Fixture.cli', return_value={
+            'items': [{'name': 'A', 'path': 'A.java', 'line': 1, 'qualified_name': 'p.A'}]
+        }):
+            first = replay(self.evidence, self.root, self.binary, self.directory / 'first')
+            archive = Path(first['verification'])
+            with closing(connect(archive, read_only=True)) as state:
+                metadata = dict(state.execute('SELECT key,value FROM metadata'))
+            self.assertEqual({key: metadata[key] for key in model_metadata}, model_metadata)
+            resumed = replay(self.evidence, self.root, self.binary, self.directory / 'second',
+                             oracle_evidence=archive)
+        self.assertTrue(resumed['verified'], resumed['counts'])
+
+    def test_supplemental_query_can_extend_original_evidence_without_replacing_it(self):
+        archive = self.directory / 'archive.sqlite'
+        extra = dict(self.arguments, query='B')
+        # Keep the failure cursor open when the first case refreshes a long
+        # request stream and removes its temporary lookup index.
+        with self.source:
+            self.source.execute("INSERT INTO pages VALUES ('case',512,?,?,?)",
+                                (canonical_json(self.arguments), canonical_json({'classes': []}), 'ide_find_class'))
+            self.source.execute(
+                "INSERT INTO checks(id,feature,subject,status,verdict) "
+                "VALUES ('next','class-qualified','B','complete','fail')")
+            self.source.execute("INSERT INTO pages VALUES ('next',0,?,?,?)",
+                                (canonical_json(extra), canonical_json({'classes': []}), 'ide_find_class'))
+        with closing(connect(archive)) as supplemental:
+            supplemental.executescript(SCHEMA)
+            with supplemental:
+                supplemental.executemany('INSERT INTO metadata VALUES (?,?)', self.source.execute(
+                    'SELECT key,value FROM metadata'))
+                supplemental.execute("INSERT INTO checks(id,feature,subject) VALUES ('case','class-qualified','A')")
+                supplemental.executemany("INSERT INTO pages VALUES ('case',?,?,?,'ide_find_class')", (
+                    (0, canonical_json(self.arguments), canonical_json({'classes': []})),
+                    (1, canonical_json(extra), canonical_json({'classes': []})),
+                ))
+
+        def check(fixture, row):
+            if row['id'] == 'next':
+                fixture.client.call('ide_find_class', extra)
+                return [], [], set(), set()
+            original = fixture.client.call('ide_find_class', self.arguments)
+            additional = fixture.client.call('ide_find_class', extra)
+            expected = {item['name'] for item in original['classes'] + additional['classes']}
+            return sorted(expected), ['A'], expected, {'A'}
+
+        with patch('replay.build_ast_index'), patch('audit.Fixture.class_check', new=check):
+            result = replay(self.evidence, self.root, self.binary, self.directory / 'combined',
+                            oracle_evidence=archive)
+        self.assertTrue(result['verified'], result['counts'])
+        self.assertEqual(result['counts'], {'pass': 2})
+        self.assertEqual(result['refreshed_checks'], 1)
 
     def test_failure_limit_does_not_drop_unsupported_or_error_contracts(self):
         with self.source:
@@ -122,6 +210,108 @@ class ReplayTests(unittest.TestCase):
             result = replay(self.evidence, self.root, self.binary, output)
             self.assertTrue(result["verified"])
             self.assertEqual(result["counts"], {"pass": 1})
+
+    def test_java_dependencies_supply_graph_signatures_without_widening_caller_scope(self):
+        from argparse import Namespace
+        from audit import Fixture, scan_locked
+        from call_hierarchy_contracts import FEATURE
+
+        artifacts = Path('.artifacts/tests').resolve()
+        artifacts.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=artifacts) as directory:
+            directory = Path(directory)
+            root, dependency = directory / 'project', directory / 'dependency'
+            root.mkdir()
+            dependency.mkdir()
+            (root / 'Probe.java').write_text('''import library.Box;
+class Item { int leaf() { return 1; } }
+class Probe { int use(Box<Item> box) { return box.get().leaf(); } }
+''')
+            (dependency / 'Box.java').write_text('''package library;
+public class Box<T> {
+ public T get() { return null; }
+ int leaf() { return 0; }
+ int unrelated() { return leaf(); }
+}
+''')
+            binary = Path(os.environ.get('AST_INDEX_TEST_BINARY', 'target/release/ast-index')).resolve()
+            evidence = directory / 'evidence.sqlite'
+            with closing(connect(evidence)) as state:
+                state.executescript(SCHEMA)
+                fixture = Fixture(root, binary, directory / 'source-index.sqlite', state, None)
+                leaf = next(item for item in fixture.structure('Probe.java') if item.get('name') == 'leaf'
+                            and item['kind'] == 'method')
+                request = dict(project_path=str(root), file='Probe.java', line=leaf['line'],
+                               column=leaf['column'], direction='callers', depth=1,
+                               scope='project_files', includeGenerated=False)
+                result = {'element': {'file': 'Probe.java', 'line': 2},
+                          'calls': [{'file': 'Probe.java', 'line': 3, 'children': []}]}
+                with state:
+                    state.executemany('INSERT OR REPLACE INTO metadata VALUES (?,?)', (
+                        ('project_root', str(root)), ('snapshot_sha256', source_snapshot(root)[0]),
+                        ('audit_scope', 'java'),
+                    ))
+                    state.execute("INSERT INTO checks(id,feature,subject,status,verdict) "
+                                  "VALUES ('case',?,'leaf','complete','fail')", (FEATURE,))
+                    state.execute("INSERT INTO pages VALUES ('case',0,?,?,'ide_call_hierarchy')",
+                                  (canonical_json(request), canonical_json(result)))
+            output = directory / 'replays'
+            self.assertEqual(replay(evidence, root, binary, output)['counts'], {'fail': 1})
+            checked = replay(evidence, root, binary, output, java_dependency_roots=(dependency,))
+            self.assertTrue(checked['verified'], checked['counts'])
+            baseline = Path(checked['verification']).parent / 'index.sqlite'
+            with closing(connect(baseline, read_only=True)) as state:
+                self.assertEqual(state.execute('SELECT count(*) FROM subtrees').fetchone()[0], 0)
+            arguments = Namespace(project_root=root, ast_index=binary, output_dir=directory / 'scan',
+                                  mcp_url='http://unused', timeout=10, problem_limit=100,
+                                  case_limit=1, java_dependency_root=[dependency])
+            with patch('audit.StreamableHttpMcpClient') as factory, patch('audit.next_check') as next_check:
+                client = factory.return_value
+                client.initialize.return_value = {}
+                client.tools.return_value = dict.fromkeys((
+                    'ide_find_class', 'ide_find_symbol', 'ide_find_file', 'ide_find_references',
+                    'ide_find_implementations', 'ide_type_hierarchy', 'ide_search_text', 'ide_call_hierarchy',
+                ))
+                client.call.return_value = result
+                next_check.side_effect = lambda state: state.execute(
+                    "SELECT * FROM checks WHERE feature=? AND subject='leaf'", (FEATURE,)).fetchone()
+                scan = scan_locked(arguments)
+            self.assertEqual(scan['counts'], {'pass': 1})
+            client.call.assert_called_once_with('ide_call_hierarchy', request)
+
+    def test_resume_rechecks_a_verdict_interrupted_before_oracle_validation(self):
+        output = self.directory / 'replays'
+        actual = {'items': [{'name': 'A', 'path': 'A.java', 'line': 1, 'qualified_name': 'p.A'}]}
+        with patch('replay.build_ast_index'), patch('audit.Fixture.cli', return_value=actual) as cli:
+            with patch.object(StoredOracle, 'assert_consumed', side_effect=KeyboardInterrupt):
+                with self.assertRaises(KeyboardInterrupt):
+                    replay(self.evidence, self.root, self.binary, output)
+            result = replay(self.evidence, self.root, self.binary, output)
+            self.assertEqual(cli.call_count, 2)
+            self.assertTrue(result['verified'], result['counts'])
+            replay(self.evidence, self.root, self.binary, output)
+            self.assertEqual(cli.call_count, 2)
+
+    def test_changed_adapter_invalidates_replay_even_if_the_old_adapter_is_restored(self):
+        output = self.directory / 'replays'
+        actual = {'items': [{'name': 'A', 'path': 'A.java', 'line': 1, 'qualified_name': 'p.A'}]}
+        with patch('replay.build_ast_index'), patch('audit.Fixture.cli', return_value=actual) as cli:
+            with patch('replay.adapter_digest', side_effect=['original', 'modified']):
+                with self.assertRaisesRegex(ToolError, 'adapter changed during execution'):
+                    replay(self.evidence, self.root, self.binary, output)
+            with patch('replay.adapter_digest', return_value='original'):
+                with self.assertRaisesRegex(ToolError, 'evidence was invalidated'):
+                    replay(self.evidence, self.root, self.binary, output)
+            self.assertEqual(cli.call_count, 1)
+
+    def test_busy_replay_does_not_rebuild_the_same_graph(self):
+        with (
+            patch('replay.fcntl.flock', side_effect=BlockingIOError),
+            patch('replay.build_ast_index') as build,
+        ):
+            with self.assertRaisesRegex(ToolError, 'another replay'):
+                replay(self.evidence, self.root, self.binary, self.directory / 'replays')
+            build.assert_not_called()
 
     def test_legacy_full_name_symbol_replay_uses_the_captured_request(self):
         arguments = {key: value for key, value in self.arguments.items() if key != 'matchMode'}

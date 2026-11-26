@@ -48,6 +48,11 @@ def oracle_response_id(tool: str, request_json: str, response_json: str) -> str:
     return digest.hexdigest()
 
 
+def is_archive_member_path(value: str) -> bool:
+    archive, separator, entry = value.rpartition('!/')
+    return bool(separator and entry and archive.lower().endswith(('.jar', '.zip')))
+
+
 def file_sha256(path: Path) -> str:
     digest = hashlib.sha256()
     with path.open("rb") as stream:
@@ -69,7 +74,27 @@ def adapter_digest() -> str:
             raise ToolError('comparison runtime source link has unresolved fingerprint scope')
         if path.is_file():
             sources[path.name] = hashlib.sha256(path.read_bytes()).hexdigest()
+    # Several acceptance matrices derive their cases from the CLI and
+    # indexer declarations. Their inputs can change while the binary is fixed.
+    for name in ('Cargo.toml', 'src/main.rs', 'src/indexer.rs'):
+        path = directory.parents[1] / name
+        if path.is_symlink():
+            raise ToolError('comparison specification source link has unresolved fingerprint scope')
+        sources[name] = hashlib.sha256(path.read_bytes()).hexdigest() if path.is_file() else None
     return stable_id(sources)
+
+
+def verify_adapter_snapshot(state, initial, current):
+    if initial == current:
+        return
+    with state:
+        state.execute("INSERT OR REPLACE INTO metadata VALUES ('fixture_invalidated','1')")
+    raise ToolError('comparison adapter changed during execution. Evidence is invalid')
+
+
+def reject_invalid_adapter_snapshot(metadata):
+    if metadata.get('fixture_invalidated') == '1':
+        raise ToolError('comparison evidence was invalidated by an adapter change')
 
 
 def connect(path: Path, *, read_only: bool = False) -> sqlite3.Connection:

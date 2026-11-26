@@ -93,6 +93,30 @@ class OracleStorageTests(unittest.TestCase):
         self.assertEqual(self.client.call.call_count, 2)
         self.assertEqual(self.state.execute('SELECT count(*) FROM oracle_cache').fetchone()[0], 0)
 
+    def test_definition_scope_probe_reuses_reply_and_preserves_both_operations(self):
+        response = {'file': 'Example.java', 'line': 1, 'symbolName': 'Example'}
+        self.client.call.return_value = response
+        args = {'project_path': str(self.root), 'language': 'Java', 'symbol': 'fixture.Example'}
+        for check in ('first', 'second'):
+            oracle = InvocationOracle(self.client, self.state)
+            result = oracle.call('ide_find_definition', args)
+            self.assertEqual(result, response)
+            with self.state:
+                oracle.store.page(check, 0, 'ide_find_definition', args, result)
+        self.client.call.assert_called_once_with('ide_find_definition', args)
+        self.assertEqual(self.state.execute('SELECT count(*) FROM pages').fetchone()[0], 2)
+        self.assertEqual(self.state.execute('SELECT count(*) FROM oracle_responses').fetchone()[0], 1)
+
+    def test_incomplete_definition_is_retried(self):
+        complete = {'file': 'Example.java', 'line': 1, 'symbolName': 'Example'}
+        self.client.call.side_effect = [{**complete, 'incomplete': True}, complete]
+        args = {'project_path': str(self.root), 'language': 'Java', 'symbol': 'fixture.Example'}
+        oracle = InvocationOracle(self.client, self.state)
+        self.assertTrue(oracle.call('ide_find_definition', args)['incomplete'])
+        self.assertEqual(oracle.call('ide_find_definition', args), complete)
+        self.assertEqual(oracle.call('ide_find_definition', args), complete)
+        self.assertEqual(self.client.call.call_count, 2)
+
     def test_memory_hits_do_not_reparse_json_and_replies_cannot_be_mutated(self):
         oracle = InvocationOracle(self.client, self.state)
         response = oracle.call('ide_find_class', {'query': 'Example'})

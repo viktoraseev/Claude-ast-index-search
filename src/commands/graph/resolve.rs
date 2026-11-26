@@ -3,7 +3,7 @@
 
 use std::cell::RefCell;
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::Path;
 use std::time::Instant;
 
@@ -31,6 +31,7 @@ use crate::db::{self, SymbolEdgeRow};
 const MAX_ANCESTOR_DEPTH: usize = 8;
 
 type JavaValueCache = HashMap<(u32, JavaReceiver, usize), Option<(u32, JavaReceiver)>>;
+type JavaInvocationSites = HashSet<(u32, i64, String)>;
 
 struct JavaResultBindings {
     types: HashMap<String, String>,
@@ -41,6 +42,7 @@ thread_local! {
     // Cleared for each reference; repeated unsuccessful chain projections
     // otherwise expand exponentially even with a recursion depth bound.
     static JAVA_VALUE_CACHE: RefCell<JavaValueCache> = RefCell::new(HashMap::new());
+    static JAVA_ACTIVE_INVOCATIONS: RefCell<JavaInvocationSites> = RefCell::new(HashSet::new());
 }
 
 fn strip_source_extension(path: &str) -> &str {
@@ -338,10 +340,10 @@ fn lexical_state(line: &str, offset: usize, ruby: bool) -> Lexical {
                     quote: character,
                 }),
                 '#' if ruby && chars.peek().map(|(_, c)| *c) != Some('{') => {
-                    return Lexical::Comment
+                    return Lexical::Comment;
                 }
                 '/' if !ruby && chars.peek().map(|(_, c)| *c) == Some('/') => {
-                    return Lexical::Comment
+                    return Lexical::Comment;
                 }
                 '}' if state.len() > 1 => {
                     state.pop();
@@ -1708,6 +1710,16 @@ impl Builder {
     }
 
     fn walk_hierarchy(&self, class: u32, source: u32, member: &str) -> Option<Resolution> {
+        self.walk_hierarchy_matching(class, source, member, |_| true)
+    }
+
+    fn walk_hierarchy_matching(
+        &self,
+        class: u32,
+        source: u32,
+        member: &str,
+        accepts: impl Fn(u32) -> bool,
+    ) -> Option<Resolution> {
         let family = self.family_of(source);
         let file = self.syms[source as usize].file;
         let mut queue = VecDeque::from([(class, 0usize)]);
@@ -1729,6 +1741,7 @@ impl Builder {
                                 && c != source
                                 && self.visible_from(file, c)
                                 && (!java_class || self.syms[c as usize].container == Some(current))
+                                && accepts(c)
                         })
                         .collect()
                 })
@@ -2480,7 +2493,7 @@ impl Builder {
             InvocationArgument::Value(receiver) => {
                 self.java_receiver_invocation_type(source, receiver)
             }
-            InvocationArgument::Lambda(_) => None,
+            InvocationArgument::Lambda(_) | InvocationArgument::Intersection(_) => None,
         }
     }
 
@@ -2547,22 +2560,29 @@ impl Builder {
     }
 
     fn java_has_method_variable(&self, target: u32, template: &JavaReceiver) -> bool {
+        let symbol = &self.syms[target as usize];
+        self.files[symbol.file as usize]
+            .java
+            .as_ref()
+            .is_some_and(|java| {
+                Self::java_type_variable_matches(template, &|parameter| {
+                    java.parameter_index(&symbol.name, symbol.line, symbol.java_site, parameter)
+                        .is_some()
+                })
+            })
+    }
+
+    fn java_type_variable_matches(
+        template: &JavaReceiver,
+        predicate: &impl Fn(&str) -> bool,
+    ) -> bool {
         match template {
-            JavaReceiver::Parameter(parameter) => {
-                let symbol = &self.syms[target as usize];
-                self.files[symbol.file as usize]
-                    .java
-                    .as_ref()
-                    .is_some_and(|java| {
-                        java.parameter_index(&symbol.name, symbol.line, symbol.java_site, parameter)
-                            .is_some()
-                    })
-            }
-            JavaReceiver::ArrayOf(element) => self.java_has_method_variable(target, element),
+            JavaReceiver::Parameter(parameter) => predicate(parameter),
+            JavaReceiver::ArrayOf(element) => Self::java_type_variable_matches(element, predicate),
             JavaReceiver::Parameterized { arguments, .. } => arguments
                 .iter()
                 .flatten()
-                .any(|argument| self.java_has_method_variable(target, argument)),
+                .any(|argument| Self::java_type_variable_matches(argument, predicate)),
             _ => false,
         }
     }
@@ -2958,6 +2978,22 @@ impl Builder {
                     .as_ref()
                     .zip(parameter.as_deref())
                     .and_then(|(input, parameter)| {
+                        if let InvocationArgument::Intersection(bounds) = input {
+                            let mut uncertain = false;
+                            for (bound, position) in bounds {
+                                match self.java_invocation_conversion_at(
+                                    (source, bound, Some(*position)),
+                                    (target, parameter, symbol.java_site),
+                                    phase > 0,
+                                    0,
+                                ) {
+                                    Some(true) => return Some(true),
+                                    Some(false) => {}
+                                    None => uncertain = true,
+                                }
+                            }
+                            return (!uncertain).then_some(false);
+                        }
                         let (input_owner, input) = self.java_invocation_argument(source, input)?;
                         self.java_invocation_conversion_at(
                             (input_owner, &input, None),
@@ -3762,15 +3798,8 @@ impl Builder {
                     })
         };
         // Enclosing/inherited members take precedence over static imports.
-        if let Some(mut local) = self.resolve_in_class_scope(source, name) {
-            local.targets.retain(|&target| accepts(target));
-            self.java_narrow_invocation_targets(source, name, line, &mut local.targets);
-            if !local.targets.is_empty() {
-                if local.targets.len() == 1 && local.confidence == Confidence::Ambiguous {
-                    local.confidence = Confidence::Scoped;
-                }
-                return Some(Ok(local));
-            }
+        if let Some(Ok(local)) = self.resolve_java_bare_call(file, source, name, line) {
+            return Some(Ok(local));
         }
         let mut targets = Vec::new();
         for path in imported {
@@ -3808,26 +3837,23 @@ impl Builder {
         };
         let mut scope = self.class_scope(source);
         while let Some(class) = scope {
-            if let Some(found) = self.resolve_in_hierarchy(class, source, name, false) {
-                let mut targets: Vec<_> = found
-                    .targets
-                    .into_iter()
-                    .filter(|&target| {
-                        let symbol = &self.syms[target as usize];
-                        symbol.kind == "function"
-                            && self.files[symbol.file as usize]
-                                .java
-                                .as_ref()
-                                .is_some_and(|java| {
-                                    java.accepts_arguments_at(
-                                        &symbol.name,
-                                        symbol.line,
-                                        symbol.java_callable_ordinal,
-                                        arguments,
-                                    ) && self.java_invocation_compatible(source, target, name, line)
-                                })
-                    })
-                    .collect();
+            let accepts = |target| {
+                let symbol = &self.syms[target as usize];
+                symbol.kind == "function"
+                    && self.files[symbol.file as usize]
+                        .java
+                        .as_ref()
+                        .is_some_and(|java| {
+                            java.accepts_arguments_at(
+                                &symbol.name,
+                                symbol.line,
+                                symbol.java_callable_ordinal,
+                                arguments,
+                            ) && self.java_invocation_compatible(source, target, name, line)
+                        })
+            };
+            if let Some(found) = self.walk_hierarchy_matching(class, source, name, accepts) {
+                let mut targets = found.targets;
                 self.java_narrow_invocation_targets(source, name, line, &mut targets);
                 return Some(match targets.len() {
                     0 => Err(DropReason::ReceiverUnresolved),
@@ -3859,33 +3885,40 @@ impl Builder {
         name: &str,
         arguments: Option<usize>,
     ) -> Vec<u32> {
+        self.java_receiver_members_matching(source, classes, name, arguments, |_| true)
+    }
+
+    fn java_receiver_members_matching(
+        &self,
+        source: u32,
+        classes: &[u32],
+        name: &str,
+        arguments: Option<usize>,
+        accepts: impl Fn(u32) -> bool,
+    ) -> Vec<u32> {
         let [class] = classes else {
             return Vec::new();
         };
-        let Some(found) = self.resolve_in_hierarchy(*class, source, name, false) else {
-            return Vec::new();
-        };
-        found
-            .targets
-            .into_iter()
-            .filter(|&target| {
-                let symbol = &self.syms[target as usize];
-                symbol.kind == "function"
-                    && arguments.is_none_or(|count| {
-                        self.files[symbol.file as usize]
-                            .java
-                            .as_ref()
-                            .is_some_and(|java| {
-                                java.accepts_arguments_at(
-                                    &symbol.name,
-                                    symbol.line,
-                                    symbol.java_callable_ordinal,
-                                    count,
-                                )
-                            })
-                    })
-            })
-            .collect()
+        self.walk_hierarchy_matching(*class, source, name, |target| {
+            let symbol = &self.syms[target as usize];
+            symbol.kind == "function"
+                && arguments.is_none_or(|count| {
+                    self.files[symbol.file as usize]
+                        .java
+                        .as_ref()
+                        .is_some_and(|java| {
+                            java.accepts_arguments_at(
+                                &symbol.name,
+                                symbol.line,
+                                symbol.java_callable_ordinal,
+                                count,
+                            )
+                        })
+                })
+                && accepts(target)
+        })
+        .map(|found| found.targets)
+        .unwrap_or_default()
     }
 
     /// Constructors belong to their declaring class and may instantiate their
@@ -3986,6 +4019,9 @@ impl Builder {
         }
         match receiver {
             JavaReceiver::BoundType { class, .. } => vec![*class],
+            JavaReceiver::MethodResultBound(path) => {
+                self.resolve_java_type(source, self.namespace_of(source), path, None)
+            }
             JavaReceiver::Declared { .. } => Vec::new(),
             JavaReceiver::Unknown
             | JavaReceiver::Identity
@@ -4368,11 +4404,13 @@ impl Builder {
         }
         if let Some(receiver) = receiver {
             let classes = self.java_receiver_classes(source, receiver, depth + 1);
-            let mut targets = self
-                .java_receiver_members(source, &classes, name, Some(arguments))
-                .into_iter()
-                .filter(|&target| self.java_invocation_compatible(source, target, name, line))
-                .collect();
+            let mut targets = self.java_receiver_members_matching(
+                source,
+                &classes,
+                name,
+                Some(arguments),
+                |target| self.java_invocation_compatible(source, target, name, line),
+            );
             self.java_narrow_invocation_targets(source, name, line, &mut targets);
             targets
         } else {
@@ -4514,6 +4552,27 @@ impl Builder {
                     }))
     }
 
+    fn java_is_mockito_verify(&self, source: u32, receiver: Option<&JavaReceiver>) -> bool {
+        const MOCKITO: &str = "org::mockito::Mockito";
+        if let Some(receiver) = receiver {
+            return self.java_is_factory(source, receiver, MOCKITO);
+        }
+        let file = self.syms[source as usize].file;
+        let Some(java) = &self.files[file as usize].java else {
+            return false;
+        };
+        let mut imports = java
+            .static_imports
+            .iter()
+            .filter(|name| name.ends_with("::verify"));
+        imports.next().map(String::as_str) == Some("org::mockito::Mockito::verify")
+            && imports.next().is_none()
+            && self.resolve_in_class_scope(source, "verify").is_none()
+            && self
+                .resolve_java_type(source, self.namespace_of(source), MOCKITO, None)
+                .is_empty()
+    }
+
     fn java_field_targets(
         &self,
         source: u32,
@@ -4598,7 +4657,7 @@ impl Builder {
                     element,
                     site,
                     depth + 1,
-                )))
+                )));
             }
             JavaReceiver::Type(path) => (path, None),
             JavaReceiver::Parameterized { path, arguments } => (path, Some(arguments)),
@@ -4952,8 +5011,10 @@ impl Builder {
                 arguments,
                 parameter,
                 input,
+                inputs,
                 class_literals,
                 context,
+                library_input,
             } => {
                 if *arguments == 1
                     && *parameter == 0
@@ -4991,93 +5052,110 @@ impl Builder {
                         }
                     }
                 }
-                let targets: Vec<_> = self
-                    .java_invocation_targets(
-                        source,
-                        receiver.as_deref(),
-                        name,
-                        *line,
-                        *arguments,
-                        depth + 1,
-                    )
+                let candidates = self.java_invocation_targets(
+                    source,
+                    receiver.as_deref(),
+                    name,
+                    *line,
+                    *arguments,
+                    depth + 1,
+                );
+                if candidates.is_empty() {
+                    return self.java_value_receiver(source, library_input.as_deref()?, depth + 1);
+                }
+                let candidate_count = candidates.len();
+                let targets: Vec<_> = candidates
                     .into_iter()
-                    .filter(|&target| {
+                    .filter_map(|target| {
                         let symbol = &self.syms[target as usize];
-                        self.files[symbol.file as usize]
+                        let callback = self.files[symbol.file as usize]
                             .java
-                            .as_ref()
-                            .and_then(|java| {
-                                java.callback_parameter(
-                                    &symbol.name,
-                                    symbol.line,
-                                    symbol.java_site,
-                                    *parameter,
-                                )
-                            })
-                            .and_then(|callback| {
-                                self.java_collection_kind(target, callback, depth + 1)
-                            })
-                            .is_some_and(|kind| {
-                                matches!(
-                                    kind.as_str(),
-                                    "Function"
-                                        | "Consumer"
-                                        | "UnaryOperator"
-                                        | "BiFunction"
-                                        | "BiConsumer"
-                                        | "BinaryOperator"
-                                )
-                            })
+                            .as_ref()?
+                            .callback_parameter(
+                                &symbol.name,
+                                symbol.line,
+                                symbol.java_site,
+                                *parameter,
+                            )?;
+                        let binding = match self.java_functional_arity(target, callback) {
+                            Some(arity) if arity == *inputs => (
+                                target,
+                                Self::java_functional_input(callback, *input)?.clone(),
+                            ),
+                            Some(_) => return None,
+                            None => self.java_source_callback_input(
+                                target,
+                                callback,
+                                *input,
+                                *inputs,
+                                depth + 1,
+                            )?,
+                        };
+                        Some((target, binding))
                     })
                     .collect();
-                let [target] = targets.as_slice() else {
+                if targets.len() > 1 && targets.len() == candidate_count {
+                    let (first, (_, binding)) = targets.first()?;
+                    let JavaReceiver::Parameter(parameter) = binding else {
+                        return None;
+                    };
+                    let class = self.class_scope(*first)?;
+                    // Overloads can remain ambiguous without making their
+                    // lambda input ambiguous. Require the same class slot
+                    // for every candidate and exclude method-local slots.
+                    let same_slot = targets.iter().all(|(target, (scope, value))| {
+                        let symbol = &self.syms[*target as usize];
+                        scope == target
+                            && value == binding
+                            && self.class_scope(*target) == Some(class)
+                            && self.files[symbol.file as usize]
+                                .java
+                                .as_ref()
+                                .is_some_and(|java| {
+                                    java.parameter_index(
+                                        &symbol.name,
+                                        symbol.line,
+                                        symbol.java_site,
+                                        parameter,
+                                    )
+                                    .is_none()
+                                })
+                    });
+                    return same_slot
+                        .then(|| {
+                            self.java_member_projection(
+                                source,
+                                receiver.as_deref()?,
+                                *first,
+                                binding,
+                                depth + 1,
+                            )
+                        })
+                        .flatten();
+                }
+                let [(target, result)] = targets.as_slice() else {
                     return None;
                 };
-                let symbol = &self.syms[*target as usize];
-                let callback = self.files[symbol.file as usize]
-                    .java
-                    .as_ref()?
-                    .callback_parameter(&symbol.name, symbol.line, symbol.java_site, *parameter)?;
-                let kind = self.java_collection_kind(*target, callback, depth + 1)?;
-                if !matches!(
-                    kind.as_str(),
-                    "Function"
-                        | "Consumer"
-                        | "UnaryOperator"
-                        | "BiFunction"
-                        | "BiConsumer"
-                        | "BinaryOperator"
-                ) || *input
-                    > usize::from(matches!(
-                        kind.as_str(),
-                        "BiFunction" | "BiConsumer" | "BinaryOperator"
-                    ))
-                {
-                    return None;
+                if result.0 != *target {
+                    return Some(result.clone());
                 }
-                let result = self.java_argument_receiver(
-                    *target,
-                    callback,
-                    if kind == "BinaryOperator" { 0 } else { *input },
-                    depth + 1,
-                )?;
+                let symbol = &self.syms[*target as usize];
                 if let JavaReceiver::Parameter(parameter) = &result.1 {
                     let java = self.files[symbol.file as usize].java.as_ref()?;
-                    if let (Some(class), Some(receiver)) =
-                        (self.class_scope(*target), receiver.as_deref())
+                    if java
+                        .parameter_index(&symbol.name, symbol.line, symbol.java_site, parameter)
+                        .is_none()
                     {
-                        let owner = &self.syms[class as usize];
-                        if let Some(index) = java.parameter_index(
-                            &owner.name,
-                            owner.line,
-                            owner.java_site,
-                            parameter,
-                        ) {
-                            if let Some(value) =
-                                self.java_argument_receiver(source, receiver, index, depth + 1)
-                            {
-                                return Some(value);
-                            }
+                        if let Some(value) = receiver.as_deref().and_then(|receiver| {
+                            self.java_member_projection(
+                                source,
+                                receiver,
+                                *target,
+                                &result.1,
+                                depth + 1,
+                            )
+                        }) {
+                            return Some(value);
                         }
                     }
                     let mut inferred = None;
@@ -5085,7 +5163,7 @@ impl Builder {
                         let Some(literal) = literal else {
                             continue;
                         };
-                        let Some(formal) = java.callback_parameter(
+                        let Some(formal) = java.reference_parameter(
                             &symbol.name,
                             symbol.line,
                             symbol.java_site,
@@ -5139,7 +5217,7 @@ impl Builder {
                         )
                     });
                 }
-                Some(result)
+                Some(result.clone())
             }
             JavaReceiver::LexicalName { name, boundary } => {
                 let receiver = JavaReceiver::CapturedField {
@@ -5171,7 +5249,7 @@ impl Builder {
                         .java
                         .as_ref()?
                         .member_receiver(&symbol.name, symbol.line, symbol.java_site)?;
-                    self.java_field_projection(
+                    self.java_member_projection(
                         source,
                         &JavaReceiver::Type(boundary.clone()),
                         *target,
@@ -5190,7 +5268,7 @@ impl Builder {
                     .java
                     .as_ref()?
                     .member_receiver(&symbol.name, symbol.line, symbol.java_site)?;
-                self.java_field_projection(source, receiver, *target, template, depth + 1)
+                self.java_member_projection(source, receiver, *target, template, depth + 1)
             }
             JavaReceiver::Element {
                 receiver,
@@ -5433,7 +5511,7 @@ impl Builder {
                 }
                 let targets = if let Some((context, receiver)) = &bound {
                     let classes = self.java_receiver_classes(*context, receiver, depth + 1);
-                    let targets =
+                    let mut targets =
                         self.java_receiver_members(source, &classes, name, Some(*arguments));
                     if targets.is_empty() && *arguments == 0 {
                         if let [class] = classes.as_slice() {
@@ -5477,6 +5555,32 @@ impl Builder {
                             }
                         }
                     }
+                    if !targets.is_empty() {
+                        // Inferring an argument can project a receiver through
+                        // this same invocation. Leave its nested result
+                        // ambiguous until the outer applicability check ends.
+                        let site = (source, *line, name.clone());
+                        if JAVA_ACTIVE_INVOCATIONS
+                            .with(|active| active.borrow_mut().insert(site.clone()))
+                        {
+                            let compatible = |target| {
+                                self.java_invocation_compatible(source, target, name, *line)
+                            };
+                            targets.retain(|&target| compatible(target));
+                            if targets.is_empty() {
+                                targets = self.java_receiver_members_matching(
+                                    source,
+                                    &classes,
+                                    name,
+                                    Some(*arguments),
+                                    compatible,
+                                );
+                            }
+                            self.java_narrow_invocation_targets(source, name, *line, &mut targets);
+                            JAVA_ACTIVE_INVOCATIONS
+                                .with(|active| active.borrow_mut().remove(&site));
+                        }
+                    }
                     targets
                 } else if receiver.is_none() {
                     let targets = self.java_invocation_targets(
@@ -5499,8 +5603,42 @@ impl Builder {
                     }
                     targets
                 } else {
-                    Vec::new()
+                    // A nested static qualifier uses the same syntax as a
+                    // field chain. Reuse the exact call's field-shadow and
+                    // static-member checks before propagating its result.
+                    let owner = &self.syms[source as usize];
+                    self.files[owner.file as usize]
+                        .java
+                        .as_ref()
+                        .and_then(|java| {
+                            java.expression_call(
+                                &owner.name,
+                                owner.line,
+                                owner.java_site,
+                                *line,
+                                name,
+                            )
+                        })
+                        .and_then(Option::as_ref)
+                        .filter(|call| {
+                            call.qualifier_type.is_some()
+                                && call.arguments == Some(*arguments)
+                                && receiver.as_deref() == Some(&call.receiver)
+                        })
+                        .and_then(|_| {
+                            self.resolve_java_expression_call(owner.file, source, name, *line)
+                        })
+                        .and_then(Result::ok)
+                        .map(|resolution| resolution.targets)
+                        .unwrap_or_default()
                 };
+                if targets.is_empty()
+                    && name == "verify"
+                    && matches!(*arguments, 1 | 2)
+                    && self.java_is_mockito_verify(source, receiver.as_deref())
+                {
+                    return Some((source, first_argument.as_deref()?.clone()));
+                }
                 let [target] = targets.as_slice() else {
                     return None;
                 };
@@ -5532,21 +5670,16 @@ impl Builder {
                     {
                         let class = self.class_scope(*target)?;
                         let owner = &self.syms[class as usize];
-                        if let Some(index) = java.parameter_index(
-                            &owner.name,
-                            owner.line,
-                            owner.java_site,
-                            parameter,
-                        ) {
-                            if let Some((context, receiver)) = &bound {
-                                if let Some(value) = self.java_argument_receiver(
-                                    *context,
-                                    receiver,
-                                    index,
-                                    depth + 1,
-                                ) {
-                                    return Some(value);
-                                }
+                        if let Some((context, receiver)) = &bound {
+                            let template = JavaReceiver::Parameter(parameter.to_owned());
+                            if let Some(value) = self.java_member_projection(
+                                *context,
+                                receiver,
+                                *target,
+                                &template,
+                                depth + 1,
+                            ) {
+                                return Some(value);
                             }
                         }
                         return java
@@ -5629,14 +5762,16 @@ impl Builder {
                     }
                     return java
                         .type_bound(&symbol.name, symbol.line, symbol.java_site, parameter)
-                        .map(|path| (*target, JavaReceiver::Type(path.to_owned())));
+                        .map(|path| (*target, JavaReceiver::MethodResultBound(path.to_owned())));
                 }
                 if let (Some((context, receiver)), Some(template)) = (
                     &bound,
                     java.return_receiver(&symbol.name, symbol.line, symbol.java_site),
                 ) {
-                    if matches!(template, JavaReceiver::ArrayOf(_)) {
-                        return self.java_field_projection(
+                    if matches!(template, JavaReceiver::ArrayOf(_))
+                        || Self::java_type_variable_matches(template, &|_| true)
+                    {
+                        return self.java_member_projection(
                             *context,
                             receiver,
                             *target,
@@ -5671,6 +5806,7 @@ impl Builder {
         } else if matches!(
             receiver,
             JavaReceiver::Type(_)
+                | JavaReceiver::MethodResultBound(_)
                 | JavaReceiver::Parameterized { .. }
                 | JavaReceiver::Array(_)
                 | JavaReceiver::ArrayOf(_)
@@ -5684,9 +5820,9 @@ impl Builder {
         }
     }
 
-    /// Substitute field parameters at the declaring class's exact syntax site.
+    /// Substitute member type parameters at the declaring class's exact syntax site.
     /// Nested arguments retain their own declaration context after substitution.
-    fn java_field_projection(
+    fn java_member_projection(
         &self,
         source: u32,
         receiver: &JavaReceiver,
@@ -6133,10 +6269,29 @@ impl Builder {
                 let receiver = self.java_bind_receiver_site(owner, &call.receiver, site, 0);
                 self.java_receiver_classes(owner, &receiver, 0)
             });
-            let type_classes = call.reference_type.as_deref().map(|path| {
-                // Tree-sitter represents qualified type references as field
-                // accesses. Resolve the full name, but preserve any value
-                // that shadows a nested type along the qualified path.
+            let type_classes = call.qualifier_type.as_deref().map(|path| {
+                // Qualified types share the syntax of field accesses. Bind
+                // values first at the root and along each prefix.
+                let mut receiver = &call.receiver;
+                while let JavaReceiver::Field {
+                    receiver: prefix, ..
+                } = receiver
+                {
+                    receiver = prefix;
+                }
+                match receiver {
+                    JavaReceiver::Type(_) => {}
+                    JavaReceiver::LexicalName { name, boundary }
+                        if self
+                            .java_field_targets(
+                                source,
+                                &JavaReceiver::Type(boundary.clone()),
+                                name,
+                                0,
+                            )
+                            .is_empty() => {}
+                    _ => return Vec::new(),
+                }
                 let mut prefix = String::new();
                 for part in path.split("::") {
                     if !prefix.is_empty() {
@@ -6155,7 +6310,13 @@ impl Builder {
                     }
                     prefix.push_str(part);
                 }
-                self.resolve_java_type(source, self.namespace_of(source), path, None)
+                self.resolve_java_type_at(
+                    source,
+                    self.namespace_of(source),
+                    path,
+                    None,
+                    call.arguments.map(|_| line),
+                )
             });
             let type_classes = declared_classes.or(type_classes).or_else(|| {
                 if call.arguments.is_none() {
@@ -6191,7 +6352,7 @@ impl Builder {
                         )
                     })
             });
-            let reference_is_type = call.receiver_site.is_none()
+            let qualifier_is_type = call.receiver_site.is_none()
                 && type_classes
                     .as_ref()
                     .is_some_and(|classes| !classes.is_empty());
@@ -6202,36 +6363,41 @@ impl Builder {
                     .filter(|classes| !classes.is_empty())
                     .unwrap_or_else(|| self.java_receiver_classes(source, &call.receiver, 0))
             };
-            let mut targets = self.java_receiver_members(source, &classes, name, call.arguments);
+            let mut targets = self.java_receiver_members_matching(
+                source,
+                &classes,
+                name,
+                call.arguments,
+                |target| {
+                    if call.arguments.is_none() {
+                        return true;
+                    }
+                    if qualifier_is_type && call.qualifier_type.is_some() {
+                        let symbol = &self.syms[target as usize];
+                        let is_static =
+                            self.files[symbol.file as usize]
+                                .java
+                                .as_ref()
+                                .is_some_and(|java| {
+                                    java.is_static_method(
+                                        &symbol.name,
+                                        symbol.line,
+                                        symbol.java_site,
+                                    )
+                                });
+                        if !is_static {
+                            return false;
+                        }
+                    }
+                    self.java_invocation_compatible(source, target, name, line)
+                },
+            );
             if call.arguments.is_some() {
-                targets
-                    .retain(|&target| self.java_invocation_compatible(source, target, name, line));
                 self.java_narrow_invocation_targets(source, name, line, &mut targets);
             }
             if let Some(context) = &call.reference_context {
-                // An inferred JDK callback context is valid only for the verified
-                // JDK receiver; user-defined methods do not inherit that SAM.
-                let inferred_valid = match Self::java_functional_input(context, 0) {
-                    Some(JavaReceiver::Element {
-                        receiver,
-                        operation,
-                    }) => {
-                        let kind = self.java_collection_kind(source, receiver, 0);
-                        match operation.as_str() {
-                            "forEach" => matches!(
-                                kind.as_deref(),
-                                Some("List" | "Collection" | "Set" | "Iterable" | "Stream")
-                            ),
-                            "stream-element" => {
-                                matches!(kind.as_deref(), Some("Stream" | "Optional"))
-                            }
-                            "future-element" => kind.as_deref() == Some("CompletableFuture"),
-                            _ => false,
-                        }
-                    }
-                    _ => true,
-                };
-                if let Some(inputs) = inferred_valid
+                if let Some(inputs) = self
+                    .java_callback_context_valid(source, context)
                     .then(|| self.java_functional_arity(source, context))
                     .flatten()
                 {
@@ -6240,7 +6406,7 @@ impl Builder {
                         let Some(java) = &self.files[symbol.file as usize].java else {
                             return false;
                         };
-                        let unbound = reference_is_type
+                        let unbound = qualifier_is_type
                             && !java.is_static_method(&symbol.name, symbol.line, symbol.java_site);
                         inputs
                             .checked_sub(usize::from(unbound))
@@ -6281,7 +6447,7 @@ impl Builder {
                             };
                             // Unbound instance references also consume a receiver;
                             // leave that separate conversion to existing binding.
-                            if reference_is_type
+                            if qualifier_is_type
                                 && !java.is_static_method(
                                     &symbol.name,
                                     symbol.line,
@@ -6413,6 +6579,100 @@ impl Builder {
         self.java_collection_kind(target, parameter, 0).is_none()
     }
 
+    fn java_source_callback_input(
+        &self,
+        source: u32,
+        callback: &JavaReceiver,
+        input: usize,
+        inputs: usize,
+        depth: usize,
+    ) -> Option<(u32, JavaReceiver)> {
+        let classes = self.java_receiver_classes(source, callback, depth + 1);
+        let [class] = classes.as_slice() else {
+            return None;
+        };
+        let interface = &self.syms[*class as usize];
+        let file = &self.files[interface.file as usize];
+        let java = file.java.as_ref()?;
+        if interface.kind != "interface" {
+            return None;
+        }
+        let members = file.symbols.iter().copied().filter(|&member| {
+            let symbol = &self.syms[member as usize];
+            symbol.kind == "function" && symbol.container == Some(*class)
+        });
+        if !java.parent_types_at(interface.java_site)?.is_empty() {
+            let [parent] = java.parent_types_at(interface.java_site)? else {
+                return None;
+            };
+            let [(template, site)] = java.parent_receivers(interface.java_site) else {
+                return None;
+            };
+            if parent != &site.path {
+                return None;
+            }
+            let parent = JavaReceiver::Type(site.path.clone());
+            let (method, result, arity) =
+                if self.java_is_factory(*class, &parent, "java::util::function::Predicate") {
+                    ("test", "boolean", 1)
+                } else if self.java_is_factory(*class, &parent, "java::util::function::BiConsumer")
+                {
+                    ("accept", "void", 2)
+                } else {
+                    return None;
+                };
+            let overrides_inherited_method = members.clone().any(|member| {
+                let symbol = &self.syms[member as usize];
+                symbol.name == method
+                    && !java.bodyless_method(symbol.java_site)
+                    && !java.is_static_method(&symbol.name, symbol.line, symbol.java_site)
+                    && java.return_type(&symbol.name, symbol.line, symbol.java_site) == Some(result)
+                    && java
+                        .invocation_signature_at(
+                            &symbol.name,
+                            symbol.line,
+                            symbol.java_callable_ordinal,
+                        )
+                        .is_some_and(|(parameters, variadic)| {
+                            parameters.len() == arity && !variadic
+                        })
+                    && (0..arity).all(|index| {
+                        Self::java_functional_input(template, index).is_some_and(|input| {
+                            java.reference_parameter(
+                                &symbol.name,
+                                symbol.line,
+                                symbol.java_site,
+                                index,
+                            ) == Some(input)
+                        })
+                    })
+            });
+            if !overrides_inherited_method {
+                return None;
+            }
+        }
+        let mut methods =
+            members.filter(|&member| java.bodyless_method(self.syms[member as usize].java_site));
+        let method = methods.next()?;
+        let symbol = &self.syms[method as usize];
+        if methods.next().is_some()
+            || matches!(symbol.name.as_str(), "equals" | "hashCode" | "toString")
+            || !java
+                .method_type_parameters(&symbol.name, symbol.line, symbol.java_site)
+                .is_empty()
+        {
+            return None;
+        }
+        let (parameters, _) =
+            java.invocation_signature_at(&symbol.name, symbol.line, symbol.java_callable_ordinal)?;
+        if parameters.len() != inputs {
+            return None;
+        }
+        let template =
+            java.reference_parameter(&symbol.name, symbol.line, symbol.java_site, input)?;
+        self.java_member_projection(source, callback, method, template, depth + 1)
+    }
+
     fn java_functional_input(context: &JavaReceiver, index: usize) -> Option<&JavaReceiver> {
         let JavaReceiver::Parameterized { path, arguments } = context else {
             return None;
@@ -6482,12 +6742,36 @@ impl Builder {
         .then_some(inputs)
     }
 
+    /// Java library callback signatures require a matching receiver.
+    fn java_callback_context_valid(&self, source: u32, context: &JavaReceiver) -> bool {
+        let Some(JavaReceiver::Element {
+            receiver,
+            operation,
+        }) = Self::java_functional_input(context, 0)
+        else {
+            return true;
+        };
+        let kind = self.java_collection_kind(source, receiver, 0);
+        match operation.as_str() {
+            "forEach" => matches!(
+                kind.as_deref(),
+                Some("List" | "Collection" | "Set" | "Iterable" | "Stream")
+            ),
+            "stream-element" => matches!(kind.as_deref(), Some("Stream" | "Optional")),
+            "future-element" => kind.as_deref() == Some("CompletableFuture"),
+            _ => false,
+        }
+    }
+
     /// Constructor references consume SAM inputs without an instance receiver.
     fn java_constructor_reference_inputs(
         &self,
         source: u32,
         context: &JavaReceiver,
     ) -> Option<Vec<Option<InvocationArgument>>> {
+        if !self.java_callback_context_valid(source, context) {
+            return None;
+        }
         let count = self.java_functional_arity(source, context)?;
         let path = match context {
             JavaReceiver::Type(path) | JavaReceiver::Parameterized { path, .. } => path,
@@ -6649,19 +6933,14 @@ impl Builder {
                     }
                 })
                 .collect();
-            let targets: Vec<_> = classes
+            let mut targets: Vec<_> = classes
                 .iter()
                 .flat_map(|class| self.java_constructors(source, *class, call.arguments))
                 .filter(|&target| {
-                    let symbol = &self.syms[target as usize];
-                    self.files[symbol.file as usize]
-                        .java
-                        .as_ref()
-                        .is_some_and(|java| {
-                            java.is_constructor(&symbol.name, symbol.line, symbol.java_site)
-                        })
+                    target != source && self.java_invocation_compatible(source, target, name, line)
                 })
                 .collect();
+            self.java_narrow_invocation_targets(source, name, line, &mut targets);
             return match targets.len() {
                 0 => Err(DropReason::ReceiverUnresolved),
                 1 => Ok(Resolution::new(Confidence::Scoped, targets)),
@@ -7398,6 +7677,20 @@ type FileRefs = (i64, Vec<(String, i64, Option<String>)>);
 /// References held in memory at once while files resolve in parallel.
 const RESOLVE_GROUP_REFS: usize = 200_000;
 
+fn files_with_java_constructor_aliases(builder: &Builder) -> BTreeSet<i64> {
+    builder
+        .file_index
+        .iter()
+        .filter_map(|(&id, &index)| {
+            let file = &builder.files[index as usize];
+            file.java
+                .as_ref()
+                .filter(|java| !file.vendor && java.constructor_aliases().next().is_some())
+                .map(|_| id)
+        })
+        .collect()
+}
+
 /// What resolving one file's references contributes to the graph.
 #[derive(Default)]
 struct FileResolution {
@@ -7636,8 +7929,10 @@ pub(crate) fn transient_java_dependents(
     };
     let mut file = None;
     let mut batch = Vec::new();
+    let mut alias_files = files_with_java_constructor_aliases(&builder);
     db::for_each_graph_ref(conn, |file_id, name, line, context| {
         if file != Some(file_id) {
+            alias_files.remove(&file_id);
             if let Some(previous) = file {
                 consume(previous, std::mem::take(&mut batch))?;
             }
@@ -7654,6 +7949,9 @@ pub(crate) fn transient_java_dependents(
     })?;
     if let Some(file) = file {
         consume(file, batch)?;
+    }
+    for file in alias_files {
+        consume(file, Vec::new())?;
     }
     Ok(pages
         .into_iter()
@@ -7725,8 +8023,10 @@ pub fn build_symbol_graph(
 
     let mut group: Vec<FileRefs> = Vec::new();
     let mut group_refs = 0usize;
+    let mut alias_files = files_with_java_constructor_aliases(&builder);
     db::for_each_graph_ref(conn, |file_id, name, line, context| {
         if group.last().map(|(id, _)| *id) != Some(file_id) {
+            alias_files.remove(&file_id);
             if group_refs >= RESOLVE_GROUP_REFS {
                 for resolved in resolve_group(std::mem::take(&mut group)) {
                     merge(resolved);
@@ -7743,6 +8043,11 @@ pub fn build_symbol_graph(
     })?;
     for resolved in resolve_group(group) {
         merge(resolved);
+    }
+    // Java constructor aliases are synthesized even when the refs table
+    // has no rows for the declaring file.
+    for file in alias_files {
+        merge(resolve_file(&builder, file, Vec::new()));
     }
 
     if verbose {

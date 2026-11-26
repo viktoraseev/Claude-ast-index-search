@@ -859,7 +859,15 @@ fn find_caller_functions(
                     CallerTarget::Name(name) => db::find_graph_symbols_by_name(conn, name)?
                         .into_iter()
                         .filter(|symbol| {
-                            symbol.kind == "function" && symbol.path.ends_with(".java")
+                            symbol.kind == "function"
+                                && symbol.path.ends_with(".java")
+                                && (!resolver.has_root_filter()
+                                    || resolver
+                                        .scoped_relative_path(&absolute(
+                                            &symbol.path,
+                                            symbol.root_path.as_deref(),
+                                        ))
+                                        .is_some_and(|relative| relative == symbol.path))
                         })
                         .collect(),
                     CallerTarget::JavaSymbol(id) => db::load_graph_symbol_infos(conn, &[*id])?

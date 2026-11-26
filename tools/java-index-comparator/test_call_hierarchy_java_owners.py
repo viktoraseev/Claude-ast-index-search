@@ -1,9 +1,12 @@
 """Synthetic source/MCP adapter cases exercise the current production CLI."""
 import json
 import unittest
+from unittest.mock import patch
 
 import test_call_hierarchy_contracts as base_contracts
 import call_hierarchy_contracts as contracts
+from common import canonical_json
+from replay import constructor_source_correction
 
 
 class JavaCallerOwnerTests(unittest.TestCase):
@@ -17,6 +20,191 @@ class JavaCallerOwnerTests(unittest.TestCase):
                                    (contracts.FEATURE, name)).fetchone()
         self.fixture.evaluate(check)
         return self.state.execute('SELECT * FROM checks WHERE id=?', (check['id'],)).fetchone()
+
+    def test_explicit_constructor_delegation_recovers_missing_incoming_owner(self):
+        (self.root / 'Probe.java').write_text('class Probe {\n'
+            ' Probe() {}\n'
+            ' Probe(int value) { this(); }\n'
+            '}\n')
+        self.fixture.text_cli('rebuild', '--force')
+        self.plan()
+        source = self.fixture.structure('Probe.java')
+        delegation = next(entry for entry in source if entry['name'] == 'this')
+        constructors = {entry['line']: entry for entry in source if entry['kind'] == 'constructor'}
+        target_line = 2
+
+        def response(tool, request):
+            if tool == 'ide_find_definition' and request.get('symbol') == 'Probe':
+                return {'file': 'Probe.java', 'line': 1, 'symbolName': 'Probe'}
+            if tool == 'ide_find_definition':
+                self.assertEqual((request['line'], request['column']),
+                                 (delegation['line'], delegation['column']))
+                return {'file': 'Probe.java', 'line': target_line, 'symbolName': 'Probe',
+                        'column': constructors[target_line]['column']}
+            if tool == 'ide_call_hierarchy':
+                return {'element': {'file': 'Probe.java', 'line': request['line']}, 'calls': []}
+            self.assertEqual(tool, 'ide_find_references')
+            return {'resolvedSymbol': {'kind': 'constructor', 'name': 'Probe',
+                                      'file': 'Probe.java', 'line': request['line']},
+                    'usages': [], 'totalIsExact': True}
+
+        self.oracle.call.side_effect = response
+        result = self.check_name('Probe')
+        self.assertEqual(result['verdict'], 'pass', (result['error'], result['diff_json']))
+        self.assertEqual(json.loads(result['expected_json'])['items'], [['Probe.java', 3, 'Probe']])
+        current = json.loads(result['expected_json'])
+        archived = dict(current, items=[], source=current['source'].removesuffix('; ' + contracts.DELEGATION_SOURCE))
+        original = dict(result, expected_json=canonical_json(archived),
+                        diff_json=canonical_json({'unexpected': current['items']}))
+        proof = constructor_source_correction(self.state, original, result)
+        self.assertEqual(proof['bindings'][0]['syntax'], 'this_delegation')
+        self.assertEqual(proof['bindings'][0]['type'], ['Probe.java', 2, constructors[2]['column']])
+        self.assertEqual(proof['bindings'][0]['constructors'], [[2, constructors[2]['column'], 0]])
+        self.assertIsNone(constructor_source_correction(self.state, dict(original, diff_json='{}'), result))
+        with patch.object(contracts, 'native_callers', return_value=set()):
+            self.assertEqual(self.check_name('Probe')['verdict'], 'fail')
+        target_line = 3
+        self.assertEqual(self.check_name('Probe')['verdict'], 'unsupported')
+
+    def test_this_definition_must_bind_a_compatible_overload_in_its_own_type(self):
+        (self.root / 'Probe.java').write_text('''class Outer {
+ static class Item {
+  Item() {}
+  Item(int value) { this(); }
+  Item(int left, int right) {}
+ }
+}
+class Other {
+ static class Item {
+  Item() {}
+ }
+}
+''')
+        self.plan()
+        check = self.state.execute('SELECT * FROM checks WHERE feature=? AND subject=?',
+                                   (contracts.FEATURE, 'Item')).fetchone()
+        constructors = {entry['line']: entry for entry in self.fixture.structure('Probe.java')
+                        if entry['kind'] == 'constructor'}
+        self.oracle.call.side_effect = None
+        for line in (5, 10, 3):
+            with self.subTest(line=line):
+                self.oracle.call.return_value = {'file': 'Probe.java', 'line': line,
+                                                'column': constructors[line]['column'], 'symbolName': 'Item'}
+                owners = set()
+                if line != 3:
+                    with self.assertRaisesRegex(contracts.UnsupportedHierarchy, 'distinct source overload'):
+                        contracts.constructor_delegation_owners(self.fixture, check, owners)
+                    self.assertEqual(owners, set())
+                else:
+                    self.assertEqual(contracts.constructor_delegation_owners(self.fixture, check, owners), 1)
+                    self.assertEqual(owners, {('Probe.java', 4, 'Item')})
+
+    def test_record_name_binding_can_recover_distinct_explicit_canonical_overload(self):
+        (self.root / 'Probe.java').write_text('''record Item(String value) {
+ Item(String value) { this.value = value; }
+ Item(int value) { this(Integer.toString(value)); }
+}
+''')
+        self.plan()
+        check = self.state.execute('SELECT * FROM checks WHERE feature=? AND subject=?',
+                                   (contracts.FEATURE, 'Item')).fetchone()
+        record = next(entry for entry in self.fixture.structure('Probe.java')
+                      if entry.get('type_kind') == 'RECORD')
+        self.oracle.call.side_effect = None
+        self.oracle.call.return_value = {'file': 'Probe.java', 'line': record['line'],
+                                        'column': record['column'], 'symbolName': 'Item'}
+        owners = set()
+        self.assertEqual(contracts.constructor_delegation_owners(self.fixture, check, owners), 1)
+        self.assertEqual(owners, {('Probe.java', 3, 'Item')})
+
+    def test_enclosing_constructor_binding_requires_one_distinct_compatible_overload(self):
+        for extra in ('', ' Item(long value) {}\n'):
+            with self.subTest(ambiguous=bool(extra)):
+                (self.root / 'Probe.java').write_text('''class Item {
+ Item(int value) { this("value"); }
+ Item(String value) {}
+%s}
+''' % extra)
+                self.plan()
+                check = self.state.execute('SELECT * FROM checks WHERE feature=? AND subject=?',
+                                           (contracts.FEATURE, 'Item')).fetchone()
+                caller = next(entry for entry in self.fixture.structure('Probe.java')
+                              if entry.get('kind') == 'constructor' and entry['line'] == 2)
+                self.oracle.call.side_effect = None
+                self.oracle.call.return_value = {'file': 'Probe.java', 'line': 2,
+                                                'column': caller['column'], 'symbolName': 'Item'}
+                owners = set()
+                if extra:
+                    with self.assertRaisesRegex(contracts.UnsupportedHierarchy, 'distinct source overload'):
+                        contracts.constructor_delegation_owners(self.fixture, check, owners)
+                    self.assertEqual(owners, set())
+                else:
+                    self.assertEqual(contracts.constructor_delegation_owners(self.fixture, check, owners), 1)
+                    self.assertEqual(owners, {('Probe.java', 2, 'Item')})
+
+    def test_exact_class_references_recover_only_constructor_syntax(self):
+        (self.root / 'Probe.java').write_text('class Item {\n'
+            ' Item() {}\n'
+            '}\n'
+            'class Use {\n'
+            ' Item plain;\n'
+            ' Item make() { return new Item(); }\n'
+            ' java.util.function.Supplier<Item> factory = Item::new;\n'
+            '}\n')
+        self.fixture.text_cli('rebuild', '--force')
+        self.plan()
+        references = [{'file': 'Probe.java', 'line': entry['line'], 'column': entry['column'],
+                       'type': 'REFERENCE'}
+                      for entry in self.fixture.structure('Probe.java') if entry['kind'] == 'usage'
+                      and entry['name'] == 'Item']
+
+        def response(tool, request):
+            if tool == 'ide_find_definition':
+                return {'file': 'Probe.java', 'line': 1, 'symbolName': 'Item'}
+            if tool == 'ide_call_hierarchy':
+                return {'element': {'file': 'Probe.java', 'line': 2}, 'calls': []}
+            self.assertEqual(tool, 'ide_find_references')
+            type_query = request['line'] == 1
+            return {'resolvedSymbol': {'kind': 'class' if type_query else 'constructor',
+                                      'name': 'Item', 'file': 'Probe.java', 'line': request['line']},
+                    'usages': references if type_query else [], 'totalIsExact': True}
+
+        self.oracle.call.side_effect = response
+        result = self.check_name('Item')
+        self.assertEqual(result['verdict'], 'pass', (result['error'], result['diff_json']))
+        self.assertEqual(json.loads(result['expected_json'])['items'],
+                         [['Probe.java', 6, 'make'], ['Probe.java', 7, 'factory']])
+
+    def test_constructor_arity_rejects_a_false_incoming_owner_and_keeps_varargs(self):
+        (self.root / 'Probe.java').write_text('class Item {\n'
+            ' Item(int first, int... rest) {}\n'
+            '}\n'
+            'class Group { static class Item {} }\n'
+            'class Use {\n'
+            ' Group.Item wrong() { return new Group.Item(); }\n'
+            ' Item correct() { return new Item(1, 2, 3); }\n'
+            '}\n')
+        self.fixture.text_cli('rebuild', '--force')
+        self.plan()
+        usages = [{'file': 'Probe.java', 'line': entry['line'], 'column': entry['column'], 'type': 'REFERENCE'}
+                  for entry in self.fixture.structure('Probe.java')
+                  if entry.get('usage_kind') == 'constructor_call' and entry['name'] == 'Item']
+
+        def response(tool, request):
+            if tool == 'ide_call_hierarchy':
+                return {'element': {'file': 'Probe.java', 'line': 2}, 'calls': [
+                    {'file': 'Probe.java', 'line': 6, 'children': []},
+                    {'file': 'Probe.java', 'line': 7, 'children': []}]}
+            self.assertEqual(tool, 'ide_find_references')
+            line = request['line']
+            return {'resolvedSymbol': {'kind': 'class' if line == 1 else 'constructor', 'name': 'Item',
+                                      'file': 'Probe.java', 'line': line},
+                    'usages': usages, 'totalIsExact': True}
+
+        self.oracle.call.side_effect = response
+        result = self.check_name('Item')
+        self.assertEqual(result['verdict'], 'pass', (result['error'], result['diff_json']))
+        self.assertEqual(json.loads(result['expected_json'])['items'], [['Probe.java', 7, 'correct']])
 
     def test_constructor_declaration_reference_classifies_implicit_super_call(self):
         (self.root / 'Probe.java').write_text('class Parent {\n Parent() {}\n}\n'
@@ -37,7 +225,6 @@ class JavaCallerOwnerTests(unittest.TestCase):
         result = self.check_name('Parent')
         self.assertEqual(result['verdict'], 'pass', result['error'])
         self.assertEqual(json.loads(result['expected_json'])['items'], [['Probe.java', 5, 'Probe']])
-        from unittest.mock import patch
         with patch.object(contracts, 'native_callers', return_value=set()):
             self.assertEqual(self.check_name('Parent')['verdict'], 'fail')
         # A this()-delegating constructor does not independently call super().
@@ -69,9 +256,77 @@ class JavaCallerOwnerTests(unittest.TestCase):
                          [['Probe.java', 2, 'leaf'], ['Probe.java', 3, 'value'], ['Probe.java', 4, 'callback']])
         self.assertIn('supplements hierarchy', json.loads(result['expected_json'])['source'])
         # Successful reference normalization must still detect native omissions.
-        from unittest.mock import patch
         with patch.object(contracts, 'native_callers', return_value=set()):
             self.assertEqual(self.check_name('leaf')['verdict'], 'fail')
+
+    def test_exact_references_recover_an_ordinary_caller_omitted_from_hierarchy(self):
+        (self.root / 'Probe.java').write_text('class Target {\n'
+            ' int leaf() { return 1; }\n'
+            '}\n'
+            'class Use {\n'
+            ' int missing(Target value) { return value.leaf(); }\n'
+            ' int external(other.Target value) { return value.leaf(); }\n'
+            '}\n')
+        self.fixture.text_cli('rebuild', '--force')
+        self.plan()
+        site = next(entry for entry in self.fixture.structure('Probe.java')
+                    if entry.get('usage_kind') == 'call' and entry['name'] == 'leaf'
+                    and entry['line'] == 5)
+
+        def response(tool, request):
+            if tool == 'ide_call_hierarchy':
+                return {'element': {'file': 'Probe.java', 'line': 2}, 'calls': []}
+            if tool == 'ide_find_definition':
+                return {'file': 'library.jar!/other/Target.java', 'line': 3, 'column': 6,
+                        'symbolName': 'leaf'}
+            self.assertEqual(tool, 'ide_find_references')
+            return {'resolvedSymbol': {'kind': 'method', 'name': 'leaf', 'file': 'Probe.java', 'line': 2},
+                    'usages': [{'file': 'Probe.java', 'line': site['line'], 'column': site['column'],
+                                'type': 'REFERENCE'}],
+                    'totalIsExact': True}
+
+        self.oracle.call.side_effect = response
+        result = self.check_name('leaf')
+        self.assertEqual(result['verdict'], 'pass', (result['error'], result['diff_json']))
+        self.assertEqual(json.loads(result['expected_json'])['items'], [['Probe.java', 5, 'missing']])
+        with patch.object(contracts, 'native_callers', return_value=set()):
+            self.assertEqual(self.check_name('leaf')['verdict'], 'fail')
+
+    def test_method_positions_confirm_exact_targets_and_identify_enclosing_fallback(self):
+        (self.root / 'Probe.java').write_text('class Target {\n'
+            ' int leaf() { return 1; }\n'
+            '}\n'
+            'class Use {\n'
+            ' int caller(Target value) { return value.leaf(); }\n'
+            '}\n')
+        self.fixture.text_cli('rebuild', '--force')
+        self.plan()
+        entries = self.fixture.structure('Probe.java')
+        declaration = next(entry for entry in entries if entry['kind'] == 'method' and entry['name'] == 'leaf')
+        site = next(entry for entry in entries if entry.get('usage_kind') == 'call' and entry['name'] == 'leaf')
+        exact = True
+
+        def response(tool, request):
+            if tool == 'ide_call_hierarchy':
+                return {'element': {'file': 'Probe.java', 'line': 2}, 'calls': []}
+            if tool == 'ide_find_references':
+                return {'resolvedSymbol': {'kind': 'method', 'name': 'leaf',
+                                           'file': 'Probe.java', 'line': 2},
+                        'usages': [], 'totalIsExact': True}
+            self.assertEqual(tool, 'ide_find_definition')
+            self.assertEqual((request['line'], request['column']), (site['line'], site['column']))
+            if exact:
+                return {'file': 'Probe.java', 'line': 2, 'column': declaration['column'],
+                        'symbolName': 'leaf'}
+            return {'file': 'Probe.java', 'line': 5, 'column': 6, 'symbolName': 'caller'}
+
+        self.oracle.call.side_effect = response
+        result = self.check_name('leaf')
+        self.assertEqual(result['verdict'], 'pass', result['error'])
+        exact = False
+        result = self.check_name('leaf')
+        self.assertEqual(result['verdict'], 'unsupported')
+        self.assertIn('enclosing callers', result['error'])
 
     def test_enum_constants_are_constructor_calls_with_constant_owners(self):
         (self.root / 'Probe.java').write_text('enum Probe {\n'
@@ -82,18 +337,35 @@ class JavaCallerOwnerTests(unittest.TestCase):
         usages = [entry for entry in entries if entry.get('usage_kind') == 'constructor_call']
         self.assertEqual([(entry['name'], entry['line']) for entry in usages], [('Probe', 2), ('Probe', 3)])
         self.assertTrue(all(entry.get('implicit') is True for entry in usages))
+        incoming = True
+        exact_definition = True
+
         def response(tool, request):
             if tool == 'ide_call_hierarchy':
                 return {'element': {'file': 'Probe.java', 'line': 4}, 'calls': []}
+            if tool == 'ide_find_definition':
+                if request.get('symbol') == 'Probe':
+                    return {'file': 'Probe.java', 'line': 1, 'symbolName': 'Probe'}
+                constant = next(entry for entry in entries if entry['kind'] == 'constant'
+                                and (entry['line'], entry['column']) == (request['line'], request['column']))
+                return {'file': 'Probe.java', 'line': constant['line'], 'column': constant['column'],
+                        'symbolName': constant['name'], 'stale': not exact_definition}
             return {'resolvedSymbol': {'kind': 'constructor', 'name': 'Probe', 'file': 'Probe.java', 'line': 4},
                     'usages': [{'file': 'Probe.java', 'line': entry['line'], 'column': entry['column'],
-                                'type': 'REFERENCE'} for entry in usages],
+                                'type': 'REFERENCE'} for entry in usages] if incoming else [],
                     'totalIsExact': True, 'hasMore': False}
         self.oracle.call.side_effect = response
-        result = self.check_name('Probe')
-        self.assertEqual(result['verdict'], 'pass', result['error'])
-        self.assertEqual(json.loads(result['expected_json'])['items'],
-                         [['Probe.java', 2, 'FIRST'], ['Probe.java', 3, 'SECOND']])
+        for incoming in (True, False):
+            with self.subTest(incoming=incoming):
+                result = self.check_name('Probe')
+                self.assertEqual(result['verdict'], 'pass', (result['error'], result['diff_json']))
+                self.assertEqual(json.loads(result['expected_json'])['items'],
+                                 [['Probe.java', 2, 'FIRST'], ['Probe.java', 3, 'SECOND']])
+        exact_definition = False
+        with patch.object(contracts, 'native_callers', return_value=set()):
+            result = self.check_name('Probe')
+            self.assertEqual(result['verdict'], 'unsupported')
+            self.assertIn('positional evidence', result['error'])
 
     def test_generated_getter_reference_cannot_call_a_different_source_overload(self):
         (self.root / 'Probe.java').write_text('import lombok.Getter;\n'

@@ -4,6 +4,8 @@ from pathlib import Path
 from unittest.mock import patch
 
 from common import StreamableHttpMcpClient, ToolError
+from audit import relative_path, Unsupported
+from call_hierarchy_contracts import UnsupportedHierarchy, relative
 from idea_model import IdeaModelClient
 
 
@@ -48,6 +50,20 @@ class IdeaModelClientTest(unittest.TestCase):
         with self.assertRaisesRegex(ToolError, 'ambiguous'):
             self.client().source_path('Example.java')
 
+    def test_library_archive_definition_keeps_its_location_without_entering_project_scope(self):
+        self.add_module('module')
+        archive = 'cache/sample-sources.jar!/library/Example.java'
+        reply = {'file': archive, 'line': 12, 'column': 7, 'symbolName': 'get'}
+        with patch.object(StreamableHttpMcpClient, 'call', return_value=reply):
+            result = self.client().call('ide_find_definition', {'file': 'module/Example.java'})
+        self.assertEqual(result, reply)
+        with self.assertRaisesRegex(Unsupported, 'library archive'):
+            relative_path(archive, self.root)
+        with self.assertRaisesRegex(UnsupportedHierarchy, 'library archive'):
+            relative(archive, self.root)
+        with self.assertRaisesRegex(ToolError, 'outside the configured source roots'):
+            self.client().source_path('unmapped/Example.java')
+
     def test_text_search_keeps_source_project_and_relative_filters(self):
         self.add_module('module')
         arguments = {'project_path': str(self.root), 'paths': ['module/Example.java']}
@@ -56,3 +72,13 @@ class IdeaModelClientTest(unittest.TestCase):
             result = self.client().call('ide_search_text', arguments)
         request.assert_called_once_with('ide_search_text', arguments)
         self.assertEqual(result, reply)
+
+    def test_reference_search_keeps_project_relative_globs(self):
+        self.add_module('module')
+        client = self.client()
+        arguments = {'project_path': str(self.root), 'file': 'module/Example.java',
+                     'paths': ['**/Example.java']}
+        with patch.object(StreamableHttpMcpClient, 'call', return_value={}) as request:
+            client.call('ide_find_references', arguments)
+        request.assert_called_once_with('ide_find_references', {
+            **arguments, 'project_path': str(client.model), 'file': str(self.root / arguments['file'])})

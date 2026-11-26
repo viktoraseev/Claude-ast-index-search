@@ -7,6 +7,18 @@ from common import adapter_digest
 
 
 class AdapterDigestTests(unittest.TestCase):
+    def test_acceptance_source_inputs_invalidate_evidence_without_rebuilding_the_binary(self):
+        previous = adapter_digest()
+        read = Path.read_bytes
+        for basename in ('Cargo.toml', 'main.rs', 'indexer.rs'):
+            with self.subTest(basename=basename):
+                def changed(path):
+                    content = read(path)
+                    return content + b'\n' if path.name == basename else content
+
+                with patch.object(Path, 'read_bytes', changed):
+                    self.assertNotEqual(adapter_digest(), previous)
+
     def test_route_contract_changes_invalidate_evidence(self):
         previous = adapter_digest()
         read = Path.read_bytes

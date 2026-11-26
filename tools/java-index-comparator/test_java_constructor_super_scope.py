@@ -43,12 +43,46 @@ class Child extends Item {
                                           'file': 'Probe.java', 'line': 3},
                         'usages': [], 'totalIsExact': True, 'hasMore': False}
             self.assertEqual(tool, 'ide_find_definition')
+            if request.get('file') == 'Child.java':
+                raise McpRemoteError('private diagnostic', 'not_found', {'private': 'detail'})
             if request['symbol'] == 'fixture.Item':
                 return {'file': 'Probe.java', 'line': 2, 'symbolName': 'Item'}
             self.assertEqual(request['symbol'], 'fixture.Child')
             raise McpRemoteError('private scope diagnostic', 'not_found', {'private': 'detail'})
 
         self.oracle.call.side_effect = response
+
+    def test_extends_definition_recovers_explicit_and_implicit_super_callers(self):
+        for body, line in [(' Child() { super(); }', 3), (' Child() {}', 3), ('', 2)]:
+            with self.subTest(body=body):
+                self.prepare(body)
+                original = self.oracle.call.side_effect
+                parent = next(entry for entry in self.fixture.structure('Probe.java')
+                              if entry['kind'] == 'class')
+                call = next(entry for entry in self.fixture.structure('Child.java')
+                            if entry.get('constructor_type') == 'Item')
+
+                def response(tool, request):
+                    if tool == 'ide_find_definition' and request.get('file') == 'Child.java':
+                        self.assertEqual((request['line'], request['column']),
+                                         (call['parent_line'], call['parent_column']))
+                        return {'file': 'Probe.java', 'line': parent['line'],
+                                'column': parent['column'], 'symbolName': 'Item'}
+                    if tool == 'ide_find_definition' and request.get('symbol') == 'fixture.Child':
+                        return {'file': 'Child.java', 'line': 2, 'symbolName': 'Child'}
+                    return original(tool, request)
+
+                self.oracle.call.side_effect = response
+                result = self.check_name('Item')
+                self.assertEqual(result['verdict'], 'pass', (result['error'], result['diff_json']))
+                self.assertEqual(json.loads(result['expected_json'])['items'], [['Child.java', line, 'Child']])
+                proof = json.loads(self.state.execute(
+                    'SELECT proof_json FROM call_hierarchy_constructor_proofs WHERE check_id=?',
+                    (result['id'],)).fetchone()[0])
+                self.assertEqual(proof['syntax'], 'super_constructor')
+                self.assertEqual(proof['arguments'], 0)
+                with patch.object(contracts, 'native_callers', return_value=set()):
+                    self.assertEqual(self.check_name('Item')['verdict'], 'fail')
 
     def test_unsearchable_super_callers_cannot_pass_after_native_edge_loss(self):
         # Both explicit and compiler-inserted super calls have lexical name

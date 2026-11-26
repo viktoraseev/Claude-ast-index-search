@@ -5,9 +5,20 @@ import tempfile
 import unittest
 from unittest.mock import Mock, patch
 
-from audit import Fixture, SCHEMA
+from audit import Fixture, SCHEMA, run_command
 import call_hierarchy_contracts as contracts
 from common import adapter_digest, connect
+
+
+class GraphBuildDeadlineTests(unittest.TestCase):
+    def test_graph_build_has_a_separate_deadline(self):
+        with patch('audit.subprocess.run', return_value=Mock(returncode=0, stdout='')) as run:
+            run_command(['ast-index', '--format', 'json', 'graph', 'build'], Path.cwd(), {})
+            self.assertEqual(run.call_args.kwargs['timeout'], 600)
+            run_command(['ast-index', 'call-tree', 'Item'], Path.cwd(), {})
+            self.assertEqual(run.call_args.kwargs['timeout'], 120)
+            run_command(['ast-index', 'graph', 'build'], Path.cwd(), {}, timeout=30)
+            self.assertEqual(run.call_args.kwargs['timeout'], 30)
 
 
 class CallHierarchyContractsTests(unittest.TestCase):
@@ -38,6 +49,29 @@ class CallHierarchyContractsTests(unittest.TestCase):
     def plan(self):
         contracts.plan_methods(self.state, self.root,
             [{'path': path.name} for path in sorted(self.root.glob('*.java'))], self.fixture.structure)
+
+    def test_method_inventory_resume_keeps_only_committed_source_checkpoints(self):
+        from common import source_snapshot
+
+        self.source('Second.java', 'Second', 'other')
+        files = source_snapshot(self.root)[1]
+        original_structure = self.fixture.structure
+        interrupted = Mock(side_effect=[original_structure('Probe.java'), RuntimeError('interrupted')])
+        with self.assertRaisesRegex(RuntimeError, 'interrupted'):
+            contracts.plan_methods(self.state, self.root, files, interrupted)
+        resumed = Mock(side_effect=original_structure)
+        contracts.plan_methods(self.state, self.root, files, resumed)
+        resumed.assert_called_once_with('Second.java')
+        self.source('Second.java', 'Second', 'renamed')
+        resumed.reset_mock()
+        contracts.plan_methods(self.state, self.root, source_snapshot(self.root)[1], resumed)
+        resumed.assert_called_once_with('Second.java')
+        self.assertIsNone(self.state.execute(
+            "SELECT 1 FROM call_hierarchy_anchors WHERE path='Second.java' AND name='other'",
+        ).fetchone())
+        self.assertIsNotNone(self.state.execute(
+            "SELECT 1 FROM call_hierarchy_anchors WHERE path='Second.java' AND name='renamed'",
+        ).fetchone())
 
     def response(self, tool, request):
         if tool == 'ide_find_references':
@@ -70,8 +104,14 @@ class CallHierarchyContractsTests(unittest.TestCase):
         self.assertEqual(self.oracle.call.call_count, 1)
 
     def test_wrong_oracle_edges_cannot_pass_on_json_shape_alone(self):
-        self.oracle.call.side_effect = lambda tool, request: {
-            'element': {'file': request['file'], 'line': request['line']}, 'calls': []}
+        def empty_results(tool, request):
+            if tool == 'ide_find_definition':
+                return {'file': 'Other.java', 'line': 2, 'column': 5, 'symbolName': 'other'}
+            response = self.response(tool, request)
+            response['calls' if tool == 'ide_call_hierarchy' else 'usages'] = []
+            return response
+
+        self.oracle.call.side_effect = empty_results
         result = self.evaluate()
         self.assertEqual(result['verdict'], 'fail')
         self.assertEqual(json.loads(result['diff_json'])['unexpected'], [['Probe.java', 4, 'entry']])

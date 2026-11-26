@@ -4,7 +4,7 @@ from pathlib import Path
 import unittest
 
 from common import canonical_json, connect, file_sha256, source_snapshot
-from replay import replay
+from replay import additional_caller_queries_proof, replay
 import test_call_hierarchy_java_owners as owners
 import test_call_tree_mcp_contracts as trees
 
@@ -98,6 +98,26 @@ class ReplayExpectedTruthTests(unittest.TestCase):
         result = replay(evidence, self.root, self.fixture.binary, self.directory / 'replay')
         self.assertTrue(result['verified'], result['counts'])
         self.assertEqual(result['counts'], {'pass': 1})
+
+    def test_extra_query_count_requires_all_original_responses(self):
+        evidence, identity, expected = self.capture()
+        archive = connect(evidence, read_only=True)
+        self.addCleanup(archive.close)
+        original = archive.execute('SELECT * FROM checks WHERE id=?', (identity,)).fetchone()
+        with self.state:
+            self.state.execute('''INSERT INTO oracle_pages
+                SELECT check_id, (SELECT max(page)+1 FROM oracle_pages WHERE check_id=?), response_id
+                FROM oracle_pages WHERE check_id=? AND page=0''', (identity, identity))
+            self.state.execute('UPDATE checks SET expected_json=? WHERE id=?',
+                               (canonical_json(dict(expected, queries=expected['queries'] + 1)), identity))
+        current = self.state.execute('SELECT * FROM checks WHERE id=?', (identity,)).fetchone()
+        proof = additional_caller_queries_proof(archive, self.state, original, current)
+        self.assertEqual(proof['additional_queries'], 1)
+        with self.state:
+            self.state.execute('''UPDATE oracle_pages SET response_id=(
+                SELECT response_id FROM oracle_pages WHERE check_id=? AND page=0)
+                WHERE check_id=? AND page=1''', (identity, identity))
+        self.assertIsNone(additional_caller_queries_proof(archive, self.state, original, current))
 
 
 class ReplayBranchTruthTests(unittest.TestCase):

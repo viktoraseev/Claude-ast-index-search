@@ -48,6 +48,7 @@ fn declaration_metadata<'a, T>(
 #[derive(Clone, PartialEq, Eq)]
 pub(super) enum InvocationArgument {
     Type(String),
+    Intersection(Vec<(String, usize)>),
     Field(JavaReceiver),
     Value(JavaReceiver),
     Lambda(usize),
@@ -113,6 +114,7 @@ pub(super) struct JavaSource {
     callback_parameters: HashMap<(String, i64, usize), Vec<Option<JavaReceiver>>>,
     reference_parameters: HashMap<(String, i64, usize), Vec<Option<JavaReceiver>>>,
     static_methods: HashSet<(String, i64, usize)>,
+    bodyless_methods: HashSet<usize>,
     constructor_declarations: HashSet<(String, i64, usize)>,
     canonical_types: HashMap<usize, Vec<String>>,
     creation_types: HashMap<CallKey, Vec<Option<String>>>,
@@ -137,6 +139,8 @@ pub(super) enum JavaReceiver {
         class: u32,
         arguments: Option<Vec<Option<JavaReceiver>>>,
     },
+    /// A generic invocation bound describes available members without fixing its inferred type.
+    MethodResultBound(String),
     Type(String),
     Parameter(String),
     Parameterized {
@@ -188,8 +192,10 @@ pub(super) enum JavaReceiver {
         arguments: usize,
         parameter: usize,
         input: usize,
+        inputs: usize,
         class_literals: Vec<Option<String>>,
         context: Option<Box<JavaReceiver>>,
+        library_input: Option<Box<JavaReceiver>>,
     },
     CapturedField {
         value: Box<JavaReceiver>,
@@ -215,7 +221,7 @@ pub(super) struct ExpressionCall {
     pub arguments: Option<usize>,
     pub reference_context: Option<JavaReceiver>,
     /// A syntax candidate; qualified names must still resolve as types, not fields.
-    pub reference_type: Option<String>,
+    pub qualifier_type: Option<String>,
 }
 
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -260,7 +266,7 @@ struct VariableBinding {
     field: bool,
     declared: Option<String>,
     inferred: Option<JavaReceiver>,
-    invocation_type: Option<String>,
+    invocation_type: Option<InvocationArgument>,
     site: Option<ReceiverTypeSite>,
 }
 
@@ -304,7 +310,7 @@ fn variable_scopes(
                     .push(VariableBinding {
                         position: name.start_byte(),
                         field: false,
-                        invocation_type: declared.clone(),
+                        invocation_type: declared.clone().map(InvocationArgument::Type),
                         declared,
                         inferred: None,
                         site: None,
@@ -331,7 +337,7 @@ fn variable_scopes(
                         .push(VariableBinding {
                             position: name.start_byte(),
                             field: false,
-                            invocation_type: declared_invocation_type(ty, declaration, source),
+                            invocation_type: declared_variable_argument(ty, declaration, source),
                             declared: (text(ty, source) != "var")
                                 .then(|| type_name(ty, source))
                                 .flatten(),
@@ -366,7 +372,7 @@ fn variable_scopes(
                         .push(VariableBinding {
                             position: name.start_byte(),
                             field: false,
-                            invocation_type: declared_invocation_type(ty, declaration, source),
+                            invocation_type: declared_variable_argument(ty, declaration, source),
                             declared: type_name(ty, source),
                             inferred: declared_receiver(ty, declaration, source, false),
                             site: receiver_type_site(ty, source, declarations),
@@ -388,7 +394,7 @@ fn variable_scopes(
                         .push(VariableBinding {
                             position,
                             field: false,
-                            invocation_type: declared_invocation_type(ty, declaration, source),
+                            invocation_type: declared_variable_argument(ty, declaration, source),
                             declared: type_name(ty, source),
                             inferred: generic_receiver(ty, declaration, source),
                             site: receiver_type_site(ty, source, declarations),
@@ -411,7 +417,11 @@ fn variable_scopes(
                             .push(VariableBinding {
                                 position: name.start_byte(),
                                 field: false,
-                                invocation_type: declared_invocation_type(*ty, declaration, source),
+                                invocation_type: declared_variable_argument(
+                                    *ty,
+                                    declaration,
+                                    source,
+                                ),
                                 declared: type_name(*ty, source),
                                 inferred: generic_receiver(*ty, scope, source),
                                 site: receiver_type_site(*ty, source, declarations),
@@ -437,7 +447,7 @@ fn variable_scopes(
                         field: false,
                         invocation_type: declaration
                             .child_by_field_name("type")
-                            .and_then(|ty| declared_invocation_type(ty, declaration, source)),
+                            .and_then(|ty| declared_variable_argument(ty, declaration, source)),
                         declared: declaration
                             .child_by_field_name("type")
                             .and_then(|ty| type_name(ty, source)),
@@ -466,9 +476,9 @@ fn variable_scopes(
                             .push(VariableBinding {
                                 position: name.start_byte(),
                                 field: true,
-                                invocation_type: component
-                                    .child_by_field_name("type")
-                                    .and_then(|ty| declared_invocation_type(ty, component, source)),
+                                invocation_type: component.child_by_field_name("type").and_then(
+                                    |ty| declared_variable_argument(ty, component, source),
+                                ),
                                 declared: component
                                     .child_by_field_name("type")
                                     .and_then(|ty| type_name(ty, source)),
@@ -536,7 +546,7 @@ fn variable_scopes(
                 .push(VariableBinding {
                     position: name.start_byte(),
                     field,
-                    invocation_type: declared_invocation_type(declared_type, variable, source),
+                    invocation_type: declared_variable_argument(declared_type, variable, source),
                     declared,
                     inferred: declared_receiver(declared_type, variable, source, false),
                     site: receiver_type_site(declared_type, source, declarations),
@@ -603,7 +613,8 @@ fn variable_scopes(
                         {
                             binding.inferred = Some(inferred.clone());
                             binding.site = site.clone();
-                            binding.invocation_type = invocation_type.clone();
+                            binding.invocation_type =
+                                invocation_type.clone().map(InvocationArgument::Type);
                         }
                     }
                 }
@@ -1034,7 +1045,17 @@ fn type_parameter(mut owner: Node<'_>, name: &str, source: &str) -> bool {
     }
 }
 
-fn type_parameter_bound(mut owner: Node<'_>, name: &str, source: &str) -> Option<String> {
+fn type_parameter_bound(owner: Node<'_>, name: &str, source: &str) -> Option<String> {
+    type_parameter_bound_node(owner, name, source)
+        .and_then(|bound| bound.named_child(0))
+        .and_then(|bound| type_name(bound, source))
+}
+
+fn type_parameter_bound_node<'a>(
+    mut owner: Node<'a>,
+    name: &str,
+    source: &str,
+) -> Option<Node<'a>> {
     loop {
         if let Some(parameters) = owner.child_by_field_name("type_parameters") {
             let mut cursor = parameters.walk();
@@ -1046,9 +1067,7 @@ fn type_parameter_bound(mut owner: Node<'_>, name: &str, source: &str) -> Option
                     let mut children = parameter.walk();
                     return parameter
                         .named_children(&mut children)
-                        .find(|child| child.kind() == "type_bound")
-                        .and_then(|bound| bound.named_child(0))
-                        .and_then(|bound| type_name(bound, source));
+                        .find(|child| child.kind() == "type_bound");
                 }
             }
         }
@@ -1066,6 +1085,17 @@ fn generic_receiver_at(
     source: &str,
     depth: usize,
     preserve_parameters: bool,
+) -> Option<JavaReceiver> {
+    generic_receiver_with_ground_target(node, owner, source, depth, preserve_parameters, false)
+}
+
+fn generic_receiver_with_ground_target(
+    node: Node<'_>,
+    owner: Node<'_>,
+    source: &str,
+    depth: usize,
+    preserve_parameters: bool,
+    ground_target: bool,
 ) -> Option<JavaReceiver> {
     if depth >= 16 {
         return None;
@@ -1103,9 +1133,23 @@ fn generic_receiver_at(
     let arguments = arguments
         .named_children(&mut cursor)
         .map(|argument| {
-            if argument.kind() == "wildcard" {
-                return None;
-            }
+            let argument = if argument.kind() == "wildcard" {
+                // An implicitly typed lambda uses the non-wildcard
+                // parameterization of its target functional interface.
+                if !ground_target
+                    || !argument
+                        .children(&mut argument.walk())
+                        .any(|child| matches!(child.kind(), "extends" | "super"))
+                {
+                    return None;
+                }
+                argument
+                    .named_children(&mut argument.walk())
+                    .filter(|child| !child.is_extra())
+                    .last()?
+            } else {
+                argument
+            };
             generic_receiver_at(argument, owner, source, depth + 1, preserve_parameters).or_else(
                 || {
                     type_name(argument, source)
@@ -1328,7 +1372,7 @@ fn method_reference_context(
 }
 
 /// Check a reference qualifier without confusing a declared value with a type.
-fn method_reference_type(
+fn receiver_type_path(
     node: Node<'_>,
     source: &str,
     scopes: &VariableScopes,
@@ -1346,7 +1390,7 @@ fn method_reference_type(
             Some(text(node, source).to_owned())
         }
         "field_access" => {
-            let prefix = method_reference_type(
+            let prefix = receiver_type_path(
                 node.child_by_field_name("object")?,
                 source,
                 scopes,
@@ -1518,13 +1562,39 @@ fn declared_invocation_type(ty: Node<'_>, declaration: Node<'_>, source: &str) -
     Some(ty)
 }
 
+fn declared_variable_argument(
+    ty: Node<'_>,
+    declaration: Node<'_>,
+    source: &str,
+) -> Option<InvocationArgument> {
+    if let Some(ty) = declared_invocation_type(ty, declaration, source) {
+        return Some(InvocationArgument::Type(ty));
+    }
+    if ty.kind() != "type_identifier"
+        || declaration.kind() == "spread_parameter"
+        || declaration
+            .named_children(&mut declaration.walk())
+            .any(|child| child.kind() == "dimensions")
+    {
+        return None;
+    }
+    let bounds = type_parameter_bound_node(declaration, text(ty, source), source)?;
+    let bounds: Option<Vec<_>> = bounds
+        .named_children(&mut bounds.walk())
+        .filter(|bound| !bound.is_extra())
+        .map(|bound| Some((invocation_type(bound, source)?, bound.start_byte())))
+        .collect();
+    let bounds = bounds?;
+    (bounds.len() > 1).then_some(InvocationArgument::Intersection(bounds))
+}
+
 fn variable_invocation_type(
     call: Node<'_>,
     name: &str,
     fields_only: bool,
     scopes: &VariableScopes,
     source: &str,
-) -> Option<Option<String>> {
+) -> Option<Option<InvocationArgument>> {
     let mut ancestor = Some(call);
     let mut fields_blocked = false;
     while let Some(node) = ancestor {
@@ -1541,7 +1611,7 @@ fn variable_invocation_type(
                     {
                         typed = binding
                             .child_by_field_name("type")
-                            .and_then(|ty| declared_invocation_type(ty, binding, source));
+                            .and_then(|ty| declared_variable_argument(ty, binding, source));
                     }
                     WalkControl::Continue
                 });
@@ -1571,6 +1641,25 @@ fn variable_invocation_type(
     None
 }
 
+fn invocation_variable(
+    node: Node<'_>,
+    scopes: &VariableScopes,
+    source: &str,
+) -> Option<Option<InvocationArgument>> {
+    match node.kind() {
+        "identifier" => variable_invocation_type(node, text(node, source), false, scopes, source),
+        "field_access"
+            if node
+                .child_by_field_name("object")
+                .is_some_and(|object| object.kind() == "this") =>
+        {
+            let field = node.child_by_field_name("field")?;
+            variable_invocation_type(node, text(field, source), true, scopes, source)
+        }
+        _ => None,
+    }
+}
+
 /// Infer argument metadata once for ordinary and constructor invocations.
 fn invocation_argument_types(
     node: Node<'_>,
@@ -1597,8 +1686,11 @@ fn invocation_argument_types(
                     };
                     return Some(InvocationArgument::Lambda(arity));
                 }
-                invocation_argument_type(argument, owner, source, scopes, 0)
-                    .map(InvocationArgument::Type)
+                invocation_variable(argument, scopes, source)
+                    .unwrap_or_else(|| {
+                        invocation_argument_type(argument, owner, source, scopes, 0)
+                            .map(InvocationArgument::Type)
+                    })
                     .or_else(|| {
                         let receiver = expression_receiver(argument, owner, source, scopes, 0);
                         if matches!(receiver, JavaReceiver::Field { .. }) {
@@ -1631,22 +1723,11 @@ fn invocation_argument_type(
         "int" | "long" | "float" | "double" => Some(ty),
         _ => None,
     };
-    if node.kind() == "identifier" {
-        if let Some(ty) = variable_invocation_type(node, text(node, source), false, scopes, source)
-        {
-            return ty;
-        }
-    }
-    if node.kind() == "field_access"
-        && node
-            .child_by_field_name("object")
-            .is_some_and(|object| object.kind() == "this")
-    {
-        if let Some(ty) = node.child_by_field_name("field").and_then(|field| {
-            variable_invocation_type(node, text(field, source), true, scopes, source)
-        }) {
-            return ty;
-        }
+    if let Some(ty) = invocation_variable(node, scopes, source) {
+        return match ty {
+            Some(InvocationArgument::Type(ty)) => Some(ty),
+            _ => None,
+        };
     }
     match node.kind() {
         "string_literal" => Some("java::lang::String".to_owned()),
@@ -1957,8 +2038,10 @@ fn expression_receiver(
                                     arguments: values.len(),
                                     parameter,
                                     input: index,
+                                    inputs: bindings.len(),
                                     class_literals: class_literal_arguments(creation, source),
                                     context: None,
+                                    library_input: None,
                                 };
                             }
                         }
@@ -1986,8 +2069,10 @@ fn expression_receiver(
                                         arguments: values.len(),
                                         parameter,
                                         input: index,
+                                        inputs: bindings.len(),
                                         class_literals: class_literal_arguments(invocation, source),
                                         context: None,
+                                        library_input: None,
                                     };
                                 }
                             }
@@ -2053,9 +2138,6 @@ fn expression_receiver(
                                     operation: "stream-element".to_owned(),
                                 };
                             }
-                            if index > 0 {
-                                return JavaReceiver::Unknown;
-                            }
                             if !matches!(
                                 text(method, source),
                                 "forEach"
@@ -2103,9 +2185,11 @@ fn expression_receiver(
                                             arguments: values.len(),
                                             parameter,
                                             input: index,
+                                            inputs: bindings.len(),
                                             class_literals: class_literal_arguments(
                                                 invocation, source,
                                             ),
+                                            library_input: None,
                                             context: invocation
                                                 .parent()
                                                 .and_then(|args| args.parent())
@@ -2137,6 +2221,10 @@ fn expression_receiver(
                                 }
                                 return JavaReceiver::Unknown;
                             }
+                            if index > 0 {
+                                return JavaReceiver::Unknown;
+                            }
+                            let invocation_receiver = object;
                             let mut object = object;
                             while object.kind() == "method_invocation"
                                 && object.child_by_field_name("name").is_some_and(|name| {
@@ -2163,7 +2251,7 @@ fn expression_receiver(
                                 .is_some_and(|name| text(name, source) == "stream")
                                 || matches!(&receiver, JavaReceiver::Parameterized { path, .. } if path.rsplit("::").next() == Some("Stream"));
                             let operation = text(method, source);
-                            return JavaReceiver::Element {
+                            let library_input = JavaReceiver::Element {
                                 receiver: Box::new(receiver),
                                 operation:
                                     if matches!(operation, "ifPresent" | "ifPresentOrElse") {
@@ -2189,6 +2277,42 @@ fn expression_receiver(
                                     }
                                     .to_owned(),
                             };
+                            if operation == "filter" {
+                                if let Some(arguments) = invocation.child_by_field_name("arguments")
+                                {
+                                    let values: Vec<_> = arguments
+                                        .named_children(&mut arguments.walk())
+                                        .filter(|child| !child.is_extra())
+                                        .collect();
+                                    if let Some(parameter) =
+                                        values.iter().position(|value| value.id() == scope.id())
+                                    {
+                                        return JavaReceiver::Callback {
+                                            receiver: Some(Box::new(expression_receiver(
+                                                invocation_receiver,
+                                                owner,
+                                                source,
+                                                scopes,
+                                                depth + 1,
+                                            ))),
+                                            name: operation.to_owned(),
+                                            line: method.start_position().row as i64 + 1,
+                                            arguments: values.len(),
+                                            parameter,
+                                            input: index,
+                                            inputs: bindings.len(),
+                                            class_literals: class_literal_arguments(
+                                                invocation, source,
+                                            ),
+                                            context: None,
+                                            library_input: (values.len() == 1
+                                                && bindings.len() == 1)
+                                                .then(|| Box::new(library_input)),
+                                        };
+                                    }
+                                }
+                            }
+                            return library_input;
                         }
                     }
                     return JavaReceiver::Unknown;
@@ -2527,7 +2651,7 @@ fn collector_projection(
                             scopes,
                             depth + 1,
                         )),
-                        qualifier: method_reference_type(qualifier, source, scopes, 0),
+                        qualifier: receiver_type_path(qualifier, source, scopes, 0),
                         name: text(name, source).to_owned(),
                         line: name.start_position().row as i64 + 1,
                     };
@@ -2855,7 +2979,7 @@ pub(crate) fn dependency_value_members(
         let nested =
             |node| chain_receiver(node, source, tree, scopes, declarations, package, depth + 1);
         if node.kind() == "field_access" {
-            if let Some(path) = method_reference_type(node, source, scopes, 0) {
+            if let Some(path) = receiver_type_path(node, source, scopes, 0) {
                 return Some(DependencyValueReceiver::Nominal {
                     signature: crate::parsers::treesitter::java::DependencyResultType::Named(
                         path.replace("::", "."),
@@ -4211,7 +4335,13 @@ impl JavaSource {
                     }
                     let declared = node
                         .child_by_field_name("type")
-                        .and_then(|ty| type_name(ty, source))
+                        .and_then(|ty| {
+                            if ty.kind() == "void_type" {
+                                Some("void".to_owned())
+                            } else {
+                                type_name(ty, source)
+                            }
+                        })
                         .filter(|ty| {
                             !type_parameter(node, ty.split("::").next().unwrap_or_default(), source)
                         });
@@ -4264,6 +4394,11 @@ impl JavaSource {
                         .filter(|p| matches!(p.kind(), "formal_parameter" | "spread_parameter"))
                         .map(|p| declared_invocation_type(parameter_type(p)?, p, source))
                         .collect();
+                    if node.kind() == "method_declaration"
+                        && node.child_by_field_name("body").is_none()
+                    {
+                        result.bodyless_methods.insert(name.start_byte());
+                    }
                     result
                         .invocation_signatures
                         .entry(key.clone())
@@ -4293,8 +4428,12 @@ impl JavaSource {
                             .named_children(&mut cursor)
                             .filter(|p| matches!(p.kind(), "formal_parameter" | "spread_parameter"))
                             .map(|p| {
-                                p.child_by_field_name("type")
-                                    .and_then(|ty| generic_receiver_at(ty, node, source, 0, true))
+                                p.child_by_field_name("type").and_then(|ty| {
+                                    generic_receiver_with_ground_target(
+                                        ty, node, source, 0, true, true,
+                                    )
+                                    .or_else(|| type_name(ty, source).map(JavaReceiver::Type))
+                                })
                             })
                             .collect(),
                     );
@@ -4362,6 +4501,10 @@ impl JavaSource {
                             owner_name.start_byte(),
                             constructor.start_position().row as i64 + 1,
                             text(constructor, source).to_owned(),
+                        );
+                        result.invocation_types.insert(
+                            key.clone(),
+                            invocation_argument_types(node, owner, source, &scopes),
                         );
                         result.constructors.insert(
                             key,
@@ -4530,8 +4673,8 @@ impl JavaSource {
                     reference_context: reference
                         .then(|| method_reference_context(node, owner, source, &scopes))
                         .flatten(),
-                    reference_type: reference
-                        .then(|| method_reference_type(object, source, &scopes, 0))
+                    qualifier_type: (reference || object.kind() == "field_access")
+                        .then(|| receiver_type_path(object, source, &scopes, 0))
                         .flatten(),
                 });
                 if let Some(call) = &call {
@@ -4764,6 +4907,10 @@ impl JavaSource {
         self.invocation_owners
             .get(&(line, name.to_owned()))
             .map(Vec::as_slice)
+    }
+
+    pub fn bodyless_method(&self, site: Option<usize>) -> bool {
+        site.is_some_and(|site| self.bodyless_methods.contains(&site))
     }
 
     pub fn callback_parameter(
