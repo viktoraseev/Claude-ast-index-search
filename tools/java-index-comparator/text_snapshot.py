@@ -50,8 +50,53 @@ def source_lines(path):
         raise SnapshotUnavailable('full-line snapshot needs strict UTF-8') from error
 
 
-def confirm_lines(root, relative, lines, matches):
-    expected = {index for index, line in enumerate(lines, 1) if line}
+def line_bucket(line):
+    content = line.lstrip(' ')
+    return ord(content[0]) if content else -1
+
+
+def line_partitions(lines, cap, page_budget=1500):
+    """Plan disjoint regex queries before collecting a capped source file."""
+    if sum(bool(line) for line in lines) < cap:
+        return [(r'(?m)^.+$', None)]
+    page_budget = min(page_budget, cap - 1)
+    counts = {}
+    for line in lines:
+        if line:
+            bucket = line_bucket(line)
+            counts[bucket] = counts.get(bucket, 0) + 1
+    if max(counts.values()) > page_budget:
+        raise SnapshotUnavailable('a full-line character range exceeds the MCP pagination budget')
+
+    def partition(first, last):
+        start, stop = max(first, 0), last
+        nonspace = rf' *(?! )[\x{{{start:x}}}-\x{{{stop:x}}}].*' if stop >= start else ''
+        options = [' +'] if first < 0 else []
+        if nonspace:
+            options.append(nonspace)
+        return '(?m)^(?:' + '|'.join(options) + ')$', (first, last)
+
+    result = []
+    first = last = min(counts)
+    size = 0
+    for bucket, count in sorted(counts.items()):
+        if size + count > page_budget:
+            result.append(partition(first, last))
+            first, size = bucket, 0
+        last = bucket
+        size += count
+    result.append(partition(first, last))
+    return result
+
+
+def confirm_lines(root, relative, lines, matches, character_range=None):
+    def selected(line):
+        if not line or character_range is None:
+            return bool(line)
+        lower, upper = character_range
+        return lower <= line_bucket(line) <= upper
+
+    expected = {index for index, line in enumerate(lines, 1) if selected(line)}
     actual = set()
     for item in matches:
         file = item.get('file', item.get('path'))
@@ -70,6 +115,7 @@ class TextSnapshot:
     GROUP_FILES = 16
     GROUP_LINES = 4000
     GROUP_BYTES = 8 * 1024 * 1024
+    RESULT_CAP = 5000
 
     def __init__(self, root, state, client, metrics):
         self.root, self.state, self.client, self.metrics = root, state, client, metrics
@@ -111,13 +157,27 @@ class TextSnapshot:
         existing = self.state.execute('SELECT sha256,status FROM text_snapshot_files WHERE path=?', (relative,)).fetchone()
         if existing and existing['status'] == 'complete' and existing['sha256'] == fingerprint:
             return
+        partitions = line_partitions(lines, self.RESULT_CAP)
         with self.state:
             self.state.execute('''INSERT INTO text_snapshot_files VALUES (?,?,?)
                 ON CONFLICT(path) DO UPDATE SET sha256=excluded.sha256,status=excluded.status''',
                                (relative, fingerprint, 'pending'))
             self.state.execute('DELETE FROM text_snapshot_lines WHERE path=?', (relative,))
             self.state.execute('DELETE FROM text_snapshot_pages WHERE path=?', (relative,))
-        arguments, cursors, collected, page = self.arguments(relative), set(), [], 0
+        page = 0
+        for query, character_range in partitions:
+            page, matches = self._file_partition(relative, query, page)
+            confirm_lines(self.root, relative, lines, matches, character_range)
+        if path.read_bytes() != data:
+            raise ToolError('source changed during full-line collection')
+        with self.state:
+            self.state.executemany('INSERT INTO text_snapshot_lines VALUES (?,?,?)',
+                                   ((relative, number, line) for number, line in enumerate(lines, 1) if line))
+            self.state.execute("UPDATE text_snapshot_files SET status='complete' WHERE path=?", (relative,))
+
+    def _file_partition(self, relative, query, page):
+        arguments = {**self.arguments(relative), 'query': query}
+        cursors, collected = set(), []
         while True:
             response = self._call(arguments)
             if not isinstance(response, dict) or not isinstance(response.get('matches'), list):
@@ -130,26 +190,19 @@ class TextSnapshot:
                 capture = self.store.capture('ide_search_text', arguments, response)
                 identity = capture.response_id if isinstance(capture, Reply) else capture
                 self.state.execute('INSERT INTO text_snapshot_pages VALUES (?,?,?)', (relative, page, identity))
+            page += 1
             collected.extend(response['matches'])
             cursor = response.get('nextCursor')
             if response.get('hasMore') and not cursor:
                 raise ToolError('MCP full-line pagination lacks a cursor')
-            if len(collected) >= 5000:
+            if len(collected) >= self.RESULT_CAP:
                 raise SnapshotUnavailable('MCP full-line collection cap reached')
             if not cursor:
-                break
+                return page, collected
             if cursor in cursors:
                 raise ToolError('MCP full-line pagination repeats a cursor')
             cursors.add(cursor)
-            page += 1
             arguments = {'project_path': str(self.root), 'pageSize': 500, 'cursor': cursor}
-        confirm_lines(self.root, relative, lines, collected)
-        if path.read_bytes() != data:
-            raise ToolError('source changed during full-line collection')
-        with self.state:
-            self.state.executemany('INSERT INTO text_snapshot_lines VALUES (?,?,?)',
-                                   ((relative, number, line) for number, line in enumerate(lines, 1) if line))
-            self.state.execute("UPDATE text_snapshot_files SET status='complete' WHERE path=?", (relative,))
 
     def _retry_partition(self, collect, *arguments):
         try:
@@ -305,6 +358,8 @@ def copy_snapshot(source, destination, root):
         if row is None or row['status'] != 'complete' or row['sha256'] != file_sha256(path):
             raise ToolError('recorded full-line source inventory differs')
         data, lines = source_lines(path)
+        partitions = iter(line_partitions(lines, TextSnapshot.RESULT_CAP))
+        planned = next(partitions)
         matches, cursor, pages, cursors = [], None, [], set()
         initial = TextSnapshot(root, destination, None, None).arguments(relative)
         allowed = None
@@ -313,17 +368,20 @@ def copy_snapshot(source, destination, root):
             request, response = json.loads(page['request_json']), json.loads(page['response_json'])
             if page['id'] != oracle_response_id(page['tool'], page['request_json'], page['response_json']):
                 raise ToolError('recorded full-line response/request identity is invalid')
-            if not pages:
+            if not cursor:
                 paths = request.get('paths') if isinstance(request, dict) else None
                 if (not isinstance(paths, list) or not paths or len(paths) > TextSnapshot.GROUP_FILES
                         or any(not isinstance(p, str) or p not in files for p in paths)
                         or len(set(paths)) != len(paths) or relative not in paths):
                     raise ToolError('recorded full-line group paths are invalid')
                 allowed = set(paths)
+                if planned is None or (planned[1] is not None and paths != [relative]):
+                    raise ToolError('recorded full-line partition scope is invalid')
                 initial['paths'] = paths
-            expected_request = initial if not pages else {'project_path': str(root), 'pageSize': 500, 'cursor': cursor}
+                initial['query'] = planned[0]
+            expected_request = initial if not cursor else {'project_path': str(root), 'pageSize': 500, 'cursor': cursor}
             if (page['page'] != len(pages) or page['tool'] != 'ide_search_text' or request != expected_request or
-                    (pages and not cursor) or response.get('stale') or response.get('truncated') or
+                    response.get('stale') or response.get('truncated') or
                     not isinstance(response.get('matches'), list) or
                     any(not isinstance(item, dict) for item in response.get('matches', [])) or
                     (response.get('hasMore') and not response.get('nextCursor'))):
@@ -340,13 +398,18 @@ def copy_snapshot(source, destination, root):
                 raise ToolError('recorded full-line cursor repeats')
             if cursor:
                 cursors.add(cursor)
-            pages.append(page)
-            if len(matches) >= 5000:
+            pages.append((page['id'], page['tool']))
+            if len(matches) >= TextSnapshot.RESULT_CAP:
                 raise ToolError('recorded full-line proof exceeds collection cap')
-        if not pages or cursor:
+            if not cursor:
+                confirm_lines(root, relative, lines,
+                              [item for item in matches if item.get('file', item.get('path')) in
+                               (relative, str(root / relative))], planned[1])
+                planned = next(partitions, None)
+                matches.clear()
+                cursors.clear()
+        if not pages or cursor or planned is not None:
             raise ToolError('recorded full-line pagination proof is incomplete')
-        confirm_lines(root, relative, lines,
-                      [item for item in matches if item.get('file', item.get('path')) in (relative, str(root / relative))])
         # Recreate rows from source AFTER validating their raw MCP proof. A
         # corrupt derived table can never become replay's source of truth.
         with destination:
@@ -355,10 +418,15 @@ def copy_snapshot(source, destination, root):
                                 (relative, row['sha256'], 'pending'))
             destination.execute('DELETE FROM text_snapshot_lines WHERE path=?', (relative,))
             destination.execute('DELETE FROM text_snapshot_pages WHERE path=?', (relative,))
-            for page in pages:
+            for page_number, (response_id, tool) in enumerate(pages):
+                request_json, response_json = source.execute(
+                    'SELECT request_json,response_json FROM oracle_responses WHERE id=?', (response_id,)
+                ).fetchone()
+                if oracle_response_id(tool, request_json, response_json) != response_id:
+                    raise ToolError('recorded full-line response changed during replay')
                 destination.execute('INSERT OR IGNORE INTO oracle_responses VALUES (?,?,?,?)',
-                                    (page['id'], page['tool'], page['request_json'], page['response_json']))
-                destination.execute('INSERT INTO text_snapshot_pages VALUES (?,?,?)', (relative, page['page'], page['id']))
+                                    (response_id, tool, request_json, response_json))
+                destination.execute('INSERT INTO text_snapshot_pages VALUES (?,?,?)', (relative, page_number, response_id))
             destination.executemany('INSERT INTO text_snapshot_lines VALUES (?,?,?)',
                                     ((relative, number, line) for number, line in enumerate(lines, 1) if line))
             destination.execute("UPDATE text_snapshot_files SET status='complete' WHERE path=?", (relative,))
