@@ -77,6 +77,22 @@ class TextSnapshotTests(unittest.TestCase):
         TextSnapshot(self.root, self.state, cached, cached.metrics).search('type', 'Example')
         self.assertEqual(len(self.client.calls), 3)  # Completed first file not fetched again.
 
+    def test_trigram_candidates_match_ordered_literal_results(self):
+        (self.root / 'Letters.java').write_text('ABC Ωβγ prefixA$B suffix\nabc Ωβγ aa"a\nabc\n')
+        self.snapshot.ensure()
+        for needle in ('ABC', 'abc', 'Ωβγ', 'A$B', 'aa"a', 'Ωβ', 'missing'):
+            expected = self.state.execute(
+                'SELECT path,line FROM text_snapshot_lines WHERE instr(content,?)>0 ORDER BY path,line',
+                (needle,),
+            ).fetchall()
+            self.assertEqual(self.snapshot.search_rows(needle), expected)
+
+    def test_trigram_lookup_preserves_matches_after_embedded_nul(self):
+        (self.root / 'Embedded.java').write_text('before\0needle\n')
+        self.snapshot.ensure()
+        self.assertEqual([tuple(row) for row in self.snapshot.search_rows('needle')], [('Embedded.java', 1)])
+        self.assertFalse(self.snapshot._trigrams)
+
     def test_replay_reconstructs_from_raw_proof_not_corrupt_derived_rows(self):
         self.snapshot.search('unicode', 'Ω')
         with self.state:

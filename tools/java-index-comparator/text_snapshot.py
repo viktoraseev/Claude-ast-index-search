@@ -6,6 +6,7 @@ Every stored line is confirmed by both its MCP location and full-line preview.
 import hashlib
 import json
 import re
+import sqlite3
 import time
 
 from common import ToolError, McpRemoteError, canonical_json, file_sha256, java_files, oracle_response_id
@@ -121,6 +122,7 @@ class TextSnapshot:
         self.root, self.state, self.client, self.metrics = root, state, client, metrics
         self.store = OracleStore(state, metrics)
         self._ready = False
+        self._trigrams = None
 
     @staticmethod
     def eligible(query):
@@ -333,10 +335,42 @@ class TextSnapshot:
             self.state.execute("INSERT OR REPLACE INTO metadata VALUES ('text_snapshot_complete','true')")
         self._ready = True
 
+    def search_rows(self, query):
+        if len(query) >= 3 and '\0' not in query:
+            if self._trigrams is None:
+                self._trigrams = self.build_trigrams()
+            if self._trigrams:
+                phrase = '"' + query.replace('"', '""') + '"'
+                return self.state.execute('''
+                    SELECT l.path,l.line FROM text_snapshot_trigrams t
+                    JOIN text_snapshot_lines l ON l.rowid=t.rowid
+                    WHERE text_snapshot_trigrams MATCH ? AND instr(l.content,?)>0
+                    ORDER BY l.path,l.line LIMIT 1000001
+                    ''', (phrase, query)).fetchall()
+        return self.state.execute('SELECT path,line FROM text_snapshot_lines WHERE instr(content,?)>0 '
+                                  'ORDER BY path,line LIMIT 1000001', (query,)).fetchall()
+
+    def build_trigrams(self):
+        # FTS tokenizers may stop at an embedded NUL, while instr does not.
+        if self.state.execute('SELECT 1 FROM text_snapshot_lines WHERE instr(content,char(0))>0 LIMIT 1').fetchone():
+            return False
+        self.state.execute('DROP TABLE IF EXISTS temp.text_snapshot_trigrams')
+        try:
+            self.state.execute("CREATE VIRTUAL TABLE temp.text_snapshot_trigrams "
+                               "USING fts5(content, content='', tokenize='trigram case_sensitive 1')")
+        except sqlite3.OperationalError as error:
+            if str(error) not in {'no such module: fts5', 'no such tokenizer: trigram',
+                                  'error in tokenizer constructor'}:
+                raise
+            return False
+        with self.state:
+            self.state.execute('INSERT INTO text_snapshot_trigrams(rowid,content) '
+                               'SELECT rowid,content FROM text_snapshot_lines')
+        return True
+
     def search(self, check_id, query):
         self.ensure()
-        rows = self.state.execute('SELECT path,line FROM text_snapshot_lines WHERE instr(content,?)>0 '
-                                  'ORDER BY path,line LIMIT 1000001', (query,)).fetchall()
+        rows = self.search_rows(query)
         if len(rows) > 1000000:
             raise SnapshotUnavailable('literal snapshot result exceeds CLI verification budget')
         with self.state:
