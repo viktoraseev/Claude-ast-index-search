@@ -166,6 +166,25 @@ class CycleTests(unittest.TestCase):
     def test_incomplete_round_runs_agent_verification_commit_then_full_audit_again(self):
         self.exercise_cycle()
 
+    def test_scan_passes_dependency_roots_and_verified_archives_to_audit(self):
+        arguments = argparse.Namespace(
+            project_root='project', output_dir='artifacts', ast_index='ast-index',
+            mcp_name='test', mcp_url=None, timeout=5, problem_limit=100, case_limit=None,
+            java_dependency_root=[Path('first dependency'), Path('second dependency')],
+            oracle_evidence=Path('oracle evidence.sqlite'),
+            text_evidence=Path('text evidence.sqlite'),
+        )
+        with patch.object(cycle, 'command_summary') as summary:
+            cycle.scan(arguments)
+        command, _, _ = summary.call_args.args
+        self.assertEqual(
+            [command[index + 1] for index, item in enumerate(command) if item == '--java-dependency-root'],
+            ['first dependency', 'second dependency'],
+        )
+        for option, path in (('--oracle-evidence', arguments.oracle_evidence),
+                             ('--text-evidence', arguments.text_evidence)):
+            self.assertEqual(command[command.index(option) + 1], str(path))
+
     def test_verification_failures_return_to_agent_before_commit(self):
         for stage in ("tool-tests", "fixed-build", "workspace-tests"):
             with self.subTest(stage=stage):
