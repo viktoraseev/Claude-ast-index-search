@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from audit import Fixture, SCHEMA, LIVE_FEATURES, plan
 from build_index import build_ast_index
@@ -11,6 +12,30 @@ from common import connect
 
 
 class OptionContracts(unittest.TestCase):
+    def test_reference_prefixes_preserve_exact_case_counts_and_unicode_lowering(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            database = root / 'index.sqlite'
+            native = connect(database)
+            state = connect(root / 'checks.sqlite')
+            try:
+                state.executescript(SCHEMA)
+                with native:
+                    native.execute('CREATE TABLE refs(name TEXT NOT NULL)')
+                    native.executemany('INSERT INTO refs VALUES (?)', (
+                        ('Σample',), ('σample',), ('σample',), ('ςample',),
+                        ('İtem',), ('i\u0307tem',), ('item',), ('xΣample',),
+                    ))
+                fixture = Fixture(root, Path('ast-index'), database, state, None)
+                with patch.object(fixture, 'cli', return_value={'references': []}):
+                    first = fixture.search_aggregation_check({'subject': 'Σ'})[0]
+                    second = fixture.search_aggregation_check({'subject': 'İ'})[0]
+                self.assertEqual(first, [('σample', 2), ('Σample', 1)])
+                self.assertEqual(second, [('i\u0307tem', 1), ('İtem', 1)])
+            finally:
+                native.close()
+                state.close()
+
     def test_qualified_patterns_and_fuzzy_kind_filters_execute_production(self):
         with tempfile.TemporaryDirectory() as temporary:
             directory = Path(temporary)
