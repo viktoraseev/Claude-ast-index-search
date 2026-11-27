@@ -404,6 +404,17 @@ def hierarchy_omits_source_owners(fixture, anchor):
     return False
 
 
+def hierarchy_owner_has_call(fixture, identity, name):
+    path, line, declared = identity
+    entries = fixture.structure(path)
+    end = max(entry['end_line'] for entry in entries
+              if entry['kind'] in CALLABLE_KINDS
+              and entry['line'] == line and entry['name'] == declared)
+    return any(entry.get('usage_kind') in {'call', 'method_reference'}
+               and entry['name'] == name and line <= entry['line'] <= end
+               for entry in entries)
+
+
 def anchor_owners(fixture, check, anchor, *, exact_member=False, pending_methods=None):
     """Bind one callable declaration; never union another same-name member."""
     expected = set()
@@ -444,15 +455,19 @@ def anchor_owners(fixture, check, anchor, *, exact_member=False, pending_methods
         entry['kind'] == 'method' and entry['name'] == anchor['name']
         and entry['line'] == anchor['line'] and entry['column'] == anchor['column']
         and entry.get('overrides') is True for entry in fixture.structure(anchor['path']))
+    needs_reference_proof = False
     for node in response['calls']:
         if not isinstance(node, dict) or node.get('children'):
             raise UnsupportedHierarchy('MCP direct caller node has unknown/deeper shape')
         identity = owner(fixture, node)
         if identity is not None and not (narrow_override or exact_member):
-            expected.add(identity)
+            if anchor['kind'] == 'method' and not hierarchy_owner_has_call(fixture, identity, anchor['name']):
+                needs_reference_proof = True
+            else:
+                expected.add(identity)
         if len(expected) > MAX_CALLERS:
             raise UnsupportedHierarchy('MCP caller union exceeds bounded contract')
-    if anchor['kind'] in {'constructor', 'accessor'} or narrow_override or exact_member \
+    if anchor['kind'] in {'constructor', 'accessor'} or narrow_override or exact_member or needs_reference_proof \
             or hierarchy_omits_source_owners(fixture, anchor):
         contradictions = {} if anchor['kind'] == 'constructor' else None
         references = callable_reference_owners(fixture, check, anchor, contradictions)
