@@ -6565,6 +6565,18 @@ impl Builder {
                     let mut targets = self.java_value_members_matching(
                         source, (*context, receiver, depth), &classes, name, Some(*arguments), |_| true,
                     );
+                    if targets.is_empty() && *arguments == 1 && name.starts_with("with") {
+                        if let [class] = classes.as_slice() {
+                            let symbol = &self.syms[*class as usize];
+                            if self.files[symbol.file as usize]
+                                .java
+                                .as_ref()
+                                .is_some_and(|java| java.generated_record_with(symbol.java_site, name))
+                            {
+                                return Some((*context, receiver.clone()));
+                            }
+                        }
+                    }
                     if targets.is_empty() && *arguments == 0 {
                         if let [class] = classes.as_slice() {
                             let symbol = &self.syms[*class as usize];

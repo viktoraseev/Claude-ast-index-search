@@ -609,6 +609,21 @@ class Probe {
 }
 
 #[test]
+fn a_lombok_with_method_preserves_its_record_receiver_type() {
+    check_direct_callers(
+        r#"import lombok.With;
+record Model<T>(@With T item) {}
+record Item(int leaf) {}
+class Probe {
+ int use(Model<Item> source) { return source.withItem(new Item(1)).item().leaf(); }
+}
+"#,
+        "leaf",
+        &[("use", 5)],
+    );
+}
+
+#[test]
 fn a_forwarded_function_supplies_the_input_of_a_nested_lambda() {
     check_direct_callers(
         r#"import java.util.function.Function;

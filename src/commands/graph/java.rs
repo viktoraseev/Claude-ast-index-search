@@ -117,6 +117,7 @@ pub(super) struct JavaSource {
     member_receivers: HashMap<(String, i64, usize), JavaReceiver>,
     member_invocation_types: HashMap<(String, i64, usize), Option<String>>,
     getter_receivers: HashMap<(String, i64, String), Option<(i64, JavaReceiver)>>,
+    record_with_methods: HashSet<(usize, String)>,
     type_parameters: HashMap<(String, i64, usize), Vec<String>>,
     return_parameters: HashMap<(String, i64, usize), String>,
     type_bounds: HashMap<(String, i64, usize), HashMap<String, Vec<JavaTypeBound>>>,
@@ -4427,6 +4428,27 @@ impl JavaSource {
             }
             if node.kind() == "record_declaration" {
                 if let Some(parameters) = node.child_by_field_name("parameters") {
+                    let with_annotation = |declaration: Node<'_>| {
+                        let mut cursor = declaration.walk();
+                        let modifiers = declaration
+                            .named_children(&mut cursor)
+                            .find(|child| child.kind() == "modifiers")?;
+                        let mut cursor = modifiers.walk();
+                        let annotation =
+                            modifiers.named_children(&mut cursor).find(|annotation| {
+                                annotation
+                                    .child_by_field_name("name")
+                                    .and_then(|name| type_name(name, source))
+                                    .is_some_and(|path| {
+                                        path == "lombok::With"
+                                            || path == "With"
+                                                && result.imports.iter().any(|import| import == "lombok::With")
+                                    })
+                            })?;
+                        Some(!text(annotation, source).contains("NONE"))
+                    };
+                    let record_with = with_annotation(node).unwrap_or(false);
+                    let record_site = node.child_by_field_name("name").map(|name| name.start_byte());
                     if let Some(name) = node.child_by_field_name("name") {
                         let mut cursor = parameters.walk();
                         let types = parameters
@@ -4448,6 +4470,18 @@ impl JavaSource {
                         let Some(name) = component.child_by_field_name("name") else {
                             continue;
                         };
+                        if with_annotation(component).unwrap_or(record_with) {
+                            if let Some(site) = record_site {
+                                let mut characters = text(name, source).chars();
+                                if let Some(first) = characters.next() {
+                                    let suffix: String =
+                                        first.to_uppercase().chain(characters).collect();
+                                    result
+                                        .record_with_methods
+                                        .insert((site, format!("with{suffix}")));
+                                }
+                            }
+                        }
                         result.member_invocation_types.insert(
                             (
                                 text(name, source).to_owned(),
@@ -5519,6 +5553,10 @@ impl JavaSource {
         self.getter_receivers
             .get(&(class.to_owned(), line, name.to_owned()))?
             .as_ref()
+    }
+
+    pub fn generated_record_with(&self, site: Option<usize>, name: &str) -> bool {
+        site.is_some_and(|site| self.record_with_methods.contains(&(site, name.to_owned())))
     }
 
     pub fn parameter_index(
