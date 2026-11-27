@@ -1942,6 +1942,15 @@ fn receiver_qualified_java_call_tree_survives_building_a_graph() {
 }
 
 #[test]
+fn recursive_java_call_through_a_chained_receiver_survives_graph_build() {
+    check_direct_callers(
+        "record Wrapper(Item item) {}\nclass Item {\n void update(Wrapper wrapper) { wrapper.item().update(wrapper); }\n}\n",
+        "update",
+        &[("update", 3)],
+    );
+}
+
+#[test]
 fn recursive_java_call_tree_survives_building_a_graph() {
     let artifacts = Path::new(env!("CARGO_MANIFEST_DIR")).join(".artifacts/tests");
     fs::create_dir_all(&artifacts).unwrap();

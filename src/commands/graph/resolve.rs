@@ -1710,7 +1710,7 @@ impl Builder {
     }
 
     fn walk_hierarchy(&self, class: u32, source: u32, member: &str) -> Option<Resolution> {
-        self.walk_hierarchy_matching(class, source, member, |_| true)
+        self.walk_hierarchy_matching(class, source, member, false, |_| true)
     }
 
     fn walk_hierarchy_matching(
@@ -1718,6 +1718,7 @@ impl Builder {
         class: u32,
         source: u32,
         member: &str,
+        include_source: bool,
         accepts: impl Fn(u32) -> bool,
     ) -> Option<Resolution> {
         let family = self.family_of(source);
@@ -1738,7 +1739,7 @@ impl Builder {
                         .copied()
                         .filter(|&c| {
                             self.family_of(c) == family
-                                && c != source
+                                && (include_source || c != source)
                                 && self.visible_from(file, c)
                                 && (!java_class || self.syms[c as usize].container == Some(current))
                                 && accepts(c)
@@ -3917,7 +3918,7 @@ impl Builder {
                             ) && self.java_invocation_compatible(source, target, name, line)
                         })
             };
-            if let Some(found) = self.walk_hierarchy_matching(class, source, name, accepts) {
+            if let Some(found) = self.walk_hierarchy_matching(class, source, name, false, accepts) {
                 let mut targets = found.targets;
                 self.java_narrow_invocation_targets(source, name, line, &mut targets);
                 return Some(match targets.len() {
@@ -3964,7 +3965,7 @@ impl Builder {
         let [class] = classes else {
             return Vec::new();
         };
-        self.walk_hierarchy_matching(*class, source, name, |target| {
+        self.walk_hierarchy_matching(*class, source, name, arguments.is_some(), |target| {
             let symbol = &self.syms[target as usize];
             symbol.kind == "function"
                 && arguments.is_none_or(|count| {
@@ -7935,6 +7936,17 @@ fn resolve_file(
                         && file_node.java.as_ref().is_some_and(|java| {
                             java.recursive_arguments(&owner.name, owner.line, owner.java_site, line)
                                 .is_some()
+                                || (resolution.confidence.is_resolved()
+                                    && java
+                                        .expression_variants(
+                                            &owner.name,
+                                            owner.line,
+                                            owner.java_site,
+                                            line,
+                                            &name,
+                                        )
+                                        .iter()
+                                        .any(|call| call.arguments.is_some()))
                                 || java
                                     .constructor_call(
                                         &owner.name,
