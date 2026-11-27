@@ -548,6 +548,126 @@ class Probe {
 }
 
 #[test]
+fn generic_factory_results_keep_types_inferred_from_non_lambda_arguments() {
+    check_direct_callers(
+        r#"import java.util.function.Predicate;
+record Item(int leaf) {}
+record Box<T>(T item) {}
+class Probe {
+ static <T> Box<T> build(T item, Predicate<T> filter) { return new Box<>(item); }
+ int use(Item item) { return build(item, value -> true).item().leaf(); }
+}
+"#,
+        "leaf",
+        &[("use", 6)],
+    );
+}
+
+#[test]
+fn generic_mapper_results_infer_identity_and_constructor_lambdas() {
+    check_direct_callers(
+        r#"import java.util.function.Function;
+interface Model<T extends Model<T>> {}
+record Item(int leaf) implements Model<Item> {}
+record Pair<T, U>(T input, U output) {}
+interface Mapper<T extends Model<T>> {
+ default <U extends Model<U>> Pair<T, U> project(Function<T, U> function) { return null; }
+}
+class Table<T extends Model<T>> implements Mapper<T> {}
+class Probe {
+ static class Source extends Table<Item> {}
+ int identity() { return new Source().project(item -> item).output().leaf(); }
+ int constructed() { return new Source().project(item -> new Item(1)).output().leaf(); }
+ static <T> Pair<T, T> choose(Pair<T, T> first, Pair<T, T> second) { return first; }
+ int nested() {
+  return choose(new Source().project(item -> item),
+    new Source().project(item -> new Item(1))).output().leaf();
+ }
+}
+"#,
+        "leaf",
+        &[("identity", 11), ("constructed", 12), ("nested", 14)],
+    );
+}
+
+#[test]
+fn generic_factory_results_accept_nested_enum_constants() {
+    check_direct_callers(
+        r#"class Options { enum Mode { ENABLED } }
+record Item(int leaf) {}
+record Product<T>(T item) {}
+class Factory {
+ static <T> Product<T> make(Options.Mode mode, T item) { return new Product<>(item); }
+}
+class Probe {
+ int use(Item item) { return Factory.make(Options.Mode.ENABLED, item).item().leaf(); }
+}
+"#,
+        "leaf",
+        &[("use", 8)],
+    );
+}
+
+#[test]
+fn generic_results_keep_the_callers_test_types() {
+    check_direct_callers_with_source_path(
+        "app/src/test/java/example/Probe.java",
+        r#"package example;
+class Probe {
+ private record Item(int leaf) implements Factory.Model<Item> {}
+ int explicit() { return Factory.<Item>make().item().leaf(); }
+ int inferred() { return Factory.map(new Item(1), item -> item).item().leaf(); }
+ static class Source extends Factory.Base<Item> {}
+ int inherited() { return new Source().project(item -> item).item().leaf(); }
+ int nested() { return Factory.<Item>wrap(new Source().project(item -> item)).item().leaf(); }
+}
+"#,
+        "leaf",
+        &[("explicit", 4), ("inferred", 5), ("inherited", 7), ("nested", 8)],
+        &[(
+            "app/src/main/java/example/Factory.java",
+            r#"package example;
+import java.util.function.Function;
+class Factory {
+ interface Model<T> {}
+ interface Wrapped<T> {}
+ record Box<T>(T item) {}
+ record Projected<T>(T item) implements Wrapped<T> {}
+ interface Mapper<T extends Model<T>> {
+  default <U extends Model<U>> Projected<U> project(Function<T,U> fn) { return null; }
+ }
+ static class Base<T extends Model<T>> implements Mapper<T> {}
+ static <T extends Model<T>> Box<T> wrap(Wrapped<T> value) { return null; }
+ static <T extends Model<T>> Box<T> make() { return null; }
+ static <T extends Model<T>, U extends Model<U>> Box<U> map(T item, Function<T,U> fn) {
+  return new Box<>(fn.apply(item));
+ }
+}
+"#,
+        )],
+    );
+}
+
+#[test]
+fn generic_factory_results_infer_through_an_argument_supertype() {
+    check_direct_callers(
+        r#"interface Source<T> {}
+class SourceBox<T> implements Source<T> {}
+record Item(int leaf) {}
+record Product<T>(T item) {}
+class Factory {
+ static <T> Product<T> make(Source<T> source) { return null; }
+}
+class Probe {
+ int use(SourceBox<Item> source) { return Factory.make(source).item().leaf(); }
+}
+"#,
+        "leaf",
+        &[("use", 9)],
+    );
+}
+
+#[test]
 fn generic_factory_results_infer_arguments_from_parameterized_bounds() {
     check_direct_callers(
         r#"interface Source<R> {}
@@ -1155,13 +1275,22 @@ fn check_direct_callers_in_files(
     callers: &[(&str, usize)],
     extra: &[(&str, &str)],
 ) {
+    check_direct_callers_with_source_path("Probe.java", source, query, callers, extra);
+}
+
+fn check_direct_callers_with_source_path(
+    source_path: &str,
+    source: &str,
+    query: &str,
+    callers: &[(&str, usize)],
+    extra: &[(&str, &str)],
+) {
     let artifacts = Path::new(env!("CARGO_MANIFEST_DIR")).join(".artifacts/tests");
     fs::create_dir_all(&artifacts).unwrap();
     let project = tempfile::tempdir_in(&artifacts).unwrap();
     let cache = tempfile::tempdir_in(&artifacts).unwrap();
     fs::create_dir(project.path().join(".git")).unwrap();
-    fs::write(project.path().join("Probe.java"), source).unwrap();
-    for (path, content) in extra {
+    for (path, content) in std::iter::once((source_path, source)).chain(extra.iter().copied()) {
         let target = project.path().join(path);
         fs::create_dir_all(target.parent().unwrap()).unwrap();
         fs::write(target, content).unwrap();
@@ -1175,7 +1304,7 @@ fn check_direct_callers_in_files(
     );
     let mut expected = format!("Call tree for '{query}':\n  {query}\n");
     for (name, line) in callers {
-        expected.push_str(&format!("    ← {name} (Probe.java:{line})\n"));
+        expected.push_str(&format!("    ← {name} ({source_path}:{line})\n"));
     }
     assert_eq!(String::from_utf8(output.stdout).unwrap(), expected);
 }

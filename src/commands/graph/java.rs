@@ -51,7 +51,16 @@ pub(super) enum InvocationArgument {
     Intersection(Vec<(String, usize)>),
     Field(JavaReceiver),
     Value(JavaReceiver),
-    Lambda(usize),
+    Lambda {
+        arity: usize,
+        result: Option<LambdaResult>,
+    },
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub(super) enum LambdaResult {
+    Parameter(usize),
+    Typed(String),
 }
 
 type InvocationArguments = Vec<Option<InvocationArgument>>;
@@ -1714,7 +1723,28 @@ fn invocation_argument_types(
                             .filter(|child| !child.is_extra())
                             .count()
                     };
-                    return Some(InvocationArgument::Lambda(arity));
+                    let result = argument.child_by_field_name("body").and_then(|body| {
+                        if body.kind() == "identifier" {
+                            let name = text(body, source);
+                            if parameters.kind() == "identifier" {
+                                return (text(parameters, source) == name)
+                                    .then_some(LambdaResult::Parameter(0));
+                            }
+                            let mut cursor = parameters.walk();
+                            return parameters
+                                .named_children(&mut cursor)
+                                .filter(|child| !child.is_extra())
+                                .position(|child| {
+                                    let identifier =
+                                        child.child_by_field_name("name").unwrap_or(child);
+                                    text(identifier, source) == name
+                                })
+                                .map(LambdaResult::Parameter);
+                        }
+                        invocation_argument_type(body, owner, source, scopes, 0)
+                            .map(LambdaResult::Typed)
+                    });
+                    return Some(InvocationArgument::Lambda { arity, result });
                 }
                 invocation_variable(argument, scopes, source)
                     .unwrap_or_else(|| {
