@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 from collections import Counter
+from contextlib import closing
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 import fcntl
 import fnmatch
@@ -3082,6 +3083,18 @@ def scan(arguments: argparse.Namespace) -> dict[str, Any]:
         return scan_locked(arguments)
 
 
+def restore_text_evidence(state, source_path, root, metadata, server):
+    """Reuse request-verified text without carrying over previous verdicts."""
+    keys = ('project_root', 'snapshot_sha256', 'mcp_idea_model', 'mcp_idea_model_sha256')
+    with closing(connect(source_path, read_only=True)) as source:
+        previous = dict(source.execute('SELECT key,value FROM metadata'))
+        reject_invalid_adapter_snapshot(previous)
+        if any(previous.get(key) != metadata.get(key) for key in keys) \
+                or previous.get('mcp_server') != canonical_json(server):
+            raise ToolError('text evidence belongs to a different source or MCP snapshot')
+        text_snapshot.copy_snapshot(source, state, root)
+
+
 def scan_locked(arguments: argparse.Namespace) -> dict[str, Any]:
     root = Path(arguments.project_root).expanduser().resolve()
     binary = Path(arguments.ast_index).expanduser().resolve()
@@ -3147,6 +3160,14 @@ def scan_locked(arguments: argparse.Namespace) -> dict[str, Any]:
                 raise ToolError("target project is not open in Index MCP Server")
         with state:
             state.execute("INSERT OR REPLACE INTO metadata VALUES ('mcp_server',?)", (canonical_json(server),))
+        seed = getattr(arguments, 'text_evidence', None)
+        if seed is not None and text_mode == 'batch' and not state.execute(
+            "SELECT 1 FROM metadata WHERE key='text_snapshot_complete' AND value='true'"
+        ).fetchone():
+            seed = seed.expanduser().resolve()
+            if seed == (directory / 'evidence.sqlite').resolve():
+                raise ToolError('text evidence must be a separate completed snapshot')
+            restore_text_evidence(state, seed, root, metadata, server)
         database = directory / "index.sqlite"
         build_ast_index(str(binary), root, database, snapshot, 4, False)
         dependency_graph = prepare_java_dependency_graph(binary, root, database, snapshot, dependencies)
@@ -3237,12 +3258,16 @@ def main() -> int:
     parser.add_argument("--timeout", type=float, default=120)
     parser.add_argument('--text-mode', choices=('batch', 'scalar'), default='batch',
                         help='MCP full-line acquisition or legacy per-name searches; native CLI checks stay unchanged')
+    parser.add_argument('--text-evidence', type=Path,
+                        help='Revalidate a completed MCP text snapshot for the same project and server')
     parser.add_argument("--case-limit", type=int)
     parser.add_argument("--mcp-smoke", action="store_true",
                         help="Compare ten real Java class lookups with Index MCP")
     parser.add_argument("--problem-limit", type=int, default=100,
                         help="Stop after this many mismatches. Unsupported checks remain in the evidence.")
     arguments = parser.parse_args()
+    if arguments.text_evidence is not None and arguments.text_mode != 'batch':
+        parser.error("--text-evidence requires batch text mode")
     if arguments.mcp_smoke and arguments.case_limit is None:
         arguments.case_limit = 10
     if arguments.case_limit is not None and arguments.case_limit < 1 or arguments.problem_limit < 1:

@@ -7,7 +7,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from audit import Fixture, InvocationOracle, SCHEMA
+from audit import Fixture, InvocationOracle, SCHEMA, restore_text_evidence
 from build_index import build_ast_index
 from common import ToolError, connect, file_sha256, source_snapshot
 from oracle_store import Metrics
@@ -104,6 +104,26 @@ class TextSnapshotTests(unittest.TestCase):
         value = destination.execute("SELECT content FROM text_snapshot_lines WHERE path='Example.java' AND line=2").fetchone()[0]
         self.assertIn('Ω', value)
         self.assertNotIn('FAKE', value)
+
+    def test_live_restore_requires_same_source_and_mcp_without_copying_verdicts(self):
+        self.snapshot.search('type', 'Example')
+        metadata = {'project_root': str(self.root), 'snapshot_sha256': source_snapshot(self.root)[0],
+                    'mcp_idea_model': 'example', 'mcp_idea_model_sha256': 'model'}
+        server = {'serverInfo': {'name': 'test'}}
+        with self.state:
+            self.state.executemany('INSERT OR REPLACE INTO metadata VALUES (?,?)', metadata.items())
+            self.state.execute('INSERT INTO metadata VALUES (?,?)',
+                               ('mcp_server', json.dumps(server, ensure_ascii=False, separators=(',', ':'))))
+            self.state.execute("UPDATE checks SET status='complete',verdict='pass'")
+        destination = connect(self.directory / 'next.sqlite')
+        self.addCleanup(destination.close)
+        destination.executescript(SCHEMA)
+        with self.assertRaisesRegex(ToolError, 'different source or MCP snapshot'):
+            restore_text_evidence(destination, self.directory / 'evidence.sqlite', self.root,
+                                  dict(metadata, mcp_idea_model_sha256='changed'), server)
+        restore_text_evidence(destination, self.directory / 'evidence.sqlite', self.root, metadata, server)
+        self.assertEqual(destination.execute('SELECT count(*) FROM checks').fetchone()[0], 0)
+        self.assertEqual(destination.execute('SELECT count(*) FROM text_snapshot_files').fetchone()[0], 2)
 
     def test_replay_rejects_tampered_raw_query_or_source(self):
         self.snapshot.search('type', 'Example')
