@@ -127,6 +127,7 @@ pub(super) struct JavaSource {
     callback_parameter_spellings: HashMap<(String, i64, usize), Vec<Option<String>>>,
     reference_parameters: HashMap<(String, i64, usize), Vec<Option<JavaReceiver>>>,
     static_methods: HashSet<(String, i64, usize)>,
+    default_methods: HashSet<usize>,
     bodyless_methods: HashSet<usize>,
     constructor_declarations: HashSet<(String, i64, usize)>,
     canonical_types: HashMap<usize, Vec<String>>,
@@ -4653,6 +4654,12 @@ impl JavaSource {
                             .static_methods
                             .insert((key.0.clone(), key.1, name.start_byte()));
                     }
+                    if node.children(&mut node.walk()).any(|child| {
+                        child.kind() == "modifiers"
+                            && child.children(&mut child.walk()).any(|modifier| modifier.kind() == "default")
+                    }) {
+                        result.default_methods.insert(name.start_byte());
+                    }
                     let mut cursor = parameters.walk();
                     let invocation_parameters: Vec<Option<String>> = parameters
                         .named_children(&mut cursor)
@@ -5189,6 +5196,10 @@ impl JavaSource {
 
     pub fn is_static_method(&self, name: &str, line: i64, site: Option<usize>) -> bool {
         site.is_some_and(|site| self.static_methods.contains(&(name.to_owned(), line, site)))
+    }
+
+    pub fn is_default_method(&self, site: Option<usize>) -> bool {
+        site.is_some_and(|site| self.default_methods.contains(&site))
     }
 
     pub fn invocation_owners(&self, line: i64, name: &str) -> Option<&[InvocationOwner]> {

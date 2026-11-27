@@ -7767,41 +7767,46 @@ impl Builder {
                 let parameter = Self::java_functional_input(template, input)?;
                 return Some((*class, parameter));
             }
-            let (method, result, arity) =
+            let library_method =
                 if self.java_is_factory(*class, &parent, "java::util::function::Predicate") {
-                    ("test", "boolean", 1)
+                    Some(("test", "boolean", 1))
                 } else if self.java_is_factory(*class, &parent, "java::util::function::BiConsumer")
                 {
-                    ("accept", "void", 2)
+                    Some(("accept", "void", 2))
                 } else {
-                    return None;
+                    None
                 };
-            let overrides_inherited_method = members.clone().any(|member| {
-                let symbol = &self.syms[member as usize];
-                symbol.name == method
-                    && !java.bodyless_method(symbol.java_site)
-                    && !java.is_static_method(&symbol.name, symbol.line, symbol.java_site)
-                    && java.return_type(&symbol.name, symbol.line, symbol.java_site) == Some(result)
-                    && java
-                        .invocation_signature_at(
-                            &symbol.name,
-                            symbol.line,
-                            symbol.java_callable_ordinal,
-                        )
-                        .is_some_and(|(parameters, variadic)| {
-                            parameters.len() == arity && !variadic
-                        })
-                    && (0..arity).all(|index| {
-                        Self::java_functional_input(template, index).is_some_and(|input| {
-                            java.reference_parameter(
+            let overrides_inherited_method = if let Some((method, result, arity)) = library_method {
+                members.clone().any(|member| {
+                    let symbol = &self.syms[member as usize];
+                    symbol.name == method
+                        && !java.bodyless_method(symbol.java_site)
+                        && !java.is_static_method(&symbol.name, symbol.line, symbol.java_site)
+                        && java.return_type(&symbol.name, symbol.line, symbol.java_site)
+                            == Some(result)
+                        && java
+                            .invocation_signature_at(
                                 &symbol.name,
                                 symbol.line,
-                                symbol.java_site,
-                                index,
-                            ) == Some(input)
+                                symbol.java_callable_ordinal,
+                            )
+                            .is_some_and(|(parameters, variadic)| {
+                                parameters.len() == arity && !variadic
+                            })
+                        && (0..arity).all(|index| {
+                            Self::java_functional_input(template, index).is_some_and(|input| {
+                                java.reference_parameter(
+                                    &symbol.name,
+                                    symbol.line,
+                                    symbol.java_site,
+                                    index,
+                                ) == Some(input)
+                            })
                         })
-                    })
-            });
+                })
+            } else {
+                self.java_source_defaults_implement_parent(*class, site, members.clone())
+            };
             if !overrides_inherited_method {
                 return None;
             }
@@ -7826,6 +7831,80 @@ impl Builder {
         let template =
             java.reference_parameter(&symbol.name, symbol.line, symbol.java_site, input)?;
         Some((method, template))
+    }
+
+    fn java_source_defaults_implement_parent(
+        &self,
+        child: u32,
+        site: &ReceiverTypeSite,
+        members: impl Iterator<Item = u32> + Clone,
+    ) -> bool {
+        let parents = self.resolve_java_type_reference(
+            child,
+            self.namespace_of(child),
+            &site.path,
+            None,
+            Some(TypeReference::Position(site.position)),
+        );
+        let [parent] = parents.as_slice() else {
+            return false;
+        };
+        let owner = &self.syms[*parent as usize];
+        let file = &self.files[owner.file as usize];
+        let child_java = self.files[self.syms[child as usize].file as usize]
+            .java
+            .as_ref();
+        let (Some(java), Some(child_java)) = (file.java.as_ref(), child_java) else {
+            return false;
+        };
+        if owner.kind != "interface"
+            || !java
+                .parent_types_at(owner.java_site)
+                .is_some_and(|parents| parents.is_empty())
+        {
+            return false;
+        }
+        file.symbols
+            .iter()
+            .copied()
+            .filter(|&method| {
+                let method = &self.syms[method as usize];
+                method.container == Some(*parent) && java.bodyless_method(method.java_site)
+            })
+            .all(|method| {
+                let base = &self.syms[method as usize];
+                let Some((parameters, variadic)) =
+                    java.invocation_signature_at(&base.name, base.line, base.java_callable_ordinal)
+                else {
+                    return false;
+                };
+                members.clone().any(|candidate| {
+                    let default = &self.syms[candidate as usize];
+                    default.name == base.name
+                        && child_java.is_default_method(default.java_site)
+                        && child_java
+                            .invocation_signature_at(
+                                &default.name,
+                                default.line,
+                                default.java_callable_ordinal,
+                            )
+                            .is_some_and(|(actual, actual_variadic)| {
+                                actual_variadic == variadic
+                                    && actual.len() == parameters.len()
+                                    && actual.iter().zip(parameters).all(|(actual, expected)| {
+                                        actual
+                                            .as_deref()
+                                            .and_then(|ty| {
+                                                self.java_invocation_identity(candidate, ty, 0)
+                                            })
+                                            .zip(expected.as_deref().and_then(|ty| {
+                                                self.java_invocation_identity(method, ty, 0)
+                                            }))
+                                            .is_some_and(|(actual, expected)| actual == expected)
+                                    })
+                            })
+                })
+            })
     }
 
     fn java_functional_input(context: &JavaReceiver, index: usize) -> Option<&JavaReceiver> {

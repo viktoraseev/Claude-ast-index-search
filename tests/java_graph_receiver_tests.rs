@@ -609,6 +609,27 @@ class Probe {
 }
 
 #[test]
+fn a_source_default_method_leaves_one_abstract_callback() {
+    check_direct_callers(
+        r#"record Item(int leaf) {}
+class Input {}
+class Headers {}
+interface Response<T> { T read(Input input); }
+interface Handler extends Response<Void> {
+ default Void read(Input input) { return null; }
+ void accept(Item item, Headers headers);
+}
+class Probe {
+ void invoke(Handler handler) {}
+ void use() { invoke((item, headers) -> { int value = item.leaf(); }); }
+}
+"#,
+        "leaf",
+        &[("use", 11)],
+    );
+}
+
+#[test]
 fn bare_inherited_callback_projects_the_implicit_receivers_type() {
     check_direct_callers(
         r#"import java.util.function.Function;
