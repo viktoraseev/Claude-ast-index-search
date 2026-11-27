@@ -2479,7 +2479,10 @@ impl Builder {
     ) -> Option<(u32, String)> {
         match argument {
             InvocationArgument::Type(ty) => Some((source, ty.clone())),
-            InvocationArgument::Field(JavaReceiver::Field { receiver, name }) => {
+            InvocationArgument::Field(field @ JavaReceiver::Field { receiver, name }) => {
+                if let Some(projected) = self.java_receiver_invocation_type(source, field) {
+                    return Some(projected);
+                }
                 let targets = self.java_field_targets(source, receiver, name, 0);
                 let [target] = targets.as_slice() else {
                     return None;
@@ -6080,13 +6083,17 @@ impl Builder {
                                         parameter,
                                     )
                                     .is_none()
+                                        && (receiver.is_some()
+                                            || !java.is_static_method(
+                                                &symbol.name, symbol.line, symbol.java_site,
+                                            ))
                                 })
                     });
                     return same_slot
                         .then(|| {
                             self.java_member_projection(
                                 source,
-                                receiver.as_deref()?,
+                                receiver.as_deref().unwrap_or(&JavaReceiver::This),
                                 *first,
                                 binding,
                                 depth + 1,
@@ -6107,7 +6114,11 @@ impl Builder {
                         .parameter_index(&symbol.name, symbol.line, symbol.java_site, parameter)
                         .is_some();
                     if !method_parameter {
-                        if let Some(value) = receiver.as_deref().and_then(|receiver| {
+                        let receiver = receiver.as_deref().or_else(|| {
+                            (!java.is_static_method(&symbol.name, symbol.line, symbol.java_site))
+                                .then_some(&JavaReceiver::This)
+                        });
+                        if let Some(value) = receiver.and_then(|receiver| {
                             self.java_member_projection(
                                 source,
                                 receiver,

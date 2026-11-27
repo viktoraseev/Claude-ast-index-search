@@ -591,6 +591,42 @@ class Probe {
 }
 
 #[test]
+fn generic_factory_infers_from_the_projected_type_of_a_field() {
+    check_direct_callers(
+        r#"record Item(int leaf) {}
+class Storage<T> { T value; }
+record Box<T>(T item) {}
+class Factory {
+ static <T> Box<T> wrap(T value) { return new Box<>(value); }
+}
+class Probe {
+ int use(Storage<Item> storage) { return Factory.wrap(storage.value).item().leaf(); }
+}
+"#,
+        "leaf",
+        &[("use", 8)],
+    );
+}
+
+#[test]
+fn bare_inherited_callback_projects_the_implicit_receivers_type() {
+    check_direct_callers(
+        r#"import java.util.function.Function;
+record Item(int leaf) {}
+class Fields { Item item; }
+interface Mapper<T> {
+ default <R> void select(Function<T, R> mapper) {}
+}
+class Probe implements Mapper<Fields> {
+ void use() { select(fields -> fields.item.leaf()); }
+}
+"#,
+        "leaf",
+        &[("use", 8)],
+    );
+}
+
+#[test]
 fn generic_factory_infers_a_key_from_a_method_reference() {
     check_direct_callers(
         r#"import java.util.function.Function;
