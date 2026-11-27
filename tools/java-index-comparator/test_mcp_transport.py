@@ -25,6 +25,31 @@ class Response:
 
 
 class McpTransportTests(unittest.TestCase):
+    def test_sse_matches_a_split_multiline_reply_without_waiting_for_eof(self):
+        response = Response(b'')
+        response.headers['Content-Type'] = 'text/event-stream; charset=utf-8'
+        chunks = [
+            b': ping\r\n\r\ndata: {"id": 2}\r\n\r\nda',
+            b'ta: {"id": 1,\r\nda',
+            b'ta: "result": {"symbols": []}}\r\n\r\n',
+        ]
+        with patch.object(response, 'read1', side_effect=chunks, create=True) as read, \
+                patch('common.urllib_request.urlopen', return_value=response):
+            result = StreamableHttpMcpClient('http://127.0.0.1/test').send('tools/call')
+        self.assertEqual(result, {'symbols': []})
+        self.assertEqual(read.call_count, 3)
+        self.assertEqual(response.read_sizes, [])
+
+    def test_sse_heartbeats_cannot_extend_the_request_deadline(self):
+        response = Response(b'')
+        response.headers['Content-Type'] = 'text/event-stream'
+        with patch.object(response, 'read1', return_value=b': ping\n\n', create=True) as read, \
+                patch('common.urllib_request.urlopen', return_value=response), \
+                patch('common.time.monotonic', side_effect=[0, 0.2, 0.8, 1.1]):
+            with self.assertRaisesRegex(ToolError, 'TimeoutError'):
+                StreamableHttpMcpClient('http://127.0.0.1/test', timeout=1).send('tools/call')
+        self.assertEqual(read.call_count, 2)
+
     def test_response_read_is_bounded_before_decoding_any_payload(self):
         response = Response(b'x' * 100)
         client = StreamableHttpMcpClient('http://127.0.0.1/test')

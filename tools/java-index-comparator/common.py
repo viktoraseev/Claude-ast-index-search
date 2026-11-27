@@ -253,6 +253,34 @@ class StreamableHttpMcpClient:
             text = payloads[-1]
         return json.loads(text) if text.strip() else None
 
+    def _read_events(self, response, request_id: int, deadline: float, method: str):
+        received = 0
+        pending = bytearray()
+        data = bytearray()
+        while time.monotonic() < deadline:
+            chunk = response.read1(min(64 * 1024, MCP_RESPONSE_MAX_BYTES + 1 - received))
+            if not chunk:
+                break
+            received += len(chunk)
+            if received > MCP_RESPONSE_MAX_BYTES:
+                raise ToolError(f'MCP response exceeds bounded memory budget for {method}')
+            lines = chunk.split(b'\n')
+            pending.extend(lines[0])
+            for next_line in lines[1:]:
+                line = pending.rstrip(b'\r')
+                if not line and data:
+                    event = json.loads(data.decode('utf-8'))
+                    if isinstance(event, dict) and event.get('id') == request_id:
+                        return event, received
+                    data.clear()
+                elif line.startswith(b'data:'):
+                    data.extend(line[5:].removeprefix(b' '))
+                    data.append(10)
+                pending = bytearray(next_line)
+        else:
+            raise TimeoutError
+        raise ToolError(f'MCP SSE stream ended before the response for {method}')
+
     def send(self, method: str, params: dict[str, Any] | None = None, *, notification: bool = False) -> Any:
         message: dict[str, Any] = {"jsonrpc": "2.0", "method": method}
         if params is not None:
@@ -278,6 +306,7 @@ class StreamableHttpMcpClient:
         )
         try:
             started = time.perf_counter()
+            deadline = time.monotonic() + self.timeout
             with urllib_request.urlopen(http_request, timeout=self.timeout) as response:
                 session_id = response.headers.get("Mcp-Session-Id")
                 if session_id:
@@ -285,18 +314,23 @@ class StreamableHttpMcpClient:
                         if self.session_id and self.session_id != session_id:
                             raise ToolError('MCP session changed during an active invocation')
                         self.session_id = session_id
-                body = response.read(MCP_RESPONSE_MAX_BYTES + 1)
-                if len(body) > MCP_RESPONSE_MAX_BYTES:
-                    raise ToolError(f'MCP response exceeds bounded memory budget for {method}')
-                if self.metrics is not None:
-                    self.metrics.record('mcp.http', time.perf_counter() - started, len(body))
-                started = time.perf_counter()
+                content_type = response.headers.get("Content-Type", "")
                 try:
-                    decoded = self._decode(body, response.headers.get("Content-Type", ""))
+                    if request_id is not None and "text/event-stream" in content_type:
+                        decoded, size = self._read_events(response, request_id, deadline, method)
+                        decode_started = time.perf_counter()
+                    else:
+                        body = response.read(MCP_RESPONSE_MAX_BYTES + 1)
+                        size = len(body)
+                        if size > MCP_RESPONSE_MAX_BYTES:
+                            raise ToolError(f'MCP response exceeds bounded memory budget for {method}')
+                        decode_started = time.perf_counter()
+                        decoded = self._decode(body, content_type)
                 except (UnicodeError, json.JSONDecodeError):
                     raise ToolError(f'MCP returned malformed JSON/UTF-8 for {method}') from None
                 if self.metrics is not None:
-                    self.metrics.record('mcp.envelope_decode', time.perf_counter() - started)
+                    self.metrics.record('mcp.http', decode_started - started, size)
+                    self.metrics.record('mcp.envelope_decode', time.perf_counter() - decode_started)
         except (HTTPError, URLError, TimeoutError) as error:
             status = getattr(error, 'code', None)
             detail = f', status={status}' if type(status) is int else ''
