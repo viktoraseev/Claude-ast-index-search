@@ -4,7 +4,7 @@ from pathlib import Path
 import unittest
 
 from common import canonical_json, connect, file_sha256, source_snapshot
-from replay import additional_caller_queries_proof, replay
+from replay import additional_caller_queries_proof, noncallable_hierarchy_owner_proof, replay
 import test_call_hierarchy_java_owners as owners
 import test_call_tree_mcp_contracts as trees
 
@@ -118,6 +118,42 @@ class ReplayExpectedTruthTests(unittest.TestCase):
                 SELECT response_id FROM oracle_pages WHERE check_id=? AND page=0)
                 WHERE check_id=? AND page=1''', (identity, identity))
         self.assertIsNone(additional_caller_queries_proof(archive, self.state, original, current))
+
+    def test_removed_hierarchy_owner_requires_exact_references_and_no_call_syntax(self):
+        source = self.root / 'Probe.java'
+        source.write_text('class Probe {\n static int leaf() { return 1; }\n'
+                          ' static int entry() { return leaf(); }\n'
+                          ' static int unrelated() { return 0; }\n}\n')
+        self.fixture.cli('rebuild', '--force')
+        self.plan()
+
+        def response(tool, request):
+            if tool == 'ide_call_hierarchy':
+                return {'element': {'name': 'Probe.leaf()', 'file': 'Probe.java', 'line': 2},
+                        'calls': [{'file': 'Probe.java', 'line': line, 'children': []} for line in (3, 4)]}
+            self.assertEqual(tool, 'ide_find_references')
+            return {'resolvedSymbol': {'kind': 'method', 'name': 'leaf', 'file': 'Probe.java', 'line': 2},
+                    'usages': [{'file': 'Probe.java', 'line': 3, 'type': 'METHOD_CALL'}],
+                    'totalIsExact': True}
+
+        self.oracle.call.side_effect = response
+        current = self.check_name('leaf')
+        self.assertEqual(current['verdict'], 'pass', current['error'])
+        with self.state:
+            self.state.execute("INSERT OR REPLACE INTO metadata VALUES ('project_root',?)", (str(self.root),))
+        archive = connect(self.directory / 'original.sqlite')
+        self.addCleanup(archive.close)
+        self.state.backup(archive)
+        with archive:
+            archive.execute('DELETE FROM oracle_pages WHERE check_id=? AND page>0', (current['id'],))
+        expected = json.loads(current['expected_json'])
+        original = dict(current, verdict='fail', expected_json=canonical_json(dict(
+            expected, queries=1, items=expected['items'] + [['Probe.java', 4, 'unrelated']])))
+        proof = noncallable_hierarchy_owner_proof(archive, self.state, original, current)
+        self.assertEqual([row['item'] for row in proof['bindings']], [['Probe.java', 4, 'unrelated']])
+        source.write_text(source.read_text().replace('return 0', 'return leaf()'))
+        self.fixture.structure('Probe.java')
+        self.assertIsNone(noncallable_hierarchy_owner_proof(archive, self.state, original, current))
 
 
 class ReplayBranchTruthTests(unittest.TestCase):

@@ -344,6 +344,114 @@ def additional_caller_queries_proof(source, state, check, current):
             'additional_queries': new_count - old_count}
 
 
+def noncallable_hierarchy_owner_proof(source, state, check, current):
+    """Prove a removed hierarchy owner contains no invocation of the selected method."""
+    if source is None or check['feature'] != call_hierarchy_contracts.FEATURE or current['verdict'] != 'pass':
+        return None
+    try:
+        old, new = json.loads(check['expected_json']), json.loads(current['expected_json'])
+        if set(old) != {'items', 'declarations', 'queries', 'source'} or set(old) != set(new):
+            return None
+        if old['declarations'] != new['declarations'] or new['source'] not in {
+            old['source'], old['source'] + call_hierarchy_contracts.METHOD_REFERENCE_SOURCE
+        }:
+            return None
+        if json.loads(current['actual_json']) != {'items': new['items']}:
+            return None
+        before, after = set(map(tuple, old['items'])), set(map(tuple, new['items']))
+        if not after < before or len(before) > call_hierarchy_contracts.MAX_CALLERS:
+            return None
+        removed = before - after
+        old_count, new_count = old['queries'], new['queries']
+        if type(old_count) is not int or type(new_count) is not int \
+                or not 0 < old_count < new_count <= call_hierarchy_contracts.MAX_CALLERS:
+            return None
+        project = state.execute("SELECT value FROM metadata WHERE key='project_root'").fetchone()
+        root = Path(project[0]).resolve()
+
+        def pages(connection):
+            return connection.execute(
+                """SELECT tool,CASE WHEN length(CAST(request_json AS BLOB))<=? THEN request_json END,
+                   CASE WHEN length(CAST(response_json AS BLOB))<=? THEN response_json END
+                   FROM pages WHERE check_id=?
+                   AND tool IN ('ide_call_hierarchy','ide_find_references') LIMIT ?""",
+                (parent_acceptance.MAX_PROOF_BYTES, parent_acceptance.MAX_PROOF_BYTES,
+                 check['id'], new_count + 1))
+
+        def fingerprint(row):
+            if row[1] is None or row[2] is None:
+                raise ValueError('oversized caller proof page')
+            return hashlib.sha256(canonical_json(tuple(row)).encode()).digest()
+
+        original = Counter(map(fingerprint, pages(source)))
+        replayed = Counter(map(fingerprint, pages(state)))
+        if sum(original.values()) != old_count or sum(replayed.values()) != new_count or original - replayed:
+            return None
+        new_pages = replayed - original
+        referenced = set()
+        for row in pages(state):
+            key = fingerprint(row)
+            if not new_pages[key]:
+                continue
+            new_pages[key] -= 1
+            tool, request, response = row
+            if tool != 'ide_find_references':
+                return None
+            query, result = json.loads(request), json.loads(response)
+            selected = result['resolvedSymbol']
+            if selected['kind'] not in {'method', 'abstract method'} or selected['name'] != check['subject'] \
+                    or selected['line'] != query['line'] or query.get('scope') != 'project_files' \
+                    or call_hierarchy_contracts.relative(selected['file'], root) != call_hierarchy_contracts.relative(query['file'], root) \
+                    or result.get('totalIsExact') is not True or not isinstance(result.get('usages'), list) \
+                    or query.get('cursor') or result.get('nextCursor') \
+                    or any(result.get(flag) for flag in ('stale', 'truncated', 'incomplete', 'hasMore')):
+                return None
+            referenced.add((call_hierarchy_contracts.relative(query['file'], root), query['line'], query['column']))
+        anchored = set()
+        for tool, request, response in pages(source):
+            if tool != 'ide_call_hierarchy':
+                continue
+            query, result = json.loads(request), json.loads(response)
+            if any(result.get(flag) for flag in ('stale', 'truncated', 'incomplete', 'hasMore', 'nextCursor')):
+                return None
+            selected = result['element']
+            query_path = call_hierarchy_contracts.relative(query['file'], root)
+            if selected['name'].split('(', 1)[0].rsplit('.', 1)[-1] != check['subject'] \
+                    or selected['line'] != query['line'] \
+                    or call_hierarchy_contracts.relative(selected['file'], root) != query_path \
+                    or (query_path, query['line'], query['column']) not in referenced:
+                continue
+            for node in result['calls']:
+                path = call_hierarchy_contracts.relative(node['file'], root)
+                anchored.update(owner for owner in removed if owner[:2] == (path, node['line']))
+        if anchored != removed:
+            return None
+        bindings = []
+        for path, line, name in sorted(removed):
+            file = root / call_hierarchy_contracts.relative(path, root)
+            if not path.endswith('.java') or file.is_symlink() or not file.is_file():
+                return None
+            stat = file.stat()
+            row = state.execute('SELECT entries_json FROM source_structures WHERE path=? AND modified=? AND size=?',
+                                (path, stat.st_mtime_ns, stat.st_size)).fetchone()
+            if row is None:
+                return None
+            data = structure_json(row[0], limit=parent_acceptance.MAX_PROOF_BYTES)
+            entries = json.loads(data)
+            matches = [entry for entry in entries if entry.get('line') == line and entry.get('name') == name
+                       and entry.get('kind') == 'method']
+            if len(matches) != 1 or any(
+                entry.get('usage_kind') in {'call', 'method_reference'} and entry.get('name') == check['subject']
+                and line <= entry['line'] <= matches[0]['end_line'] for entry in entries
+            ):
+                return None
+            bindings.append({'item': [path, line, name], 'jdk_structure_sha256': hashlib.sha256(data).hexdigest()})
+        return {'source': 'archived-hierarchy+exact-mcp-references+jdk-noncallable-owner', 'bindings': bindings}
+    except (AttributeError, KeyError, IndexError, TypeError, ValueError,
+            OSError, sqlite3.Error, call_hierarchy_contracts.UnsupportedHierarchy):
+        return None
+
+
 def preserve_expected_truth(state, check, source=None):
     """Keep archived failure truth separate from a newer adapter's expectation.
 
@@ -363,6 +471,7 @@ def preserve_expected_truth(state, check, source=None):
     if changed:
         correction = (constructor_reference_correction(source, state, check, current)
                       or constructor_source_correction(state, check, current)
+                      or noncallable_hierarchy_owner_proof(source, state, check, current)
                       or additional_caller_queries_proof(source, state, check, current))
     with state:
         if correction is not None:

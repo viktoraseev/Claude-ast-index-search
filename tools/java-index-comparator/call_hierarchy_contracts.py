@@ -1128,6 +1128,11 @@ def enum_constructor_owners(fixture, check, known):
     return len(known) - before, unresolved
 
 
+METHOD_REFERENCE_SOURCE = ('; MCP selected-callable reference locations with independent JDK invocation '
+                           'classification and callable ownership; supplements hierarchy, '
+                           'not call-hierarchy-only equivalence')
+
+
 def exercise(fixture, check):
     if not getattr(fixture, '_call_hierarchy_graph_ready', False):
         fixture.cli('graph', 'build')
@@ -1211,9 +1216,7 @@ def exercise(fixture, check):
     # not filter callers, waive failures, or manufacture replacement oracle truth.
     reference_count = fixture.state.execute("SELECT count(*) FROM pages WHERE check_id=? AND tool='ide_find_references'",
                                             (check['id'],)).fetchone()[0]
-    source = REASON if not reference_count else (REASON + '; MCP selected-callable '
-        'reference locations with independent JDK invocation classification and callable ownership; '
-        'supplements hierarchy, not call-hierarchy-only equivalence')
+    source = REASON + (METHOD_REFERENCE_SOURCE if reference_count else '')
     if narrowed_overrides:
         source += '; overridden-method family hierarchy normalized to exact MCP selected-member references; not virtual-dispatch family equivalence'
     if delegation_probes:
