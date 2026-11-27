@@ -7890,14 +7890,25 @@ impl Builder {
             let symbol = &self.syms[member as usize];
             symbol.kind == "function" && symbol.container == Some(*class)
         });
-        if !java.parent_types_at(interface.java_site)?.is_empty() {
-            let [parent] = java.parent_types_at(interface.java_site)? else {
-                return None;
-            };
-            let [(template, site)] = java.parent_receivers(interface.java_site) else {
-                return None;
-            };
-            if parent != &site.path {
+        let parents = java.parent_types_at(interface.java_site)?;
+        let declarations = java.parent_receivers(interface.java_site);
+        if !parents
+            .iter()
+            .map(String::as_str)
+            .eq(declarations.iter().map(|(_, site)| site.path.as_str()))
+        {
+            return None;
+        }
+        // These JDK interfaces contribute no abstract method to the SAM.
+        let mut inherited = declarations.iter().filter(|(_, site)| {
+            !matches!(
+                self.java_invocation_identity_at(*class, &site.path, 0, Some(site.position))
+                    .as_deref(),
+                Some("java::io::Serializable" | "java::lang::Cloneable")
+            )
+        });
+        if let Some((template, site)) = inherited.next() {
+            if inherited.next().is_some() {
                 return None;
             }
             let parent = JavaReceiver::Type(site.path.clone());

@@ -551,7 +551,7 @@ class Probe {
 fn class_typed_arguments_preserve_generic_results_for_chained_calls() {
     check_direct_callers(
         r#"class Item {}
-interface Mapper<S, D, R> { R apply(S source, D destination, int index); }
+interface Mapper<S, D, R> extends java.io.Serializable { R apply(S source, D destination, int index); }
 class Batch<K, V> {
  <R> Batch<K, R> map(Class<R> kind, Mapper<V, R, Void> callback) { return null; }
  Batch<K, V> append(Batch<?, V> extra) { return this; }
