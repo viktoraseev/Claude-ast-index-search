@@ -922,6 +922,23 @@ class Probe {
 }
 
 #[test]
+fn constructor_argument_infers_an_invariant_generic_return_from_its_target_type() {
+    let source = r#"class Box<T> {}
+class Base {}
+class Child extends Base {}
+class Item {
+ Item(Box<Base> value) {}
+ Item(String value) {}
+}
+class Probe {
+ static <T> Box<T> box(T value) { return null; }
+ Item make(Child child) { return new Item(box(child)); }
+}
+"#;
+    check_direct_callers(source, "Item", &[("make", 10)]);
+}
+
+#[test]
 fn constructor_reference_in_custom_map_keeps_its_own_arity() {
     check_direct_callers(
         r#"interface Factory<T> { T create(String name, int count); }

@@ -2751,8 +2751,8 @@ impl Builder {
         }
     }
 
-    /// Infer array/container results only from a unique fixed-arity invocation
-    /// whose complete formal slots and declared bounds have been verified.
+    /// Infer array/container results for a unique fixed-arity invocation.
+    /// A known target type can fix invariant return slots before checking inputs.
     fn java_inferred_result_slots(
         &self,
         source: u32,
@@ -2760,6 +2760,7 @@ impl Builder {
         line: i64,
         name: &str,
         template: &JavaReceiver,
+        expected: Option<&str>,
     ) -> Option<JavaReceiver> {
         let symbol = &self.syms[target as usize];
         let java = self.files[symbol.file as usize].java.as_ref()?;
@@ -2778,7 +2779,23 @@ impl Builder {
             types: HashMap::new(),
             explicit: !witnesses.is_empty(),
         };
-        if bindings.explicit {
+        if let Some(expected) = expected {
+            if bindings.explicit {
+                return None;
+            }
+            self.java_match_result_slot(target, template, expected, &mut bindings, true, 0)?;
+            // A binding inferred from an invariant return slot is fixed.
+            // Only accept this proof when it fixes every method variable.
+            if bindings.types.len()
+                != java
+                    .method_type_parameters(&symbol.name, symbol.line, symbol.java_site)
+                    .len()
+            {
+                return None;
+            }
+            bindings.explicit = true;
+        }
+        if !witnesses.is_empty() {
             let variables =
                 java.method_type_parameters(&symbol.name, symbol.line, symbol.java_site);
             if variables.len() != witnesses.len() {
@@ -2994,13 +3011,61 @@ impl Builder {
                             }
                             return (!uncertain).then_some(false);
                         }
-                        let (input_owner, input) = self.java_invocation_argument(source, input)?;
-                        self.java_invocation_conversion_at(
-                            (input_owner, &input, None),
+                        let (input_owner, input_type) =
+                            self.java_invocation_argument(source, input)?;
+                        let standalone = self.java_invocation_conversion_at(
+                            (input_owner, &input_type, None),
                             (target, parameter, symbol.java_site),
                             phase > 0,
                             0,
-                        )
+                        );
+                        if standalone != Some(false) {
+                            return standalone;
+                        }
+                        let InvocationArgument::Value(JavaReceiver::Invocation {
+                            name, line, ..
+                        }) = input
+                        else {
+                            return standalone;
+                        };
+                        let method = &self.syms[input_owner as usize];
+                        if method.name != *name {
+                            return standalone;
+                        }
+                        let contextual = (|| {
+                            let template = self.files[method.file as usize]
+                                .java
+                                .as_ref()?
+                                .method_result_template(
+                                    &method.name,
+                                    method.line,
+                                    method.java_site,
+                                )?;
+                            if !matches!(template, JavaReceiver::Parameterized { .. })
+                                || !self.java_has_method_variable(input_owner, template)
+                            {
+                                return None;
+                            }
+                            let expected = self.java_invocation_identity_at(
+                                target,
+                                parameter,
+                                0,
+                                symbol.java_site,
+                            )?;
+                            self.java_inferred_result_slots(
+                                source,
+                                input_owner,
+                                *line,
+                                name,
+                                template,
+                                Some(&expected),
+                            )
+                        })();
+                        if contextual.is_some() {
+                            Some(true)
+                        } else {
+                            standalone
+                        }
                     });
             match conversion {
                 Some(false) => return Some(false),
@@ -5657,8 +5722,10 @@ impl Builder {
                     // metadata would turn an invalid bound into a caller.
                     return Some((
                         *target,
-                        self.java_inferred_result_slots(source, *target, *line, name, template)
-                            .unwrap_or(JavaReceiver::Unknown),
+                        self.java_inferred_result_slots(
+                            source, *target, *line, name, template, None,
+                        )
+                        .unwrap_or(JavaReceiver::Unknown),
                     ));
                 }
                 if let Some(parameter) =
