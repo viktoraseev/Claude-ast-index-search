@@ -335,6 +335,25 @@ class Probe {
 }
 
 #[test]
+fn interface_constants_keep_the_receiver_type_for_inherited_default_methods() {
+    check_direct_callers(
+        r#"interface Loader<T> {
+ default T get(Object left, Object right) { return null; }
+}
+class Query<T> implements Loader<T> {}
+interface Queries {
+ Query<String> KEY = new Query<>();
+}
+class Probe {
+ String use(Object left, Object right) { return Queries.KEY.get(left, right); }
+}
+"#,
+        "get",
+        &[("use", 9)],
+    );
+}
+
+#[test]
 fn source_callback_inherits_the_input_of_a_jdk_function() {
     check_direct_callers(
         r#"interface Function<Out, In> extends java.util.function.Function<In, Out> {

@@ -3561,7 +3561,7 @@ impl JavaSource {
                 }
                 result.type_parameters.insert(key, declared);
             }
-            if node.kind() == "field_declaration" {
+            if matches!(node.kind(), "field_declaration" | "constant_declaration") {
                 if let Some(ty) = node.child_by_field_name("type") {
                     let receiver = generic_receiver_at(ty, node, source, 0, true)
                         .or_else(|| {
