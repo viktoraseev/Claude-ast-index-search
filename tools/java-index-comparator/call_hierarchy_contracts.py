@@ -350,6 +350,12 @@ def callable_reference_owners(fixture, check, anchor, contradictions=None):
         if not path.endswith('.java'):
             continue
         entries = fixture.structure(path)
+        if reference_type == 'IMPORT':
+            if any(entry['kind'] == 'import' and entry['name'] == anchor['name']
+                   and (entry['line'], entry['column']) == (usage.get('line'), usage.get('column'))
+                   for entry in entries):
+                continue
+            raise UnsupportedHierarchy('MCP import reference lacks an exact Java import anchor')
         if reference_type in {'REFERENCE', 'VARIABLE'}:
             if reference_type == 'REFERENCE' and any(
                 entry['kind'] == 'documentation_reference'

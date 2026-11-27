@@ -21,6 +21,38 @@ class JavaCallerOwnerTests(unittest.TestCase):
         self.fixture.evaluate(check)
         return self.state.execute('SELECT * FROM checks WHERE id=?', (check['id'],)).fetchone()
 
+    def test_exact_import_reference_does_not_count_as_a_caller(self):
+        library = self.root / 'lib'
+        library.mkdir()
+        (library / 'Target.java').write_text('package lib;\n'
+            'public class Target { public static int leaf() { return 1; } }\n')
+        (self.root / 'Probe.java').write_text('import static lib.Target.leaf;\n'
+            'class Probe {\n int value = leaf();\n}\n')
+        self.fixture.cli('rebuild', '--force')
+        contracts.plan_methods(self.state, self.root, [{'path': path} for path in ('Probe.java', 'lib/Target.java')],
+                               self.fixture.structure)
+        imported = next(entry for entry in self.fixture.structure('Probe.java') if entry['kind'] == 'import')
+        valid = True
+
+        def response(tool, request):
+            if tool == 'ide_call_hierarchy':
+                return {'element': {'file': 'lib/Target.java', 'line': 2}, 'calls': []}
+            self.assertEqual(tool, 'ide_find_references')
+            return {'resolvedSymbol': {'kind': 'method', 'name': 'leaf', 'file': 'lib/Target.java', 'line': 2},
+                    'usages': [{'file': 'Probe.java', 'line': 1, 'column': imported['column'] + int(not valid),
+                                'type': 'IMPORT'},
+                               {'file': 'Probe.java', 'line': 3, 'type': 'METHOD_CALL'}],
+                    'totalIsExact': True}
+
+        self.oracle.call.side_effect = response
+        result = self.check_name('leaf')
+        self.assertEqual(result['verdict'], 'pass', result['error'])
+        self.assertEqual(json.loads(result['expected_json'])['items'], [['Probe.java', 3, 'value']])
+        valid = False
+        result = self.check_name('leaf')
+        self.assertEqual(result['verdict'], 'unsupported')
+        self.assertIn('Java import anchor', result['error'])
+
     def test_explicit_constructor_delegation_recovers_missing_incoming_owner(self):
         (self.root / 'Probe.java').write_text('class Probe {\n'
             ' Probe() {}\n'
