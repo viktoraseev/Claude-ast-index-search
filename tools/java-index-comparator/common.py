@@ -314,9 +314,14 @@ class StreamableHttpMcpClient:
                         if self.session_id and self.session_id != session_id:
                             raise ToolError('MCP session changed during an active invocation')
                         self.session_id = session_id
+                if notification:
+                    # A notification has no JSON-RPC response to consume.
+                    if self.metrics is not None:
+                        self.metrics.record('mcp.http', time.perf_counter() - started, 0)
+                    return None
                 content_type = response.headers.get("Content-Type", "")
                 try:
-                    if request_id is not None and "text/event-stream" in content_type:
+                    if "text/event-stream" in content_type:
                         decoded, size = self._read_events(response, request_id, deadline, method)
                         decode_started = time.perf_counter()
                     else:
@@ -335,8 +340,6 @@ class StreamableHttpMcpClient:
             status = getattr(error, 'code', None)
             detail = f', status={status}' if type(status) is int else ''
             raise ToolError(f"MCP HTTP request failed for {method}: {type(error).__name__}{detail}") from None
-        if notification:
-            return None
         if not isinstance(decoded, dict):
             raise ToolError(f"MCP returned an invalid response for {method}")
         if decoded.get("id") != request_id:

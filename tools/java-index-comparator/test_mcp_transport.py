@@ -25,6 +25,15 @@ class Response:
 
 
 class McpTransportTests(unittest.TestCase):
+    def test_notification_accepts_http_headers_without_waiting_for_stream_eof(self):
+        response = Response(b'')
+        response.headers['Content-Type'] = 'text/event-stream'
+        with patch.object(response, 'read', side_effect=AssertionError('notification opened its body')), \
+                patch('common.urllib_request.urlopen', return_value=response):
+            result = StreamableHttpMcpClient('http://127.0.0.1/test').send(
+                'notifications/initialized', notification=True)
+        self.assertIsNone(result)
+
     def test_sse_matches_a_split_multiline_reply_without_waiting_for_eof(self):
         response = Response(b'')
         response.headers['Content-Type'] = 'text/event-stream; charset=utf-8'
