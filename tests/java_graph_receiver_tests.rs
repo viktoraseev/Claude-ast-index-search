@@ -591,6 +591,32 @@ class Probe {
 }
 
 #[test]
+fn generic_factory_infers_a_key_from_a_method_reference() {
+    check_direct_callers(
+        r#"import java.util.function.Function;
+record Item(String key, int leaf) {}
+interface Mapper<T, R> extends Function<T, R> { R apply(T value); }
+class Result<K, V> {
+ V get(K key) { return null; }
+}
+interface Source<T> {
+ default <K> Result<K, T> index(Mapper<? super T, ? extends K> key) { return null; }
+}
+class Collection<T> implements Source<T> {}
+class Probe {
+ Collection<Item> read() { return null; }
+ int use() {
+  var keyed = read().index(Item::key);
+  return keyed.get("key").leaf();
+ }
+}
+"#,
+        "leaf",
+        &[("use", 13)],
+    );
+}
+
+#[test]
 fn lambda_overloads_choose_the_more_specific_source_predicate() {
     check_direct_callers(
         r#"import java.util.function.Predicate;

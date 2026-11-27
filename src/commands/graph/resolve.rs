@@ -14,7 +14,7 @@ use rusqlite::Connection;
 use serde::Serialize;
 
 use super::java::{
-    InvocationArgument, JavaReceiver, JavaSource, LambdaResult, ReceiverTypeSite, TypeAccess,
+    FunctionalResult, InvocationArgument, JavaReceiver, JavaSource, ReceiverTypeSite, TypeAccess,
     TypeReference,
 };
 use super::metrics::compute_metrics;
@@ -2495,7 +2495,9 @@ impl Builder {
             InvocationArgument::Value(receiver) => {
                 self.java_receiver_invocation_type(source, receiver)
             }
-            InvocationArgument::Lambda { .. } | InvocationArgument::Intersection(_) => None,
+            InvocationArgument::Lambda { .. }
+            | InvocationArgument::MethodReference(_)
+            | InvocationArgument::Intersection(_) => None,
         }
     }
 
@@ -3025,11 +3027,17 @@ impl Builder {
                 bindings.types.insert(parameter.clone(), (source, identity));
             }
         }
-        let mut lambdas = Vec::new();
+        let mut callbacks = Vec::new();
         for (index, input) in inputs.iter().enumerate() {
             let formal =
                 java.reference_parameter(&symbol.name, symbol.line, symbol.java_site, index)?;
             let input = input.as_ref()?;
+            if let InvocationArgument::MethodReference(reference) = input {
+                let callback =
+                    java.callback_parameter(&symbol.name, symbol.line, symbol.java_site, index)?;
+                callbacks.push((callback, Some(reference)));
+                continue;
+            }
             if let InvocationArgument::Lambda { arity, result } = input {
                 match self.java_functional_arity(target, formal) {
                     Some(expected) if expected == *arity => {}
@@ -3038,7 +3046,7 @@ impl Builder {
                         self.java_source_callback_input(target, formal, 0, *arity, 0)?;
                     }
                 }
-                lambdas.push((formal, result.as_ref()));
+                callbacks.push((formal, result.as_ref()));
                 continue;
             }
             let (context, ty) = self.java_invocation_argument(source, input)?;
@@ -3047,10 +3055,12 @@ impl Builder {
                 target, formal, (context, &identity), &mut bindings, false, 0,
             )?;
         }
-        for &(formal, result) in &lambdas {
+        for &(formal, result) in &callbacks {
             let Some(result) = result else {
                 continue;
             };
+            let inherited = self.java_forwarded_function_callback(target, formal);
+            let formal = inherited.as_ref().unwrap_or(formal);
             let JavaReceiver::Parameterized { path, arguments } = formal else {
                 continue;
             };
@@ -3069,7 +3079,7 @@ impl Builder {
                 continue;
             }
             let identity = (|| match result {
-                LambdaResult::Parameter(index) => {
+                FunctionalResult::Parameter(index) => {
                     let input = Self::java_functional_input(formal, *index)?;
                     if let JavaReceiver::Parameter(parameter) = input {
                         return bindings.types.get(parameter).cloned();
@@ -3079,9 +3089,12 @@ impl Builder {
                     let (owner, ty) = self.java_receiver_invocation_type(target, &value)?;
                     Some((owner, self.java_invocation_identity(owner, &ty, 0)?))
                 }
-                LambdaResult::Typed(ty) => {
+                FunctionalResult::Typed(ty) => {
                     let ty = Self::java_boxed_type(ty).unwrap_or(ty);
                     Some((source, self.java_invocation_identity(source, ty, 0)?))
+                }
+                FunctionalResult::MethodReference { name, line } => {
+                    self.java_method_reference_result(source, name, *line, target, formal, &bindings)
                 }
             })();
             if let Some((owner, identity)) = identity {
@@ -3091,7 +3104,7 @@ impl Builder {
             }
         }
         self.java_infer_parameterized_bounds(target, template, &mut bindings)?;
-        if !lambdas.is_empty()
+        if !callbacks.is_empty()
             && Self::java_type_variable_matches(template, &|parameter| {
                 !bindings.types.contains_key(parameter)
             })
@@ -3099,6 +3112,162 @@ impl Builder {
             return None;
         }
         self.java_substitute_result_slots(target, template, &bindings.types, 0)
+    }
+
+    /// A source interface can redeclare Function.apply without changing its
+    /// input or result slots. Only forward the slots when the declaration
+    /// proves that the callable signature is the same.
+    fn java_forwarded_function_callback(
+        &self,
+        source: u32,
+        callback: &JavaReceiver,
+    ) -> Option<JavaReceiver> {
+        let JavaReceiver::Parameterized { path, arguments } = callback else {
+            return None;
+        };
+        let classes = self.java_invocation_classes(source, path, None);
+        let [class] = classes.as_slice() else {
+            return None;
+        };
+        let interface = &self.syms[*class as usize];
+        if interface.kind != "interface" || arguments.len() != 2 {
+            return None;
+        }
+        let file = &self.files[interface.file as usize];
+        let java = file.java.as_ref()?;
+        let [(JavaReceiver::Parameterized { path, arguments: parent_arguments }, _)] =
+            java.parent_receivers(interface.java_site)
+        else {
+            return None;
+        };
+        let parent = "java::util::function::Function";
+        if !self.java_is_factory(*class, &JavaReceiver::Type(path.clone()), parent) {
+            return None;
+        }
+        let [input, output] =
+            java.method_type_parameters(&interface.name, interface.line, interface.java_site)
+        else {
+            return None;
+        };
+        if parent_arguments.as_slice() != [
+            Some(JavaReceiver::Parameter(input.clone())),
+            Some(JavaReceiver::Parameter(output.clone())),
+        ] {
+            return None;
+        }
+        let mut apply = file
+            .symbols
+            .iter()
+            .map(|&member| &self.syms[member as usize])
+            .filter(|member| {
+                member.container == Some(*class)
+                    && !java.is_static_method(&member.name, member.line, member.java_site)
+                    && (member.name == "apply" || java.bodyless_method(member.java_site))
+            });
+        if let Some(method) = apply.next() {
+            if apply.next().is_some()
+                || method.name != "apply"
+                || !java.bodyless_method(method.java_site)
+                || !java.method_type_parameters(&method.name, method.line, method.java_site).is_empty()
+                || !java.invocation_signature_at(&method.name, method.line, method.java_callable_ordinal)
+                    .is_some_and(|(parameters, variadic)| parameters.len() == 1 && !variadic)
+                || !matches!(java.reference_parameter(&method.name, method.line, method.java_site, 0),
+                    Some(JavaReceiver::Parameter(parameter)) if parameter == input)
+                || java.return_parameter(&method.name, method.line, method.java_site) != Some(output.as_str())
+            {
+                return None;
+            }
+        }
+        Some(JavaReceiver::Parameterized {
+            path: parent.to_owned(),
+            arguments: arguments.clone(),
+        })
+    }
+
+    fn java_method_reference_result(
+        &self,
+        source: u32,
+        name: &str,
+        line: i64,
+        factory: u32,
+        callback: &JavaReceiver,
+        bindings: &JavaResultBindings,
+    ) -> Option<(u32, String)> {
+        let owner = &self.syms[source as usize];
+        let java = self.files[owner.file as usize].java.as_ref()?;
+        let [reference] =
+            java.expression_variants(&owner.name, owner.line, owner.java_site, line, name)
+        else {
+            return None;
+        };
+        if reference.arguments.is_some() {
+            return None;
+        }
+        let inputs = self.java_functional_arity(factory, callback)?;
+        let resolution = self.resolve_java_expression_call(owner.file, source, name, line)?.ok()?;
+        let [target] = resolution.targets.as_slice() else {
+            return None;
+        };
+        if !resolution.confidence.is_resolved() {
+            return None;
+        }
+        let symbol = &self.syms[*target as usize];
+        let java = self.files[symbol.file as usize].java.as_ref()?;
+        let unbound = !java.is_static_method(&symbol.name, symbol.line, symbol.java_site)
+            && self.java_qualifier_path(source, &reference.receiver, 0).is_some_and(|path| {
+                reference.qualifier_type.as_deref() == Some(path.as_str())
+            });
+        if !java.accepts_arguments_at(
+            &symbol.name, symbol.line, symbol.java_callable_ordinal,
+            inputs.checked_sub(usize::from(unbound))?,
+        ) {
+            return None;
+        }
+        for index in 0..inputs {
+            let input = Self::java_functional_input(callback, index)?;
+            let (context, input) = if let JavaReceiver::Parameter(parameter) = input {
+                bindings.types.get(parameter)?.clone()
+            } else {
+                let value = self.java_substitute_result_slots(factory, input, &bindings.types, 0)?;
+                self.java_receiver_invocation_type(factory, &value)?
+            };
+            let (parameter_owner, parameter) = if unbound && index == 0 {
+                let classes = self.java_receiver_classes(source, &reference.receiver, 0);
+                let [class] = classes.as_slice() else {
+                    return None;
+                };
+                (source, self.syms[*class as usize].qual.as_str())
+            } else {
+                let (parameters, variadic) =
+                    java.invocation_signature_at(&symbol.name, symbol.line, symbol.java_callable_ordinal)?;
+                if variadic {
+                    return None;
+                }
+                (*target, parameters.get(index - usize::from(unbound))?.as_deref()?)
+            };
+            if self.java_invocation_conversion_at(
+                (context, &input, None), (parameter_owner, parameter, None), true, 0,
+            ) != Some(true) {
+                return None;
+            }
+        }
+        if let Some(result) = java.return_receiver(&symbol.name, symbol.line, symbol.java_site) {
+            if !matches!(result, JavaReceiver::Type(_)) {
+                if self.java_has_method_variable(*target, result) {
+                    return None;
+                }
+                let (owner, projected) =
+                    self.java_member_projection(source, &reference.receiver, *target, result, 0)?;
+                let (owner, ty) = self.java_receiver_invocation_type(owner, &projected)?;
+                return Some((owner, self.java_invocation_identity(owner, &ty, 0)?));
+            }
+        }
+        let ty = java.return_type(&symbol.name, symbol.line, symbol.java_site)?;
+        if ty == "void" {
+            return None;
+        }
+        let ty = Self::java_boxed_type(ty).unwrap_or(ty);
+        Some((*target, self.java_invocation_identity(*target, ty, 0)?))
     }
 
     /// Substitute class parameters only through that exact declaring receiver.

@@ -53,14 +53,16 @@ pub(super) enum InvocationArgument {
     Value(JavaReceiver),
     Lambda {
         arity: usize,
-        result: Option<LambdaResult>,
+        result: Option<FunctionalResult>,
     },
+    MethodReference(FunctionalResult),
 }
 
 #[derive(Clone, PartialEq, Eq)]
-pub(super) enum LambdaResult {
+pub(super) enum FunctionalResult {
     Parameter(usize),
     Typed(String),
+    MethodReference { name: String, line: i64 },
 }
 
 type InvocationArguments = Vec<Option<InvocationArgument>>;
@@ -1713,6 +1715,17 @@ fn invocation_argument_types(
             .named_children(&mut cursor)
             .filter(|argument| !argument.is_extra())
             .map(|argument| {
+                if argument.kind() == "method_reference" {
+                    let member = argument.child(argument.child_count().checked_sub(1)? as u32)?;
+                    if member.kind() == "identifier" {
+                        return Some(InvocationArgument::MethodReference(
+                            FunctionalResult::MethodReference {
+                                name: text(member, source).to_owned(),
+                                line: member.start_position().row as i64 + 1,
+                            },
+                        ));
+                    }
+                }
                 if argument.kind() == "lambda_expression" {
                     let parameters = argument.child_by_field_name("parameters")?;
                     let arity = if parameters.kind() == "identifier" {
@@ -1729,7 +1742,7 @@ fn invocation_argument_types(
                             let name = text(body, source);
                             if parameters.kind() == "identifier" {
                                 return (text(parameters, source) == name)
-                                    .then_some(LambdaResult::Parameter(0));
+                                    .then_some(FunctionalResult::Parameter(0));
                             }
                             let mut cursor = parameters.walk();
                             return parameters
@@ -1740,10 +1753,10 @@ fn invocation_argument_types(
                                         child.child_by_field_name("name").unwrap_or(child);
                                     text(identifier, source) == name
                                 })
-                                .map(LambdaResult::Parameter);
+                                .map(FunctionalResult::Parameter);
                         }
                         invocation_argument_type(body, owner, source, scopes, 0)
-                            .map(LambdaResult::Typed)
+                            .map(FunctionalResult::Typed)
                     });
                     return Some(InvocationArgument::Lambda { arity, result });
                 }
