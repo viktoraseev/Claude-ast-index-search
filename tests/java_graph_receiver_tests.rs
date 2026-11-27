@@ -548,6 +548,26 @@ class Probe {
 }
 
 #[test]
+fn enclosing_argument_types_bind_nested_generic_lambda_parameters() {
+    check_direct_callers(
+        r#"interface Matcher<T> { boolean matches(T value); }
+interface Batch<T> { T single(); }
+record Item(int leaf) {}
+interface Sink { void send(Batch<Item> batch); }
+class Probe {
+ static <T> T matching(Matcher<T> matcher) { return null; }
+ static <T> T verified(T value) { return value; }
+ void use(Sink sink) {
+  verified(sink).send(matching(batch -> batch.single().leaf() > 0));
+ }
+}
+"#,
+        "leaf",
+        &[("use", 8)],
+    );
+}
+
+#[test]
 fn bare_inherited_invocations_project_their_implicit_receiver_type() {
     check_direct_callers(
         r#"interface Action { void leaf(); }

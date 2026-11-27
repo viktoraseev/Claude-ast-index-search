@@ -208,6 +208,7 @@ pub(super) enum JavaReceiver {
         input: usize,
         inputs: usize,
         class_literals: Vec<Option<String>>,
+        enclosing_argument: Option<(Box<JavaReceiver>, usize)>,
         context: Option<Box<JavaReceiver>>,
         library_input: Option<Box<JavaReceiver>>,
     },
@@ -2002,6 +2003,51 @@ fn enclosing_this(node: Node<'_>, object: Node<'_>, source: &str) -> Option<Java
     None
 }
 
+fn enclosing_call_argument(
+    invocation: Node<'_>,
+    owner: Node<'_>,
+    source: &str,
+    scopes: &VariableScopes,
+    depth: usize,
+) -> Option<(Box<JavaReceiver>, usize)> {
+    if invocation.child_by_field_name("type_arguments").is_some() {
+        return None;
+    }
+    let mut argument = invocation;
+    let mut parent = argument.parent()?;
+    while parent.kind() == "parenthesized_expression" {
+        argument = parent;
+        parent = parent.parent()?;
+    }
+    if parent.kind() != "argument_list" {
+        return None;
+    }
+    let outer = parent
+        .parent()
+        .filter(|node| node.kind() == "method_invocation")?;
+    let name = outer.child_by_field_name("name")?;
+    let mut cursor = parent.walk();
+    let values: Vec<_> = parent
+        .named_children(&mut cursor)
+        .filter(|node| !node.is_extra())
+        .collect();
+    let index = values.iter().position(|value| value.id() == argument.id())?;
+    let receiver = outer.child_by_field_name("object").map(|node| {
+        Box::new(expression_receiver(node, owner, source, scopes, depth + 1))
+    });
+    Some((
+        Box::new(JavaReceiver::Invocation {
+            receiver,
+            name: text(name, source).to_owned(),
+            line: name.start_position().row as i64 + 1,
+            position: Some(name.start_byte()),
+            arguments: values.len(),
+            first_argument: None,
+        }),
+        index,
+    ))
+}
+
 fn expression_receiver(
     node: Node<'_>,
     owner: Node<'_>,
@@ -2179,6 +2225,7 @@ fn expression_receiver(
                                     input: index,
                                     inputs: bindings.len(),
                                     class_literals: class_literal_arguments(creation, source),
+                                    enclosing_argument: None,
                                     context: None,
                                     library_input: None,
                                 };
@@ -2210,6 +2257,9 @@ fn expression_receiver(
                                         input: index,
                                         inputs: bindings.len(),
                                         class_literals: class_literal_arguments(invocation, source),
+                                        enclosing_argument: enclosing_call_argument(
+                                            invocation, owner, source, scopes, depth + 1,
+                                        ),
                                         context: None,
                                         library_input: None,
                                     };
@@ -2328,6 +2378,9 @@ fn expression_receiver(
                                             class_literals: class_literal_arguments(
                                                 invocation, source,
                                             ),
+                                            enclosing_argument: enclosing_call_argument(
+                                                invocation, owner, source, scopes, depth + 1,
+                                            ),
                                             library_input: None,
                                             context: invocation
                                                 .parent()
@@ -2442,6 +2495,9 @@ fn expression_receiver(
                                             inputs: bindings.len(),
                                             class_literals: class_literal_arguments(
                                                 invocation, source,
+                                            ),
+                                            enclosing_argument: enclosing_call_argument(
+                                                invocation, owner, source, scopes, depth + 1,
                                             ),
                                             context: None,
                                             library_input: (values.len() == 1

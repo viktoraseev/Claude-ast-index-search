@@ -5134,6 +5134,60 @@ impl Builder {
         })
     }
 
+    fn java_enclosing_argument_type(
+        &self,
+        source: u32,
+        invocation: &JavaReceiver,
+        index: usize,
+        depth: usize,
+    ) -> Option<(u32, JavaReceiver)> {
+        let JavaReceiver::Invocation {
+            receiver,
+            name,
+            line,
+            arguments,
+            ..
+        } = invocation else {
+            return None;
+        };
+        let targets = self.java_invocation_targets(
+            source,
+            receiver.as_deref(),
+            name,
+            *line,
+            *arguments,
+            depth + 1,
+        );
+        let [target] = targets.as_slice() else {
+            return None;
+        };
+        let symbol = &self.syms[*target as usize];
+        let java = self.files[symbol.file as usize].java.as_ref()?;
+        let (formals, variadic) = java.invocation_signature_at(
+            &symbol.name,
+            symbol.line,
+            symbol.java_callable_ordinal,
+        )?;
+        if variadic || formals.len() != *arguments {
+            return None;
+        }
+        let formal = java.reference_parameter(&symbol.name, symbol.line, symbol.java_site, index)?;
+        if Self::java_type_variable_matches(formal, &|_| true) {
+            self.java_member_projection(
+                source,
+                receiver.as_deref().unwrap_or(&JavaReceiver::This),
+                *target,
+                formal,
+                depth + 1,
+            )
+        } else {
+            Some((
+                *target,
+                self.java_qualified_receiver(*target, formal, depth + 1),
+            ))
+        }
+    }
+
     fn java_value_receiver_uncached(
         &self,
         source: u32,
@@ -5364,6 +5418,7 @@ impl Builder {
                 input,
                 inputs,
                 class_literals,
+                enclosing_argument,
                 context,
                 library_input,
             } => {
@@ -5493,10 +5548,10 @@ impl Builder {
                 let symbol = &self.syms[*target as usize];
                 if let JavaReceiver::Parameter(parameter) = &result.1 {
                     let java = self.files[symbol.file as usize].java.as_ref()?;
-                    if java
+                    let method_parameter = java
                         .parameter_index(&symbol.name, symbol.line, symbol.java_site, parameter)
-                        .is_none()
-                    {
+                        .is_some();
+                    if !method_parameter {
                         if let Some(value) = receiver.as_deref().and_then(|receiver| {
                             self.java_member_projection(
                                 source,
@@ -5507,6 +5562,19 @@ impl Builder {
                             )
                         }) {
                             return Some(value);
+                        }
+                    }
+                    if method_parameter && *arguments == 1
+                        && java.return_parameter(&symbol.name, symbol.line, symbol.java_site)
+                            == Some(parameter.as_str())
+                        && java.type_bounds(&symbol.name, symbol.line, symbol.java_site, parameter).is_empty()
+                    {
+                        if let Some((invocation, index)) = enclosing_argument {
+                            if let Some(value) = self.java_enclosing_argument_type(
+                                source, invocation, *index, depth + 1,
+                            ) {
+                                return Some(value);
+                            }
                         }
                     }
                     let mut inferred = None;
