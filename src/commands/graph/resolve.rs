@@ -2533,6 +2533,40 @@ impl Builder {
         )
     }
 
+    // A zero-argument generic factory can leave its type arguments open
+    // while still declaring a reference result that cannot be unboxed.
+    fn java_argument_has_parameterized_factory_result(
+        &self,
+        source: u32,
+        argument: &InvocationArgument,
+    ) -> bool {
+        let InvocationArgument::Value(JavaReceiver::Invocation {
+            receiver,
+            name,
+            line,
+            arguments: 0,
+            ..
+        }) = argument
+        else {
+            return false;
+        };
+        let targets = self.java_invocation_targets(source, receiver.as_deref(), name, *line, 0, 0);
+        let [target] = targets.as_slice() else {
+            return false;
+        };
+        let symbol = &self.syms[*target as usize];
+        self.files[symbol.file as usize]
+            .java
+            .as_ref()
+            .and_then(|java| {
+                java.method_result_template(&symbol.name, symbol.line, symbol.java_site)
+            })
+            .is_some_and(|template| {
+                matches!(template, JavaReceiver::Parameterized { .. })
+                    && self.java_has_method_variable(*target, template)
+            })
+    }
+
     fn java_scalar_witnesses(&self, target: u32, variable: &str) -> Vec<usize> {
         let symbol = &self.syms[target as usize];
         let Some(java) = self.files[symbol.file as usize].java.as_ref() else {
@@ -3012,8 +3046,13 @@ impl Builder {
                             }
                             return (!uncertain).then_some(false);
                         }
-                        let (input_owner, input_type) =
-                            self.java_invocation_argument(source, input)?;
+                        let Some((input_owner, input_type)) =
+                            self.java_invocation_argument(source, input)
+                        else {
+                            return (Self::java_primitive(parameter)
+                                && self.java_argument_has_parameterized_factory_result(source, input))
+                            .then_some(false);
+                        };
                         let standalone = self.java_invocation_conversion_at(
                             (input_owner, &input_type, None),
                             (target, parameter, symbol.java_site),

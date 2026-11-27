@@ -548,6 +548,29 @@ class Probe {
 }
 
 #[test]
+fn empty_generic_factory_result_excludes_a_primitive_overload() {
+    check_direct_callers(
+        r#"class Option<T> { static <T> Option<T> empty() { return null; } }
+interface Value { void leaf(); }
+record Answer(Value value) {}
+record Other(String value) {}
+class Factory {
+ Answer build(Option<Integer> input) { return null; }
+ Other build(boolean input) { return null; }
+}
+class Probe {
+ void use(Factory factory) {
+  var result = factory.build(Option.empty());
+  result.value().leaf();
+ }
+}
+"#,
+        "leaf",
+        &[("use", 10)],
+    );
+}
+
+#[test]
 fn enclosing_argument_types_bind_nested_generic_lambda_parameters() {
     check_direct_callers(
         r#"interface Matcher<T> { boolean matches(T value); }
