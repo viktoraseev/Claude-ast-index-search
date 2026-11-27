@@ -1,7 +1,7 @@
 //! Conservative syntax evidence for Java graph resolution, not type inference.
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 
 use anyhow::Result;
 use tree_sitter::{Language, Node};
@@ -55,6 +55,7 @@ pub(super) enum InvocationArgument {
 }
 
 type InvocationArguments = Vec<Option<InvocationArgument>>;
+type SharedInvocationArguments = Arc<[Option<InvocationArgument>]>;
 type InvocationSignature = (Vec<Option<String>>, bool);
 /// Owner name, declaration line and byte site, followed by call line and name.
 type CallKey = (String, i64, usize, i64, String);
@@ -118,7 +119,7 @@ pub(super) struct JavaSource {
     constructor_declarations: HashSet<(String, i64, usize)>,
     canonical_types: HashMap<usize, Vec<String>>,
     creation_types: HashMap<CallKey, Vec<Option<String>>>,
-    invocation_types: HashMap<CallKey, Option<InvocationArguments>>,
+    invocation_types: HashMap<CallKey, Option<SharedInvocationArguments>>,
     invocation_witnesses: HashMap<CallKey, Option<Vec<String>>>,
     invocation_parameters: HashMap<(String, i64), Vec<Option<String>>>,
     /// Declaration order distinguishes overloads with the same name and line.
@@ -224,6 +225,7 @@ pub(super) struct ExpressionCall {
     pub receiver_site: Option<ReceiverTypeSite>,
     /// A method reference has no invocation argument list.
     pub arguments: Option<usize>,
+    pub argument_types: Option<SharedInvocationArguments>,
     pub reference_context: Option<JavaReceiver>,
     /// A syntax candidate; qualified names must still resolve as types, not fields.
     pub qualifier_type: Option<String>,
@@ -4545,7 +4547,7 @@ impl JavaSource {
                         );
                         result.invocation_types.insert(
                             key.clone(),
-                            invocation_argument_types(node, owner, source, &scopes),
+                            invocation_argument_types(node, owner, source, &scopes).map(Arc::from),
                         );
                         result.constructors.insert(
                             key,
@@ -4650,6 +4652,7 @@ impl JavaSource {
                         if !variants.contains(&variant) {
                             variants.push(variant);
                         }
+                        let argument_types = argument_types.map(Arc::from);
                         let call = Some(call);
                         result
                             .invocation_types
@@ -4701,6 +4704,8 @@ impl JavaSource {
             } else {
                 node.child_by_field_name("object")
             };
+            let argument_types =
+                invocation_argument_types(node, owner, source, &scopes).map(Arc::from);
             if let Some(object) = object {
                 let call = Some(ExpressionCall {
                     owner_site: owner_name.start_byte(),
@@ -4711,6 +4716,7 @@ impl JavaSource {
                     } else {
                         argument_count(node)
                     },
+                    argument_types: argument_types.clone(),
                     reference_context: reference
                         .then(|| method_reference_context(node, owner, source, &scopes))
                         .flatten(),
@@ -4737,7 +4743,6 @@ impl JavaSource {
             if reference {
                 return WalkControl::Continue;
             }
-            let argument_types = invocation_argument_types(node, owner, source, &scopes);
             let witnesses = node.child_by_field_name("type_arguments").map_or_else(
                 || Some(Vec::new()),
                 |arguments| {

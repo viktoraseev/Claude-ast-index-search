@@ -6450,6 +6450,7 @@ impl Builder {
                     .filter(|classes| !classes.is_empty())
                     .unwrap_or_else(|| self.java_receiver_classes(source, &call.receiver, 0))
             };
+            let arguments = call.argument_types.as_deref();
             let mut targets = self.java_receiver_members_matching(
                 source,
                 &classes,
@@ -6476,11 +6477,17 @@ impl Builder {
                             return false;
                         }
                     }
-                    self.java_invocation_compatible(source, target, name, line)
+                    arguments.is_none_or(|arguments| {
+                        (0..3).any(|phase| {
+                            self.java_invocation_applicability(
+                                source, target, name, line, arguments, phase,
+                            ) != Some(false)
+                        })
+                    })
                 },
             );
-            if call.arguments.is_some() {
-                self.java_narrow_invocation_targets(source, name, line, &mut targets);
+            if let Some(arguments) = arguments {
+                self.java_narrow_targets_for_arguments(source, name, line, &mut targets, arguments);
             }
             if let Some(context) = &call.reference_context {
                 if let Some(inputs) = self
@@ -6567,10 +6574,9 @@ impl Builder {
                 }
             }
             targets.sort_unstable();
-            // Keep conservative overload metadata when line-only argument
-            // rows collide. Separate zero-arity calls or method references
-            // with one target each establish real edges when names coincide.
-            exact_sites &= matches!(call.arguments, Some(0) | None) && targets.len() <= 1;
+            // Each variant carries its own arguments. Only merge call sites
+            // whose individual receiver and overload resolution is unique.
+            exact_sites &= (call.arguments.is_none() || arguments.is_some()) && targets.len() <= 1;
             distinct_sites.extend(targets.iter().copied());
             // An unindexed library call cannot erase a separate resolved call.
             if targets.is_empty() {

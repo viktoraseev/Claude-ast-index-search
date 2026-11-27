@@ -1462,6 +1462,48 @@ fn nested_future_optional_and_map_entry_results_keep_element_types() {
 }
 
 #[test]
+fn same_line_calls_bind_each_receivers_own_overload_arguments() {
+    let artifacts = Path::new(env!("CARGO_MANIFEST_DIR")).join(".artifacts/tests");
+    fs::create_dir_all(&artifacts).unwrap();
+    let project = tempfile::tempdir_in(&artifacts).unwrap();
+    let cache = tempfile::tempdir_in(&artifacts).unwrap();
+    fs::create_dir(project.path().join(".git")).unwrap();
+    fs::write(
+        project.path().join("Probe.java"),
+        r#"class Left {
+ int leaf(String value) { return 1; }
+ int leaf(int value) { return 2; }
+}
+class Right {
+ int leaf(String value) { return 3; }
+ int leaf(int value) { return 4; }
+}
+class Probe {
+ int use(Left left, Right right) { return left.leaf("text") + right.leaf(7); }
+}
+"#,
+    )
+    .unwrap();
+    run(project.path(), cache.path(), &["rebuild", "--force"]);
+    run(project.path(), cache.path(), &["graph", "build"]);
+    let output = run(
+        project.path(),
+        cache.path(),
+        &["--format", "json", "graph", "dependencies", "use"],
+    );
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let mut lines: Vec<_> = report["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|item| item["other"]["name"] == "leaf")
+        .map(|item| item["other"]["line"].as_u64().unwrap())
+        .collect();
+    lines.sort_unstable();
+    assert_eq!(lines, vec![2, 7]);
+}
+
+#[test]
 fn same_line_chains_can_bind_when_every_expression_has_the_same_target() {
     check_direct_callers(
         "class Item {\n int leaf() { return 1; }\n}\nclass Box {\n Item first() { return null; }\n Item second() { return null; }\n}\nclass Probe {\n int use(Box box) { return box.first().leaf() + box.second().leaf(); }\n}\n",
