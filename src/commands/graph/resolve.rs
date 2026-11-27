@@ -6684,6 +6684,17 @@ impl Builder {
                 return None;
             }
             let parent = JavaReceiver::Type(site.path.clone());
+            if self.java_is_factory(*class, &parent, "java::util::function::Function")
+                && inputs == 1
+                && !members.clone().any(|member| {
+                    let symbol = &self.syms[member as usize];
+                    !java.is_static_method(&symbol.name, symbol.line, symbol.java_site)
+                        && (symbol.name == "apply" || java.bodyless_method(symbol.java_site))
+                })
+            {
+                let parameter = Self::java_functional_input(template, input)?;
+                return self.java_member_projection(source, callback, *class, parameter, depth + 1);
+            }
             let (method, result, arity) =
                 if self.java_is_factory(*class, &parent, "java::util::function::Predicate") {
                     ("test", "boolean", 1)

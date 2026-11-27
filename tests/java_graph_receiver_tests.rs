@@ -335,6 +335,25 @@ class Probe {
 }
 
 #[test]
+fn source_callback_inherits_the_input_of_a_jdk_function() {
+    check_direct_callers(
+        r#"interface Function<Out, In> extends java.util.function.Function<In, Out> {
+ default boolean ready() { return true; }
+}
+class Choice<T> {
+ <R> Choice<R> map(Function<R, ? super T> mapper) { return null; }
+}
+record Entry(int leaf) {}
+class Probe {
+ void use(Choice<Entry> choices) { choices.map(item -> item.leaf()); }
+}
+"#,
+        "leaf",
+        &[("use", 9)],
+    );
+}
+
+#[test]
 fn source_callback_infers_the_second_input_of_a_biconsumer_bridge() {
     check_direct_callers(
         r#"import java.util.function.BiConsumer;
