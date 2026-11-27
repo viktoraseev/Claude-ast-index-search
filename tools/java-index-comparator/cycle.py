@@ -128,6 +128,9 @@ def scan(arguments: argparse.Namespace) -> dict:
         command.extend(['--mcp-idea-model', model])
     for dependency in getattr(arguments, 'java_dependency_root', ()):
         command.extend(['--java-dependency-root', str(dependency)])
+    for option in ('oracle_evidence', 'text_evidence'):
+        if archive := getattr(arguments, option, None):
+            command.extend(['--' + option.replace('_', '-'), str(archive)])
     if arguments.case_limit is not None:
         command.extend(["--case-limit", str(arguments.case_limit)])
     return command_summary(command, Path(arguments.output_dir) / "logs", "audit")
@@ -438,6 +441,8 @@ def run(arguments: argparse.Namespace) -> int:
                             text_mode=getattr(arguments, 'text_mode', 'batch'),
                             mcp_idea_model=getattr(arguments, 'mcp_idea_model', None),
                             java_dependency_root=dependencies,
+                            oracle_evidence=getattr(arguments, 'oracle_evidence', None),
+                            text_evidence=getattr(arguments, 'text_evidence', None),
                         )
                         summary = scan(scan_arguments)
                         print(canonical_json({**{key: summary[key] for key in ("counts", "remaining_checks", "unimplemented_features", "complete")},
@@ -591,6 +596,8 @@ def main() -> int:
     pr_policy.add_argument('--create-pr', dest='defer_pr', action='store_false', default=None,
                            help='Create the PR after a complete audit, overriding a persisted deferral')
     parser.add_argument("--seed-evidence", type=Path)
+    parser.add_argument('--oracle-evidence', type=Path, help='Reuse verified Index MCP replies in each full audit')
+    parser.add_argument('--text-evidence', type=Path, help='Reuse hash-verified text snapshots in each full audit')
     parser.add_argument('--equivalence-reference', type=Path,
                         help='Preserve prior full-audit case IDs/feature coverage/text truth; persists across resumes')
     parser.add_argument("--resume-batch", type=Path,
@@ -604,6 +611,8 @@ def main() -> int:
     arguments = parser.parse_args()
     if arguments.max_rounds is not None and arguments.max_rounds < 1:
         parser.error("max-rounds must be positive")
+    if arguments.text_evidence and arguments.text_mode != 'batch':
+        parser.error('--text-evidence requires batch text mode')
     try:
         return run(arguments)
     except (ToolError, OSError, ValueError, sqlite3.Error, subprocess.SubprocessError) as error:

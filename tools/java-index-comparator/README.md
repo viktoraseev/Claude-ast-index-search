@@ -145,10 +145,12 @@ MCP configuration is discovered through Codex MCP. An explicit MCP URL is
 available when the server is running but is absent from that configuration.
 Every target must be open in Index MCP Server.
 
-A fresh `audit.py` run can use `--oracle-evidence /path/to/evidence.sqlite`
+A fresh `audit.py` run or a `cycle.py` round can use `--oracle-evidence /path/to/evidence.sqlite`
 to replay complete responses for identical requests from the same source,
 IntelliJ model and Index MCP server snapshot. Native checks run again.
 Requests absent from the archive and cursor-bearing replies use the live server.
+Both commands accept `--text-evidence` to reuse hash-verified text snapshots in
+batch mode. Pass both archive options again when resuming `cycle.py`.
 
 Legacy collect.py, compare.py and case_fixture.py remain available locally.
 They are not the live repair process; the legacy fixture validates stored

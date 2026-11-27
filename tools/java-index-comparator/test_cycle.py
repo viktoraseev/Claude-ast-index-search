@@ -199,6 +199,8 @@ class CycleTests(unittest.TestCase):
                 pr_repo="owner/repository",
                 defer_pr=defer_pr,
                 java_dependency_root=[root / "dependency-a", root / "dependency-b"],
+                oracle_evidence=root / 'oracle.sqlite',
+                text_evidence=root / 'text.sqlite',
             )
             status = {"head": "before", "dirty": no_progress_once, "failed": False,
                       "agent_calls": 0, "edits": 0}
@@ -294,6 +296,8 @@ class CycleTests(unittest.TestCase):
             self.assertTrue(all(call.args[0].case_limit is None for call in scan.call_args_list))
             for call in scan.call_args_list:
                 self.assertEqual(call.args[0].java_dependency_root, arguments.java_dependency_root)
+                self.assertEqual(call.args[0].oracle_evidence, arguments.oracle_evidence)
+                self.assertEqual(call.args[0].text_evidence, arguments.text_evidence)
             self.assertIn(("git", "add", "--", "src/fix.rs"), commands)
             self.assertIn(("git", "push", "origin", "feature"), commands)
             self.assertEqual(sum(command[:4] == ("cargo", "test", "--release", "--workspace") for command in commands),
