@@ -353,6 +353,24 @@ class Probe {
 }
 
 #[test]
+fn unqualified_constants_resolve_inside_default_interface_methods() {
+    check_direct_callers(
+        r#"class Queries {
+ static class Query {
+  int leaf(int value) { return value; }
+ }
+}
+interface Probe {
+ Queries.Query LOOKUP = new Queries.Query();
+ default int use(int value) { return LOOKUP.leaf(value); }
+}
+"#,
+        "leaf",
+        &[("use", 8)],
+    );
+}
+
+#[test]
 fn interface_constants_keep_the_receiver_type_for_inherited_default_methods() {
     check_direct_callers(
         r#"interface Loader<T> {

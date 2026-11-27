@@ -506,7 +506,10 @@ fn variable_scopes(
                 }
             }
         }
-        let field = declaration.kind() == "field_declaration";
+        let field = matches!(
+            declaration.kind(),
+            "field_declaration" | "constant_declaration"
+        );
         if !field && declaration.kind() != "local_variable_declaration" {
             return WalkControl::Continue;
         }
