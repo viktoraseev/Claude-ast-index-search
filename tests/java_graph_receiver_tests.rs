@@ -548,6 +548,70 @@ class Probe {
 }
 
 #[test]
+fn generic_projection_keeps_nested_type_identity_across_packages() {
+    check_direct_callers_in_files(
+        r#"package app;
+import model.Root;
+class Probe {
+ int use(Root root) { return root.config().rules().find(rule -> true).orElseThrow().leaf(); }
+}
+"#,
+        "leaf",
+        &[("use", 4)],
+        &[
+            (
+                "library/Containers.java",
+                r#"package library;
+import java.util.function.Predicate;
+public class Containers {
+ public interface Option<T> { T orElseThrow(); }
+ public interface Search<T> { Option<T> find(Predicate<? super T> predicate); }
+ public interface View<T> extends Search<T> {}
+}
+"#,
+            ),
+            (
+                "model/Root.java",
+                r#"package model;
+import library.Containers.View;
+public record Root(Config config) {
+ public record Config(View<Rule<?, ?>> rules) {}
+ public interface Rule<A, B> { int leaf(); }
+}
+"#,
+            ),
+        ],
+    );
+}
+
+#[test]
+fn identical_generic_inheritance_paths_preserve_chained_return_types() {
+    check_direct_callers(
+        r#"import java.util.function.Predicate;
+import java.util.function.Supplier;
+interface Action { int leaf(int start, int end); }
+interface Rule extends Action { String key(); }
+interface Option<T> { <E extends Throwable> T orElseThrow(Supplier<? extends E> factory) throws E; }
+interface Search<T> { Option<T> find(Predicate<? super T> predicate); }
+interface Left<T> extends Search<T> {}
+interface Right<T> extends Search<T> {}
+interface View<T> extends Left<T>, Right<T> {}
+record Config(View<Rule> rules) {}
+record Root(Config config) {}
+class Probe {
+ int use(Root root, String key, int start, int end) {
+  var rule = root.config().rules().find(candidate -> candidate.key().equals(key))
+   .orElseThrow(() -> new IllegalArgumentException(key));
+  return rule.leaf(start, end);
+ }
+}
+"#,
+        "leaf",
+        &[("use", 13)],
+    );
+}
+
+#[test]
 fn same_return_overloads_preserve_a_chained_generic_receiver() {
     check_direct_callers(
         r#"interface Stubber { <T> T when(T mock); }

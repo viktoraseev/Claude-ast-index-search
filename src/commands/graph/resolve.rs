@@ -6328,7 +6328,7 @@ impl Builder {
             {
                 if found
                     .as_ref()
-                    .is_some_and(|previous| previous != &candidate)
+                    .is_some_and(|previous| !Self::java_same_projection(previous, &candidate))
                 {
                     visiting.remove(&class);
                     return None;
@@ -6338,6 +6338,27 @@ impl Builder {
         }
         visiting.remove(&class);
         found
+    }
+
+    fn java_same_projection(
+        left: &(u32, JavaReceiver),
+        right: &(u32, JavaReceiver),
+    ) -> bool {
+        // Bound declarations and arguments retain their identities across lexical scopes.
+        left == right || left.1 == right.1 && Self::java_projection_is_bound(&left.1)
+    }
+
+    fn java_projection_is_bound(value: &JavaReceiver) -> bool {
+        match value {
+            JavaReceiver::BoundType { arguments, .. } => arguments
+                .as_deref()
+                .unwrap_or_default()
+                .iter()
+                .flatten()
+                .all(Self::java_projection_is_bound),
+            JavaReceiver::ArrayOf(element) => Self::java_projection_is_bound(element),
+            _ => false,
+        }
     }
 
     fn java_type_parameter_receiver(
@@ -6507,17 +6528,28 @@ impl Builder {
                     receiver.clone()
                 }
             }
-            JavaReceiver::Parameterized { path, arguments } => JavaReceiver::Parameterized {
-                path: path.clone(),
-                arguments: arguments
+            JavaReceiver::Parameterized { path, arguments } => {
+                let arguments = arguments
                     .iter()
                     .map(|argument| {
                         argument.as_ref().map(|argument| {
                             self.java_qualified_receiver(source, argument, depth + 1)
                         })
                     })
-                    .collect(),
-            },
+                    .collect();
+                let classes = self.resolve_java_type(source, self.namespace_of(source), path, None);
+                if let [class] = classes.as_slice() {
+                    JavaReceiver::BoundType {
+                        class: *class,
+                        arguments: Some(arguments),
+                    }
+                } else {
+                    JavaReceiver::Parameterized {
+                        path: path.clone(),
+                        arguments,
+                    }
+                }
+            }
             _ => receiver.clone(),
         }
     }
