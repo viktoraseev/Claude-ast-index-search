@@ -933,11 +933,16 @@ def constructor_super_owners(fixture, check, known, types):
     before = len(known)
     probes = 0
     unresolved = False
+    constructors = [constructor for _, declarations in types.values() for constructor in declarations]
     for (path,) in paths:
         entries = fixture.structure(path)
         parents = {}
         for call in entries:
             if call.get('name') != 'super' or not constructor_usage(call, name):
+                continue
+            arguments = 0 if call.get('implicit') else call.get('arguments')
+            if not any(accepts_source_arity(constructor, {'arguments': arguments})
+                       for constructor in constructors):
                 continue
             parent = call.get('parent_line'), call.get('parent_column')
             if not all(type(value) is int and value > 0 for value in parent):
@@ -979,7 +984,9 @@ def constructor_super_owners(fixture, check, known, types):
                                        if exact and source.is_relative_to(fixture.root) else None)
             target = parents[parent]
             if target in types:
-                arguments = 0 if call.get('implicit') else call.get('arguments')
+                if not any(accepts_source_arity(constructor, {'arguments': arguments})
+                           for constructor in types[target][1]):
+                    continue
                 if type(arguments) is int:
                     record_constructor_proof(
                         fixture, check, owner, target=[*target, 'CLASS'], syntax='super_constructor',

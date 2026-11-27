@@ -141,6 +141,39 @@ class Child extends Item {
             "SELECT name,line FROM call_hierarchy_usage_anchors WHERE path='Child.java' "
             "AND name='Item' ORDER BY line")], [('Item', 2), ('Item', 3)])
 
+    def test_unrelated_super_call_with_incompatible_arity_needs_no_definition(self):
+        (self.root / 'Probe.java').write_text('package fixture;\nclass Item {\n Item(int value) {}\n}\n')
+        (self.root / 'Child.java').write_text(
+            'package fixture;\nimport external.Item;\nclass Child extends Item { Child() {} }\n')
+        external = self.directory / 'Item.java'
+        external.write_text('package external;\npublic class Item { public Item() {} }\n')
+        subprocess.run(['javac', '-d', str(self.directory / 'compiled'), str(external),
+                        str(self.root / 'Probe.java'), str(self.root / 'Child.java')],
+                       check=True, capture_output=True, timeout=30)
+        self.fixture.cli('rebuild', '--force')
+        self.plan()
+
+        def response(tool, request):
+            if tool == 'ide_call_hierarchy':
+                return {'element': {'file': 'Probe.java', 'line': 3}, 'calls': []}
+            if tool == 'ide_find_references':
+                return {'resolvedSymbol': {'kind': 'constructor', 'name': 'Item',
+                                          'file': 'Probe.java', 'line': 3},
+                        'usages': [], 'totalIsExact': True, 'hasMore': False}
+            self.assertEqual(tool, 'ide_find_definition')
+            self.assertNotIn('file', request)
+            if request['symbol'] == 'fixture.Item':
+                return {'file': 'Probe.java', 'line': 2, 'symbolName': 'Item'}
+            if request['symbol'] == 'fixture.Child':
+                return {'file': 'Child.java', 'line': 3, 'symbolName': 'Child'}
+            self.assertEqual(request['symbol'], 'external.Item')
+            return {'file': str(external), 'line': 2, 'symbolName': 'Item'}
+
+        self.oracle.call.side_effect = response
+        result = self.check_name('Item')
+        self.assertEqual(result['verdict'], 'pass', result['error'])
+        self.assertEqual(json.loads(result['expected_json'])['items'], [])
+
     def test_qualified_generic_parent_and_enclosing_instance_keep_super_alias(self):
         source = self.root / 'Probe.java'
         source.write_text('''class Outer<T> {
