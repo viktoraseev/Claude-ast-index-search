@@ -185,6 +185,11 @@ pub(super) enum JavaReceiver {
         elements: Vec<JavaReceiver>,
         invocation: Box<JavaReceiver>,
     },
+    FunctionalInput {
+        interface: Box<JavaReceiver>,
+        index: usize,
+        arity: usize,
+    },
     Callback {
         receiver: Option<Box<JavaReceiver>>,
         name: String,
@@ -2005,6 +2010,42 @@ fn expression_receiver(
                             .unwrap_or_else(|| typed(type_name(ty, source)));
                     }
                     let mut parent = scope.parent();
+                    let mut expression = scope;
+                    while let Some(parens) =
+                        parent.filter(|node| node.kind() == "parenthesized_expression")
+                    {
+                        expression = parens;
+                        parent = parens.parent();
+                    }
+                    if let Some(statement) = parent.filter(|node| {
+                        node.kind() == "return_statement"
+                            && node
+                                .named_children(&mut node.walk())
+                                .find(|child| !child.is_extra())
+                                == Some(expression)
+                    }) {
+                        let mut enclosing = statement.parent();
+                        while let Some(node) = enclosing {
+                            if node.id() == owner.id() {
+                                if let Some(ty) = owner.child_by_field_name("type") {
+                                    let interface = generic_receiver_with_ground_target(
+                                        ty, owner, source, 0, true, true,
+                                    )
+                                    .unwrap_or_else(|| typed(type_name(ty, source)));
+                                    return JavaReceiver::FunctionalInput {
+                                        interface: Box::new(interface),
+                                        index,
+                                        arity: bindings.len(),
+                                    };
+                                }
+                                break;
+                            }
+                            if matches!(node.kind(), "lambda_expression" | "class_body") {
+                                break;
+                            }
+                            enclosing = node.parent();
+                        }
+                    }
                     while let Some(node) = parent {
                         if node.kind() != "argument_list" {
                             break;

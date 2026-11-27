@@ -4091,6 +4091,7 @@ impl Builder {
             JavaReceiver::Unknown
             | JavaReceiver::Identity
             | JavaReceiver::Parameter(_)
+            | JavaReceiver::FunctionalInput { .. }
             | JavaReceiver::Callback { .. }
             | JavaReceiver::CapturedField { .. }
             | JavaReceiver::LexicalName { .. }
@@ -5069,6 +5070,20 @@ impl Builder {
                     },
                 ))
             }
+            JavaReceiver::FunctionalInput {
+                interface,
+                index,
+                arity,
+            } => match self.java_functional_arity(source, interface) {
+                Some(inputs) if inputs == *arity => Some((
+                    source,
+                    Self::java_functional_input(interface, *index)?.clone(),
+                )),
+                Some(_) => None,
+                None => {
+                    self.java_source_callback_input(source, interface, *index, *arity, depth + 1)
+                }
+            },
             JavaReceiver::Callback {
                 receiver,
                 name,

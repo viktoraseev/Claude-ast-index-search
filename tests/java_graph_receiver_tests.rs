@@ -335,6 +335,24 @@ class Probe {
 }
 
 #[test]
+fn returned_lambdas_bind_parameters_from_the_declared_functional_interface() {
+    check_direct_callers(
+        r#"interface Query {
+ int evaluate(Item input);
+}
+record Item(int leaf) {}
+class Probe {
+ Query build() {
+  return /* callback */ (input -> input.leaf());
+ }
+}
+"#,
+        "leaf",
+        &[("build", 6)],
+    );
+}
+
+#[test]
 fn interface_constants_keep_the_receiver_type_for_inherited_default_methods() {
     check_direct_callers(
         r#"interface Loader<T> {
