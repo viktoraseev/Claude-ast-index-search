@@ -594,6 +594,7 @@ class Fixture:
         self._text_snapshot = None
         self.symbol_initials = symbol_initials
         self._symbol_prefetch_ready = False
+        self._reference_counts_ready = False
         self._lifecycle_results = None
         self._lifecycle_error = None
         self._root_results = None
@@ -1533,15 +1534,27 @@ class Fixture:
 
     def search_aggregation_check(self, check: sqlite3.Row):
         query = check['subject']
-        source = connect(self.database, read_only=True)
-        try:
-            counts = Counter()
-            for row in source.execute('SELECT name FROM refs'):
-                if row[0].lower().startswith(query.lower()):
-                    counts[row[0]] += 1
-        finally:
-            source.close()
-        expected = sorted(counts.items(), key=lambda item: (-item[1], item[0]))
+        if not self._reference_counts_ready:
+            with closing(connect(self.database, read_only=True)) as source, self.state:
+                self.state.execute('DROP TABLE IF EXISTS temp.audit_reference_counts')
+                self.state.execute('''CREATE TEMP TABLE audit_reference_counts(
+                    normalized BLOB NOT NULL, name TEXT NOT NULL, frequency INTEGER NOT NULL,
+                    PRIMARY KEY(normalized, name)
+                ) WITHOUT ROWID''')
+                rows = source.execute('SELECT name,count(*) FROM refs GROUP BY name')
+                self.state.executemany(
+                    'INSERT OR REPLACE INTO audit_reference_counts VALUES (?,?,?)',
+                    ((name.lower().encode('utf-8'), name, frequency) for name, frequency in rows),
+                )
+            self._reference_counts_ready = True
+        # UTF-8 never uses 0xff, so both ends of the byte range implement the
+        # same prefix predicate as Python's lower().startswith(), including Unicode.
+        prefix = query.lower().encode('utf-8')
+        expected = [tuple(row) for row in self.state.execute('''
+            SELECT name,frequency FROM audit_reference_counts
+            WHERE normalized >= ? AND normalized < ?
+            ORDER BY frequency DESC,name
+        ''', (prefix, prefix + b'\xff'))]
         actual = self.cli('search', query, '--limit', '1000000')
         items = complete_items(actual, 'references')
         actual_keys = {(index, item['name'], item['usage_count']) for index, item in enumerate(items)}
