@@ -31,7 +31,7 @@ use crate::db::{self, SymbolEdgeRow};
 const MAX_ANCESTOR_DEPTH: usize = 8;
 
 type JavaValueCache = HashMap<(u32, JavaReceiver, usize), Option<(u32, JavaReceiver)>>;
-type JavaInvocationSites = HashSet<(u32, i64, String)>;
+type JavaInvocationSites = HashSet<(u32, i64, Option<usize>, String)>;
 
 struct JavaResultBindings {
     types: HashMap<String, String>,
@@ -4958,6 +4958,7 @@ impl Builder {
                         receiver: Some(receiver.clone()),
                         name: name.clone(),
                         line: *line,
+                        position: None,
                         arguments: 1,
                         first_argument: Some(input.clone()),
                     };
@@ -4984,6 +4985,7 @@ impl Builder {
                         receiver: Some(Box::new(JavaReceiver::Type(qualifier.to_owned()))),
                         name: name.clone(),
                         line: *line,
+                        position: None,
                         arguments: 1,
                         first_argument: Some(input.clone()),
                     }
@@ -4996,6 +4998,7 @@ impl Builder {
                         receiver: Some(input.clone()),
                         name: name.clone(),
                         line: *line,
+                        position: None,
                         arguments: 0,
                         first_argument: None,
                     }
@@ -5393,6 +5396,7 @@ impl Builder {
                 receiver,
                 name,
                 line,
+                position,
                 arguments,
                 first_argument,
             } => {
@@ -5639,12 +5643,25 @@ impl Builder {
                         // Inferring an argument can project a receiver through
                         // this same invocation. Leave its nested result
                         // ambiguous until the outer applicability check ends.
-                        let site = (source, *line, name.clone());
+                        let site = (source, *line, *position, name.clone());
                         if JAVA_ACTIVE_INVOCATIONS
                             .with(|active| active.borrow_mut().insert(site.clone()))
                         {
-                            let compatible = |target| {
-                                self.java_invocation_compatible(source, target, name, *line)
+                            let inputs = position.and_then(|position| {
+                                self.files[self.syms[source as usize].file as usize]
+                                    .java
+                                    .as_ref()?
+                                    .invocation_arguments_at(position)
+                            });
+                            let compatible = |target| match inputs {
+                                Some(inputs) => (0..3).any(|phase| {
+                                    self.java_invocation_applicability(
+                                        source, target, name, *line, inputs, phase,
+                                    ) != Some(false)
+                                }),
+                                None => {
+                                    self.java_invocation_compatible(source, target, name, *line)
+                                }
                             };
                             targets.retain(|&target| compatible(target));
                             if targets.is_empty() {
@@ -5656,7 +5673,22 @@ impl Builder {
                                     compatible,
                                 );
                             }
-                            self.java_narrow_invocation_targets(source, name, *line, &mut targets);
+                            if let Some(inputs) = inputs {
+                                self.java_narrow_targets_for_arguments(
+                                    source,
+                                    name,
+                                    *line,
+                                    &mut targets,
+                                    inputs,
+                                );
+                            } else {
+                                self.java_narrow_invocation_targets(
+                                    source,
+                                    name,
+                                    *line,
+                                    &mut targets,
+                                );
+                            }
                             JAVA_ACTIVE_INVOCATIONS
                                 .with(|active| active.borrow_mut().remove(&site));
                         }
@@ -5676,6 +5708,7 @@ impl Builder {
                             receiver: Some(Box::new(JavaReceiver::This)),
                             name: name.clone(),
                             line: *line,
+                            position: *position,
                             arguments: *arguments,
                             first_argument: first_argument.clone(),
                         };

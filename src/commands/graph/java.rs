@@ -120,6 +120,7 @@ pub(super) struct JavaSource {
     canonical_types: HashMap<usize, Vec<String>>,
     creation_types: HashMap<CallKey, Vec<Option<String>>>,
     invocation_types: HashMap<CallKey, Option<SharedInvocationArguments>>,
+    invocation_sites: HashMap<usize, SharedInvocationArguments>,
     invocation_witnesses: HashMap<CallKey, Option<Vec<String>>>,
     invocation_parameters: HashMap<(String, i64), Vec<Option<String>>>,
     /// Declaration order distinguishes overloads with the same name and line.
@@ -165,6 +166,7 @@ pub(super) enum JavaReceiver {
         receiver: Option<Box<JavaReceiver>>,
         name: String,
         line: i64,
+        position: Option<usize>,
         arguments: usize,
         first_argument: Option<Box<JavaReceiver>>,
     },
@@ -2542,6 +2544,7 @@ fn expression_receiver(
                             receiver: Some(Box::new(qualifier.clone())),
                             name: "of".to_owned(),
                             line: name.start_position().row as i64 + 1,
+                            position: Some(name.start_byte()),
                             arguments,
                             first_argument: elements.first().cloned().map(Box::new),
                         };
@@ -2625,6 +2628,7 @@ fn expression_receiver(
                 }),
                 name: text(name, source).to_owned(),
                 line: name.start_position().row as i64 + 1,
+                position: Some(name.start_byte()),
                 arguments,
                 first_argument: node.child_by_field_name("arguments").and_then(|arguments| {
                     let mut cursor = arguments.walk();
@@ -4706,6 +4710,11 @@ impl JavaSource {
             };
             let argument_types =
                 invocation_argument_types(node, owner, source, &scopes).map(Arc::from);
+            if let Some(types) = &argument_types {
+                result
+                    .invocation_sites
+                    .insert(name.start_byte(), Arc::clone(types));
+            }
             if let Some(object) = object {
                 let call = Some(ExpressionCall {
                     owner_site: owner_name.start_byte(),
@@ -5463,6 +5472,13 @@ impl JavaSource {
         self.invocation_types
             .get(&self.call_key(owner, owner_line, owner_site, line, name)?)?
             .as_deref()
+    }
+
+    pub fn invocation_arguments_at(
+        &self,
+        position: usize,
+    ) -> Option<&[Option<InvocationArgument>]> {
+        self.invocation_sites.get(&position).map(Arc::as_ref)
     }
 
     pub fn invocation_witnesses(

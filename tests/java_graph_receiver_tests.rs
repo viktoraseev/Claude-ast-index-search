@@ -1462,6 +1462,24 @@ fn nested_future_optional_and_map_entry_results_keep_element_types() {
 }
 
 #[test]
+fn nested_same_line_calls_keep_the_results_of_each_overload() {
+    let source = r#"class Open { int open() { return 1; } }
+class Close { int close() { return 2; } }
+record Left(Open payload) {}
+record Right(Close payload) {}
+class Table {
+ Left get(String name, int index) { return null; }
+ Right get(int key, int index) { return null; }
+}
+class Probe {
+ int use(Table table) { return table.get("text", 0).payload().open() + table.get(7, 0).payload().close(); }
+}
+"#;
+    check_direct_callers(source, "open", &[("use", 10)]);
+    check_direct_callers(source, "close", &[("use", 10)]);
+}
+
+#[test]
 fn same_line_calls_bind_each_receivers_own_overload_arguments() {
     let artifacts = Path::new(env!("CARGO_MANIFEST_DIR")).join(".artifacts/tests");
     fs::create_dir_all(&artifacts).unwrap();
