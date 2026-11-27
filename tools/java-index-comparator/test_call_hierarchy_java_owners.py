@@ -53,6 +53,35 @@ class JavaCallerOwnerTests(unittest.TestCase):
         self.assertEqual(result['verdict'], 'unsupported')
         self.assertIn('Java import anchor', result['error'])
 
+    def test_junit_method_source_string_is_not_a_direct_caller(self):
+        (self.root / 'Probe.java').write_text('import org.junit.jupiter.params.provider.MethodSource;\n'
+            'class Probe {\n static int leaf() { return 1; }\n int value = leaf();\n'
+            ' @MethodSource("leaf") void test() {}\n @Other("leaf") void unrelated() {}\n}\n')
+        self.fixture.cli('rebuild', '--force')
+        self.plan()
+        string_column = len(' @MethodSource(') + 1
+        annotation_line = 5
+
+        def response(tool, request):
+            if tool == 'ide_call_hierarchy':
+                return {'element': {'file': 'Probe.java', 'line': 3}, 'calls': []}
+            self.assertEqual(tool, 'ide_find_references')
+            return {'resolvedSymbol': {'kind': 'method', 'name': 'leaf', 'file': 'Probe.java', 'line': 3},
+                    'usages': [{'file': 'Probe.java', 'line': annotation_line,
+                                'column': string_column, 'type': 'REFERENCE'},
+                               {'file': 'Probe.java', 'line': 4, 'type': 'METHOD_CALL'}],
+                    'totalIsExact': True}
+
+        self.oracle.call.side_effect = response
+        result = self.check_name('leaf')
+        self.assertEqual(result['verdict'], 'pass', result['error'])
+        self.assertEqual(json.loads(result['expected_json'])['items'], [['Probe.java', 4, 'value']])
+        annotation_line = 6
+        string_column = len(' @Other(') + 1
+        result = self.check_name('leaf')
+        self.assertEqual(result['verdict'], 'unsupported')
+        self.assertIn('exact independent syntax classification', result['error'])
+
     def test_explicit_constructor_delegation_recovers_missing_incoming_owner(self):
         (self.root / 'Probe.java').write_text('class Probe {\n'
             ' Probe() {}\n'

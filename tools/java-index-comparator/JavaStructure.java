@@ -454,6 +454,24 @@ public class JavaStructure {
                             + ",\"return_type\":" + quote(type.toString());
                     }
                     emit("annotation", "@" + simple, start(tree), start(tree), extra);
+                    String junitMethodSource = "org.junit.jupiter.params.provider.MethodSource";
+                    String annotationName = tree.getAnnotationType().toString();
+                    if (annotationName.equals(junitMethodSource) || annotationName.equals("MethodSource")
+                        && unit.getImports().stream().anyMatch(declaration ->
+                            !declaration.isStatic()
+                            && importIdentifier(declaration.getQualifiedIdentifier()).equals(junitMethodSource))) {
+                        for (ExpressionTree argument : tree.getArguments()) {
+                            ExpressionTree value = argument instanceof AssignmentTree assignment
+                                ? assignment.getExpression() : argument;
+                            List<? extends ExpressionTree> values = value instanceof NewArrayTree array
+                                && array.getInitializers() != null ? array.getInitializers() : List.of(value);
+                            for (ExpressionTree expression : values) {
+                                if (expression instanceof LiteralTree literal && literal.getValue() instanceof String method) {
+                                    emit("junit_method_source", method, start(literal), end(literal));
+                                }
+                            }
+                        }
+                    }
                     return super.visitAnnotation(tree, unused);
                 }
             }.scan(unit, null);

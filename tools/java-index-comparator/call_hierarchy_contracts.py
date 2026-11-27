@@ -358,7 +358,7 @@ def callable_reference_owners(fixture, check, anchor, contradictions=None):
             raise UnsupportedHierarchy('MCP import reference lacks an exact Java import anchor')
         if reference_type in {'REFERENCE', 'VARIABLE'}:
             if reference_type == 'REFERENCE' and any(
-                entry['kind'] == 'documentation_reference'
+                entry['kind'] in {'documentation_reference', 'junit_method_source'}
                 and entry['name'] == anchor['name']
                 and (entry['line'], entry['column']) == (usage.get('line'), usage.get('column'))
                 for entry in entries
