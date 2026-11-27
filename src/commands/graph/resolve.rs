@@ -4091,6 +4091,7 @@ impl Builder {
             JavaReceiver::Unknown
             | JavaReceiver::Identity
             | JavaReceiver::Parameter(_)
+            | JavaReceiver::EnclosingThis { .. }
             | JavaReceiver::FunctionalInput { .. }
             | JavaReceiver::Callback { .. }
             | JavaReceiver::CapturedField { .. }
@@ -4899,6 +4900,32 @@ impl Builder {
         depth: usize,
     ) -> Option<(u32, JavaReceiver)> {
         match value {
+            JavaReceiver::EnclosingThis {
+                qualifier,
+                declaration,
+            } => {
+                let class = self.files[self.syms[source as usize].file as usize]
+                    .symbols
+                    .iter()
+                    .copied()
+                    .find(|&class| {
+                        let symbol = &self.syms[class as usize];
+                        is_container_kind(&symbol.kind)
+                            && symbol.java_site == Some(*declaration)
+                            && (symbol.qual == *qualifier
+                                || symbol
+                                    .qual
+                                    .strip_suffix(qualifier)
+                                    .is_some_and(|prefix| prefix.ends_with("::")))
+                    })?;
+                Some((
+                    class,
+                    JavaReceiver::BoundType {
+                        class,
+                        arguments: None,
+                    },
+                ))
+            }
             JavaReceiver::Declared { receiver, site } => {
                 let owner = self.java_receiver_site_owner(source, site)?;
                 Some((

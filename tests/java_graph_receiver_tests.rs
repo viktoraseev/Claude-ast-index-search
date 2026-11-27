@@ -1462,6 +1462,21 @@ fn nested_future_optional_and_map_entry_results_keep_element_types() {
 }
 
 #[test]
+fn qualified_this_binds_calls_to_the_named_enclosing_instance() {
+    check_direct_callers(
+        r#"class Outer {
+ int leaf(int key) { return key; }
+ class Inner {
+  int use(int key) { return Outer.this.leaf(key); }
+ }
+}
+"#,
+        "leaf",
+        &[("use", 4)],
+    );
+}
+
+#[test]
 fn nested_same_line_calls_keep_the_results_of_each_overload() {
     let source = r#"class Open { int open() { return 1; } }
 class Close { int close() { return 2; } }

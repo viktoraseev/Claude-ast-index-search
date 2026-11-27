@@ -161,6 +161,10 @@ pub(super) enum JavaReceiver {
         operation: String,
     },
     This,
+    EnclosingThis {
+        qualifier: String,
+        declaration: usize,
+    },
     Super,
     Invocation {
         receiver: Option<Box<JavaReceiver>>,
@@ -1405,7 +1409,11 @@ fn receiver_type_path(
                 scopes,
                 depth + 1,
             )?;
-            let name = text(node.child_by_field_name("field")?, source);
+            let field = node.child_by_field_name("field")?;
+            if field.kind() == "this" {
+                return None;
+            }
+            let name = text(field, source);
             Some(format!("{prefix}::{name}"))
         }
         _ => None,
@@ -1924,6 +1932,48 @@ fn instance_context(mut node: Node<'_>, source: &str) -> bool {
         };
         node = parent;
     }
+}
+
+fn enclosing_this(node: Node<'_>, object: Node<'_>, source: &str) -> Option<JavaReceiver> {
+    let qualifier = type_name(object, source)?;
+    let simple = qualifier.rsplit("::").next()?;
+    let mut parent = node.parent();
+    while let Some(ancestor) = parent {
+        let type_declaration = matches!(
+            ancestor.kind(),
+            "class_declaration"
+                | "interface_declaration"
+                | "enum_declaration"
+                | "record_declaration"
+        );
+        if type_declaration {
+            let name = ancestor.child_by_field_name("name")?;
+            if text(name, source) == simple {
+                return Some(JavaReceiver::EnclosingThis {
+                    qualifier,
+                    declaration: name.start_byte(),
+                });
+            }
+            if ancestor.kind() != "class_declaration"
+                || ancestor
+                    .parent()
+                    .is_some_and(|node| node.kind() == "interface_body")
+                || is_static(ancestor, source)
+            {
+                return None;
+            }
+        }
+        if matches!(
+            ancestor.kind(),
+            "static_initializer" | "constant_declaration"
+        ) || matches!(ancestor.kind(), "method_declaration" | "field_declaration")
+            && is_static(ancestor, source)
+        {
+            return None;
+        }
+        parent = ancestor.parent();
+    }
+    None
 }
 
 fn expression_receiver(
@@ -2464,6 +2514,9 @@ fn expression_receiver(
             node.child_by_field_name("object"),
             node.child_by_field_name("field"),
         ) {
+            (Some(object), Some(field)) if field.kind() == "this" => {
+                enclosing_this(node, object, source).unwrap_or(JavaReceiver::Unknown)
+            }
             (Some(object), Some(field)) => JavaReceiver::Field {
                 receiver: Box::new(expression_receiver(
                     object,
