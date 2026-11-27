@@ -609,6 +609,83 @@ class Probe {
 }
 
 #[test]
+fn an_unindexed_jdk_collection_does_not_introduce_a_project_superinterface() {
+    check_direct_callers(
+        r#"interface Path {}
+class Tables<T> implements Iterable<T> {
+ public java.util.Iterator<T> iterator() { return null; }
+}
+record Selected(int leaf) {}
+record Ignored(int other) {}
+class Probe {
+ Ignored apply(Path path) { return new Ignored(0); }
+ <T> Selected apply(Tables<T> tables) { return new Selected(1); }
+ int use(Tables<String> tables) { return apply(tables).leaf(); }
+}
+"#,
+        "leaf",
+        &[("use", 10)],
+    );
+}
+
+#[test]
+fn a_parameterized_argument_excludes_an_unrelated_nominal_overload() {
+    check_direct_callers(
+        r#"class Table {}
+class Container implements java.util.RandomAccess {}
+class Tables<T> extends Container {}
+record Selected(int leaf) {}
+record Ignored(int other) {}
+class Probe {
+ Ignored apply(Table table) { return new Ignored(0); }
+ <T> Selected apply(Tables<T> tables) { return new Selected(1); }
+ int use(Tables<String> tables) { return apply(tables).leaf(); }
+}
+"#,
+        "leaf",
+        &[("use", 9)],
+    );
+}
+
+#[test]
+fn generic_factory_accepts_a_reference_to_the_indexed_jdk_object() {
+    check_direct_callers_in_files(
+        r#"import java.util.function.Function;
+record Box<T>(int leaf) {}
+class Input {}
+class Probe {
+ static <T, R> Box<R> map(T value, Function<T,R> fn) { return new Box<>(1); }
+ int use() { return map(new Input(), Object::toString).leaf(); }
+}
+"#,
+        "leaf",
+        &[("use", 6)],
+        &[(
+            "jdk/java/lang/Object.java",
+            "package java.lang; public class Object { public String toString() { return null; } }",
+        )],
+    );
+}
+
+#[test]
+fn generic_factory_infers_the_return_type_of_a_call_inside_a_lambda() {
+    check_direct_callers(
+        r#"import java.util.function.Function;
+record Item(int leaf) {}
+record Box<T>(T item) {}
+interface Mapper<T, R> extends Function<T, R> { R apply(T value); }
+class Probe {
+ static Item make(String input) { return new Item(1); }
+ static <T, R> Box<R> map(T value, Mapper<? super T, R> fn) { return new Box<>(fn.apply(value)); }
+ int use() { return map("input", value -> make(value)).item().leaf(); }
+}
+"#,
+        "leaf",
+        &[("use", 8)],
+    );
+}
+
+#[test]
 fn a_source_default_method_leaves_one_abstract_callback() {
     check_direct_callers(
         r#"record Item(int leaf) {}

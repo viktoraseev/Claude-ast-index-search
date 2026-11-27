@@ -62,6 +62,7 @@ pub(super) enum InvocationArgument {
 pub(super) enum FunctionalResult {
     Parameter(usize),
     Typed(String),
+    Expression(JavaReceiver),
     MethodReference { name: String, line: i64 },
 }
 
@@ -103,6 +104,7 @@ pub(super) struct JavaSource {
     /// contain only its short name.
     parents: HashMap<usize, Vec<String>>,
     parent_receivers: HashMap<usize, Vec<(JavaReceiver, ReceiverTypeSite)>>,
+    class_superclasses: HashMap<usize, Option<(String, usize)>>,
     /// Callable identity, reference line and name; None means colliding or
     /// unsupported invocations. Never confidently choose the first on a line.
     invocations: HashMap<CallKey, Option<ParameterCall>>,
@@ -1758,6 +1760,13 @@ fn invocation_argument_types(
                         }
                         invocation_argument_type(body, owner, source, scopes, 0)
                             .map(FunctionalResult::Typed)
+                            .or_else(|| {
+                                (body.kind() == "method_invocation").then(|| {
+                                    FunctionalResult::Expression(expression_receiver(
+                                        body, owner, source, scopes, 0,
+                                    ))
+                                })
+                            })
                     });
                     return Some(InvocationArgument::Lambda { arity, result });
                 }
@@ -4013,6 +4022,23 @@ impl JavaSource {
                                             | "record_declaration"
                                     )),
                         });
+                    if node.kind() == "class_declaration" && !node.has_error() {
+                        match node.child_by_field_name("superclass") {
+                            None => {
+                                result.class_superclasses.insert(name.start_byte(), None);
+                            }
+                            Some(superclass) => {
+                                if let Some(ty) = superclass.named_child(0) {
+                                    if let Some(path) = type_name(ty, source) {
+                                        result.class_superclasses.insert(
+                                            name.start_byte(),
+                                            Some((path, ty.start_byte())),
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
                     let mut parents = Vec::new();
                     let mut parent_receivers = Vec::new();
                     let mut cursor = node.walk();
@@ -5246,6 +5272,10 @@ impl JavaSource {
 
     pub fn parent_types_at(&self, site: Option<usize>) -> Option<&[String]> {
         self.parents.get(&site?).map(Vec::as_slice)
+    }
+
+    pub fn class_superclass(&self, site: Option<usize>) -> Option<&Option<(String, usize)>> {
+        self.class_superclasses.get(&site?)
     }
 
     #[cfg(test)]

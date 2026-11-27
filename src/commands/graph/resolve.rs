@@ -1985,16 +1985,14 @@ impl Builder {
         if depth >= 32 {
             return None;
         }
+        let parameter_identity =
+            self.java_invocation_identity_at(parameter_owner, parameter, 0, parameter_position);
         if input != "null"
             && input != "?"
             && self
                 .java_invocation_identity_at(input_owner, input, 0, input_position)
-                .zip(self.java_invocation_identity_at(
-                    parameter_owner,
-                    parameter,
-                    0,
-                    parameter_position,
-                ))
+                .as_deref()
+                .zip(parameter_identity.as_deref())
                 .is_some_and(|(input, parameter)| input == parameter)
         {
             return Some(true);
@@ -2150,6 +2148,14 @@ impl Builder {
                 return None;
             };
             if input_class != parameter_class {
+                if !parameter.contains('<') {
+                    return self.java_invocation_conversion_at(
+                        (input_owner, &input_raw, input_position),
+                        (parameter_owner, parameter, parameter_position),
+                        loose,
+                        depth + 1,
+                    );
+                }
                 return None;
             }
             let Some(parameters) = Self::java_invariant_arguments(parameter) else {
@@ -2217,7 +2223,9 @@ impl Builder {
         }
         let input_jdk = self.java_lang_type_at(input_owner, input, input_position);
         let parameter_jdk = self.java_lang_type_at(parameter_owner, parameter, parameter_position);
-        if parameter_jdk.as_deref() == Some("java::lang::Object") {
+        if parameter_jdk.as_deref() == Some("java::lang::Object")
+            || parameter_identity.as_deref() == Some("java::lang::Object")
+        {
             return Some(true);
         }
         if let (Some(input), Some(parameter)) = (&input_jdk, &parameter_jdk) {
@@ -2274,6 +2282,11 @@ impl Builder {
             }
             return None;
         };
+        if self.syms[*parameter_class as usize].kind == "class" {
+            if let Some(widens) = self.java_class_widens(*input_class, *parameter_class) {
+                return Some(widens);
+            }
+        }
         let mut queue = VecDeque::from([*input_class]);
         let mut visited = HashSet::new();
         let mut complete = true;
@@ -2294,11 +2307,37 @@ impl Builder {
                 .parent_types_at(symbol.java_site)?;
             for parent in declared {
                 let parents = self.resolve_java_type(class, self.namespace_of(class), parent, None);
-                complete &= parents.len() == 1 || self.java_lang_type(class, parent).is_some();
+                // Standard collections cannot introduce an ancestor from a
+                // project or third-party package when their sources are absent.
+                complete &= parents.len() == 1
+                    || self.java_lang_type(class, parent).is_some()
+                    || parents.is_empty()
+                        && !self.syms[*parameter_class as usize].qual.starts_with("java::")
+                        && self.java_known_container(class, parent).is_some();
                 queue.extend(parents);
             }
         }
         complete.then_some(false)
+    }
+
+    /// An unresolved implemented interface cannot introduce a superclass.
+    fn java_class_widens(&self, mut class: u32, target: u32) -> Option<bool> {
+        for _ in 0..32 {
+            if class == target {
+                return Some(true);
+            }
+            let symbol = &self.syms[class as usize];
+            let java = self.files[symbol.file as usize].java.as_ref()?;
+            let Some((path, position)) = java.class_superclass(symbol.java_site)? else {
+                return Some(false);
+            };
+            let parents = self.java_invocation_classes(class, path, Some(*position));
+            let [parent] = parents.as_slice() else {
+                return None;
+            };
+            class = *parent;
+        }
+        None
     }
 
     /// Split concrete generic arguments without splitting nested containers.
@@ -3042,14 +3081,18 @@ impl Builder {
                 continue;
             }
             if let InvocationArgument::Lambda { arity, result } = input {
-                match self.java_functional_arity(target, formal) {
+                let callback =
+                    java.callback_parameter(&symbol.name, symbol.line, symbol.java_site, index)?;
+                let inherited = self.java_forwarded_function_callback(target, callback);
+                let signature = inherited.as_ref().unwrap_or(callback);
+                match self.java_functional_arity(target, signature) {
                     Some(expected) if expected == *arity => {}
                     Some(_) => return None,
                     None => {
-                        self.java_source_callback_input(target, formal, 0, *arity, 0)?;
+                        self.java_source_callback_input(target, signature, 0, *arity, 0)?;
                     }
                 }
-                callbacks.push((formal, result.as_ref()));
+                callbacks.push((callback, result.as_ref()));
                 continue;
             }
             let (context, ty) = self.java_invocation_argument(source, input)?;
@@ -3095,6 +3138,10 @@ impl Builder {
                 FunctionalResult::Typed(ty) => {
                     let ty = Self::java_boxed_type(ty).unwrap_or(ty);
                     Some((source, self.java_invocation_identity(source, ty, 0)?))
+                }
+                FunctionalResult::Expression(expression) => {
+                    let (owner, ty) = self.java_receiver_invocation_type(source, expression)?;
+                    Some((owner, self.java_invocation_identity(owner, &ty, 0)?))
                 }
                 FunctionalResult::MethodReference { name, line } => {
                     self.java_method_reference_result(source, name, *line, target, formal, &bindings)
