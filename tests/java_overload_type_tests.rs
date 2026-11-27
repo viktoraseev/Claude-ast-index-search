@@ -187,8 +187,8 @@ class Bare extends Target {
         ("Probe.explicitArray", "many", &["many(int... value)"]),
         ("Probe.nullValue", "pick", &["pick(String value)"]),
         ("Probe.conservative", "unknown", &["unknown(String value)"]),
-        // Missing return-type evidence and distinct calls sharing one row
-        // still retain ambiguity; richer known types cannot hide these guards.
+        // Missing return-type evidence retains ambiguity even with richer
+        // inference. Calls sharing a line use their own argument evidence.
         (
             "Probe.unknownArray",
             "many",
@@ -234,7 +234,9 @@ class Bare extends Target {
             .map(|edge| {
                 assert_eq!(edge["other"]["path"], "Target.java", "{seed}");
                 assert_eq!(edge["other"]["kind"], "function", "{seed}");
-                if signatures.len() > 1 {
+                if *seed == "Probe.collision" {
+                    assert_eq!(edge["confidence"], "scoped", "{seed}");
+                } else if signatures.len() > 1 {
                     assert_eq!(edge["confidence"], "ambiguous", "{seed}");
                 } else {
                     assert_ne!(edge["confidence"], "ambiguous", "{seed}");
