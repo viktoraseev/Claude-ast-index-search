@@ -8,6 +8,7 @@ import json
 import sys
 
 from common import canonical_json, stable_id
+from java_structure import structure_json
 import parent_acceptance as engine
 from scope_acceptance_spec import population_shape
 import call_hierarchy_contracts as callers
@@ -131,7 +132,7 @@ def target_population(state):
     for row in state.execute('SELECT path,CASE WHEN length(CAST(entries_json AS BLOB))<=? THEN entries_json END AS entries_json FROM source_structures ORDER BY path',
                              (engine.MAX_PROOF_BYTES,)):
         try:
-            entries = json.loads(row['entries_json'])
+            entries = json.loads(structure_json(row['entries_json'], limit=engine.MAX_PROOF_BYTES))
             anchors = sorted({(e['name'], row['path'], e['line'], e['column'], e['kind'])
                               for e in entries if e['kind'] in callers.CALLABLE_KINDS})
         except (ValueError, TypeError, KeyError):

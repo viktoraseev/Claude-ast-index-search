@@ -7,9 +7,33 @@ from pathlib import Path
 import subprocess
 import selectors
 import tempfile
+import zlib
 from collections import OrderedDict
 
-from common import ToolError, file_sha256
+from common import ToolError, canonical_json, file_sha256
+
+
+def encode_structure(entries) -> bytes:
+    return zlib.compress(canonical_json(entries).encode(), level=1)
+
+
+def structure_json(payload: str | bytes, *, limit: int | None = None) -> bytes:
+    """Read plain JSON from older captures and compressed rows from new ones."""
+    if isinstance(payload, str):
+        data = payload.encode()
+    elif isinstance(payload, bytes):
+        stream = zlib.decompressobj()
+        try:
+            data = stream.decompress(payload, 0 if limit is None else limit + 1)
+        except zlib.error as error:
+            raise ValueError('invalid compressed Java structure') from error
+        if not stream.eof or stream.unused_data:
+            raise ValueError('invalid or oversized compressed Java structure')
+    else:
+        raise TypeError('invalid Java structure payload')
+    if limit is not None and len(data) > limit:
+        raise ValueError('oversized Java structure')
+    return data
 
 
 class JavaStructure:

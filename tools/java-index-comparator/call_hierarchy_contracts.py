@@ -48,7 +48,7 @@ CREATE INDEX IF NOT EXISTS call_hierarchy_anchor_path ON call_hierarchy_anchors(
 CREATE TABLE IF NOT EXISTS call_hierarchy_usage_anchors(
  name TEXT NOT NULL,path TEXT NOT NULL,line INTEGER NOT NULL,column INTEGER NOT NULL,
  PRIMARY KEY(name,path,line,column)
-);
+) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS call_hierarchy_usage_path ON call_hierarchy_usage_anchors(path);
 CREATE TABLE IF NOT EXISTS call_hierarchy_shared_accessor_probes(check_id TEXT PRIMARY KEY);
 CREATE TABLE IF NOT EXISTS call_hierarchy_planned_sources(

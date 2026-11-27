@@ -10,11 +10,24 @@ from unittest.mock import Mock
 
 from audit import Fixture, SCHEMA
 from build_index import build_ast_index
-from common import connect
-from java_structure import structure_server
+from common import canonical_json, connect
+from java_structure import encode_structure, structure_json, structure_server
 
 
 class StructureContracts(unittest.TestCase):
+    def test_structure_cache_preserves_legacy_json_and_checks_the_decoded_size(self):
+        entries = [{'name': 'méthode', 'kind': 'method'}] * 32
+        legacy = canonical_json(entries)
+        compressed = encode_structure(entries)
+        self.assertLess(len(compressed), len(legacy.encode()))
+        self.assertEqual(structure_json(compressed), structure_json(legacy))
+        for payload in (compressed, legacy):
+            self.assertEqual(json.loads(structure_json(payload, limit=len(legacy.encode()))), entries)
+            with self.assertRaises(ValueError):
+                structure_json(payload, limit=len(legacy.encode()) - 1)
+        with self.assertRaises(ValueError):
+            structure_json(compressed[:-1])
+
     def test_type_name_anchors_allow_comments_between_keyword_and_identifier(self):
         with tempfile.TemporaryDirectory() as temporary:
             directory = Path(temporary)

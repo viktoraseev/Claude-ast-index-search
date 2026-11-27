@@ -19,6 +19,7 @@ from common import (
     stable_id, verify_adapter_snapshot,
 )
 from oracle_store import OracleStore
+from java_structure import structure_json
 import mobile_contracts
 import text_snapshot
 import call_hierarchy_contracts
@@ -221,7 +222,8 @@ def constructor_reference_correction(source, state, check, current):
                 stat = file.stat()
                 if stat.st_mtime_ns != cached['modified'] or stat.st_size != cached['size']:
                     return None
-                entries = json.loads(cached['entries_json'])
+                structure = structure_json(cached['entries_json'])
+                entries = json.loads(structure)
                 aliases = [e for e in entries if e['kind'] == 'usage'
                            and e.get('usage_kind') == 'constructor_reference'
                            and e['name'] == check['subject']
@@ -248,7 +250,7 @@ def constructor_reference_correction(source, state, check, current):
                 if item in added:
                     bindings[item] = {'item': list(item), 'selected': list(active['selected']),
                                       'reference': usage, 'jdk_reference': aliases[0],
-                                      'jdk_structure_sha256': hashlib.sha256(cached['entries_json'].encode()).hexdigest()}
+                                      'jdk_structure_sha256': hashlib.sha256(structure).hexdigest()}
             cursor = response.get('nextCursor')
             if cursor:
                 if not isinstance(cursor, str) or cursor in active['seen']:

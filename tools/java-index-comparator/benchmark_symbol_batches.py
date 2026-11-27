@@ -14,6 +14,7 @@ import time
 from audit import Fixture, SCHEMA, Unsupported, relative_path
 from common import (StreamableHttpMcpClient, ToolError, canonical_json, connect,
                     discover_mcp_url, source_snapshot, stable_id)
+from java_structure import structure_json
 
 
 def keys(items, root, owner):
@@ -28,7 +29,7 @@ def owners(baseline, root):
         if source is None:
             raise ToolError('independent declaration inventory is missing')
         expected = json.loads(check['expected_json'])
-        for entry in json.loads(source[0]):
+        for entry in json.loads(structure_json(source[0])):
             if entry['kind'] in {'class', 'interface', 'enum'} and entry.get('qualified_name'):
                 owner = entry['qualified_name']
                 member_keys = keys(expected, root, owner)

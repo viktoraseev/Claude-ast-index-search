@@ -37,7 +37,7 @@ from common import (
 )
 from build_index import (build_ast_index, capture_binary, freeze_binary,
                          java_dependency_snapshots, prepare_java_dependency_graph)
-from java_structure import structure_server
+from java_structure import encode_structure, structure_json, structure_server
 from oracle_store import Metrics, OracleStore, Reply, ReplyCache, SCHEMA as ORACLE_SCHEMA
 import mobile_contracts
 import perl_contracts
@@ -675,11 +675,11 @@ class Fixture:
         cached = self.state.execute("SELECT entries_json FROM source_structures WHERE path=? AND modified=? AND size=?",
                                     (file, stat.st_mtime_ns, stat.st_size)).fetchone()
         if cached:
-            return json.loads(cached[0])
+            return json.loads(structure_json(cached[0]))
         entries = structure_server(self.database.parent).read(path)
         with self.state:
             self.state.execute("INSERT OR REPLACE INTO source_structures VALUES (?,?,?,?)",
-                               (file, stat.st_mtime_ns, stat.st_size, canonical_json(entries)))
+                               (file, stat.st_mtime_ns, stat.st_size, encode_structure(entries)))
         return entries
 
     def native_navigation_items(self, items: list[dict[str, Any]]) -> list[dict[str, Any]]:
