@@ -817,15 +817,18 @@ def constructor_delegation_owners(fixture, check, known):
 
 
 def record_delegation_target(entries, constructors, caller, call, target):
-    """Classify a record-name response only if arity identifies one distinct target."""
+    """Classify a record-name or self-anchor response when arity proves the target."""
+    enclosing_response = (caller['line'], caller['column']) == target
+    caller_start = caller.get('constructor_owner_start')
     record = next((entry for entry in entries if entry.get('type_kind') == 'RECORD'
-                   and (entry['line'], entry['column']) == target), None)
+                   and ((entry['line'], entry['column']) == target
+                        or enclosing_response and entry.get('record_owner_start') == caller_start)), None)
     if record is None or type(record.get('record_owner_start')) is not int \
             or type(call.get('arguments')) is not int \
             or caller.get('canonical') is True:
         return None
     record_start = record['record_owner_start']
-    if caller.get('constructor_owner_start') != record_start:
+    if caller_start != record_start:
         return None
     explicit = [entry for entry in constructors if entry.get('constructor_owner_start') == record_start]
     candidates = [entry for entry in explicit if entry is not caller and accepts_source_arity(entry, call)]

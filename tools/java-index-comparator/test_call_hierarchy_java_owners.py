@@ -117,6 +117,33 @@ class Other {
         self.assertEqual(contracts.constructor_delegation_owners(self.fixture, check, owners), 1)
         self.assertEqual(owners, {('Probe.java', 3, 'Item')})
 
+    def test_enclosing_record_constructor_binding_recognizes_implicit_canonical_target(self):
+        (self.root / 'Probe.java').write_text('''record Item(String value) {
+ Item(int value) { this(Integer.toString(value)); }
+}
+''')
+        self.fixture.text_cli('rebuild', '--force')
+        self.plan()
+        caller = next(entry for entry in self.fixture.structure('Probe.java')
+                      if entry['kind'] == 'constructor')
+        record = next(entry for entry in self.fixture.structure('Probe.java')
+                      if entry.get('type_kind') == 'RECORD')
+
+        def response(tool, request):
+            if tool == 'ide_find_definition':
+                declaration = record if 'symbol' in request else caller
+                return {'file': 'Probe.java', 'line': declaration['line'],
+                        'column': declaration['column'], 'symbolName': 'Item'}
+            if tool == 'ide_call_hierarchy':
+                return {'element': {'file': 'Probe.java', 'line': request['line']}, 'calls': []}
+            return {'resolvedSymbol': {'kind': 'constructor', 'name': 'Item',
+                                      'file': 'Probe.java', 'line': request['line']},
+                    'usages': [], 'totalIsExact': True}
+        self.oracle.call.side_effect = response
+        result = self.check_name('Item')
+        self.assertEqual(result['verdict'], 'pass', (result['error'], result['diff_json']))
+        self.assertEqual(json.loads(result['expected_json'])['items'], [])
+
     def test_enclosing_constructor_binding_requires_one_distinct_compatible_overload(self):
         for extra in ('', ' Item(long value) {}\n'):
             with self.subTest(ambiguous=bool(extra)):
