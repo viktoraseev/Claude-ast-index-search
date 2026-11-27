@@ -170,6 +170,11 @@ pub(super) enum JavaReceiver {
     MethodResultBound(String),
     Type(String),
     Parameter(String),
+    /// A substituted type variable retains the declaration that introduced it.
+    BoundVariable {
+        declaration: u32,
+        name: String,
+    },
     Parameterized {
         path: String,
         arguments: Vec<Option<JavaReceiver>>,

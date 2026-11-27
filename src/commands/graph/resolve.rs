@@ -2392,6 +2392,12 @@ impl Builder {
         if depth >= 32 || ty == "?" || ty == "null" {
             return None;
         }
+        if let Some((declaration, name)) = Self::java_signature_variable(ty) {
+            let symbol = self.syms.get(declaration as usize)?;
+            let java = self.files[symbol.file as usize].java.as_ref()?;
+            java.parameter_index(&symbol.name, symbol.line, symbol.java_site, name)?;
+            return Some(ty.to_owned());
+        }
         if let Some(element) = ty.strip_suffix("[]") {
             return Some(format!(
                 "{}[]",
@@ -2479,6 +2485,9 @@ impl Builder {
             }
             let (path, arguments) = match value {
                 JavaReceiver::Type(path) => return Some(path.clone()),
+                JavaReceiver::BoundVariable { declaration, name } => {
+                    return Some(format!("@{declaration}:{name}"));
+                }
                 JavaReceiver::BoundType {
                     class,
                     arguments: None,
@@ -2814,7 +2823,24 @@ impl Builder {
                 arguments,
             });
         }
-        Some(JavaReceiver::Type(ty.to_owned()))
+        Some(if let Some((declaration, name)) = Self::java_signature_variable(ty) {
+            JavaReceiver::BoundVariable {
+                declaration,
+                name: name.to_owned(),
+            }
+        } else {
+            JavaReceiver::Type(ty.to_owned())
+        })
+    }
+
+    // An internal signature spelling carries the graph-local declaration
+    // through inference without confusing a type variable with a source type.
+    fn java_signature_variable(ty: &str) -> Option<(u32, &str)> {
+        let (declaration, name) = ty.strip_prefix('@')?.split_once(':')?;
+        if name.contains(['<', '>', '[', ']', ',', ':']) {
+            return None;
+        }
+        Some((declaration.parse().ok()?, name))
     }
 
     fn java_substitute_result_slots(
@@ -4766,6 +4792,10 @@ impl Builder {
         }
         match receiver {
             JavaReceiver::BoundType { class, .. } => vec![*class],
+            JavaReceiver::BoundVariable { declaration, name } => self
+                .java_type_parameter_receiver(*declaration, name)
+                .map(|(owner, bound)| self.java_receiver_classes(owner, &bound, depth + 1))
+                .unwrap_or_default(),
             JavaReceiver::Intersection(classes) => classes.clone(),
             JavaReceiver::MethodResultBound(path) => {
                 self.resolve_java_type(source, self.namespace_of(source), path, None)
@@ -5586,6 +5616,22 @@ impl Builder {
             return JavaReceiver::Unknown;
         }
         let (path, arguments) = match receiver {
+            JavaReceiver::Parameter(name) => {
+                let declaration = &self.syms[owner as usize];
+                let Some(java) = self.files[declaration.file as usize].java.as_ref() else {
+                    return receiver.clone();
+                };
+                if java
+                    .parameter_index(&declaration.name, declaration.line, declaration.java_site, name)
+                    .is_some()
+                {
+                    return JavaReceiver::BoundVariable {
+                        declaration: owner,
+                        name: name.clone(),
+                    };
+                }
+                return receiver.clone();
+            }
             JavaReceiver::ArrayOf(element) => {
                 return JavaReceiver::ArrayOf(Box::new(self.java_bind_receiver_site(
                     owner,
@@ -7007,6 +7053,7 @@ impl Builder {
                 | JavaReceiver::This
                 | JavaReceiver::Super
                 | JavaReceiver::BoundType { .. }
+                | JavaReceiver::BoundVariable { .. }
                 | JavaReceiver::Intersection(_)
         ) {
             Some((source, receiver.clone()))

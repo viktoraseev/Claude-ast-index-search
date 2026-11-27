@@ -562,10 +562,15 @@ class Probe {
   return input.map(kind, (value, destination, index) -> null)
       .append(extra.map(kind, (value, destination, index) -> null));
  }
+ <Result> Batch<String, Result> genericWitness(
+     Batch<String, String> input, Batch<String, String> extra, Class<Result> resultType) {
+  return input.map(resultType, (value, destination, index) -> null)
+      .append(extra.map(resultType, (value, destination, index) -> null));
+ }
 }
 "#,
         "append",
-        &[("convert", 9)],
+        &[("convert", 9), ("genericWitness", 13)],
     );
 }
 
