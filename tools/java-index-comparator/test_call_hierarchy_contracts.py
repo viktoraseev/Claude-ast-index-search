@@ -222,6 +222,8 @@ class CallHierarchyContractsTests(unittest.TestCase):
         for anchor in anchors:
             response, page = contracts.accessor_response(self.fixture, check, anchor, page, probes)
             self.assertEqual(response['element']['file'], anchor['path'])
+        response, page = contracts.accessor_response(self.fixture, check, anchors[0], page, probes)
+        self.assertEqual(response['element']['file'], anchors[0]['path'])
         self.assertEqual(self.oracle.call.call_count, 2)
         self.assertEqual(page, 2)
 

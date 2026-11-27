@@ -187,8 +187,14 @@ def accessor_response(fixture, check, anchor, page, probes=None):
         if count >= MAX_CALLERS:
             raise UnsupportedHierarchy('implicit accessor alias search exceeded bounded contract')
         position = path, line, column
-        if probes is not None and position in probes and probes[position] != target:
-            continue
+        if probes is not None and position in probes:
+            identity, recorded_page = probes[position]
+            if identity != target:
+                continue
+            stored = fixture.state.execute('SELECT response_json FROM pages WHERE check_id=? AND page=?',
+                                           (check['id'], recorded_page)).fetchone()
+            fixture._accessor_reference_anchors = {(anchor['name'], *target): position}
+            return json.loads(stored[0]), page
         request = dict(project_path=str(fixture.root), file=path, line=line, column=column,
                        direction='callers', depth=1, scope='project_files', includeGenerated=True)
         try:
@@ -197,9 +203,8 @@ def accessor_response(fixture, check, anchor, page, probes=None):
             # InvocationOracle durably captures the remote failure. An error
             # is not a negative result; only a successful exact anchor binds.
             continue
-        if probes is None or position not in probes:
-            fixture.oracle_store.page(check['id'], page, 'ide_call_hierarchy', request, response)
-            page += 1
+        fixture.oracle_store.page(check['id'], page, 'ide_call_hierarchy', request, response)
+        page += 1
         selected = response.get('element', {}) if isinstance(response, dict) else {}
         selected_file = selected.get('file')
         if not isinstance(selected_file, str):
@@ -210,11 +215,11 @@ def accessor_response(fixture, check, anchor, page, probes=None):
             ('stale', 'truncated', 'hasMore', 'nextCursor', 'incomplete'))
         if not selected_path.is_relative_to(fixture.root):
             if cacheable:
-                probes[position] = None
+                probes[position] = None, page - 1
             continue
         identity = selected_path.relative_to(fixture.root).as_posix(), selected.get('line'), selected.get('column')
         if cacheable:
-            probes[position] = identity
+            probes[position] = identity, page - 1
         if identity == target:
             fixture._accessor_reference_anchors = {
                 (anchor['name'], anchor['path'], anchor['line'], anchor['column']): (path, line, column)}
