@@ -3227,6 +3227,16 @@ impl Builder {
                         }
                         continue;
                     }
+                    if *arity > 0
+                        && java
+                            .callback_parameter(&symbol.name, symbol.line, symbol.java_site, index)
+                            .is_some_and(|callback| {
+                                self.java_source_callback_template(target, callback, 0, *arity, 0)
+                                    .is_some()
+                            })
+                    {
+                        continue;
+                    }
                     if let JavaReceiver::Parameter(parameter) = template {
                         if let Some(class) = self.class_scope(target) {
                             let class = &self.syms[class as usize];
@@ -3498,9 +3508,15 @@ impl Builder {
                 return false;
             }
             let mut strict = false;
-            for (left_parameter, right_parameter) in
-                left_parameters.iter().zip(right_parameters.iter())
+            for (index, (left_parameter, right_parameter)) in
+                left_parameters.iter().zip(&right_parameters).enumerate()
             {
+                if matches!(arguments.get(index), Some(Some(InvocationArgument::Lambda { .. })))
+                    && self.java_direct_functional_subtype(left, right, index)
+                {
+                    strict = true;
+                    continue;
+                }
                 let (Some(lp), Some(rp)) = (left_parameter, right_parameter) else {
                     return false;
                 };
@@ -3515,6 +3531,56 @@ impl Builder {
         };
         let candidates = targets.clone();
         targets.retain(|&target| !candidates.iter().any(|&other| more_specific(other, target)));
+    }
+
+    /// Recognize a source SAM whose parent forwards every generic slot unchanged.
+    /// The overloads must use the same argument spelling in the same class.
+    fn java_direct_functional_subtype(&self, left_scope: u32, right_scope: u32, index: usize) -> bool {
+        let spelling = |target: u32| {
+            let symbol = &self.syms[target as usize];
+            let java = self.files[symbol.file as usize].java.as_ref()?;
+            if !java.method_type_parameters(&symbol.name, symbol.line, symbol.java_site).is_empty() {
+                return None;
+            }
+            java.callback_parameter_spelling(&symbol.name, symbol.line, symbol.java_site, index)
+        };
+        let (Some(left), Some(right)) = (spelling(left_scope), spelling(right_scope)) else {
+            return false;
+        };
+        let (Some((left, left_arguments)), Some((right, right_arguments))) =
+            (left.split_once('<'), right.split_once('<'))
+        else {
+            return false;
+        };
+        if left_arguments != right_arguments
+            || self.class_scope(left_scope) != self.class_scope(right_scope)
+        {
+            return false;
+        }
+        let classes = self.java_invocation_classes(left_scope, left, None);
+        let [class] = classes.as_slice() else {
+            return false;
+        };
+        let interface = &self.syms[*class as usize];
+        let Some(java) = self.files[interface.file as usize].java.as_ref() else {
+            return false;
+        };
+        let [(JavaReceiver::Parameterized { path, arguments }, _)] =
+            java.parent_receivers(interface.java_site)
+        else {
+            return false;
+        };
+        let parent = self.java_invocation_identity(*class, path, 0);
+        let expected = self.java_invocation_identity(right_scope, right, 0);
+        let parameters = java.method_type_parameters(
+            &interface.name, interface.line, interface.java_site,
+        );
+        parent.is_some()
+            && parent == expected
+            && arguments.len() == parameters.len()
+            && arguments.iter().zip(parameters).all(|(argument, parameter)| {
+                matches!(argument, Some(JavaReceiver::Parameter(name)) if name == parameter)
+            })
     }
 
     /// Explicit Java binding types narrow a receiver to its declaration
@@ -7472,6 +7538,19 @@ impl Builder {
         inputs: usize,
         depth: usize,
     ) -> Option<(u32, JavaReceiver)> {
+        let (target, template) =
+            self.java_source_callback_template(source, callback, input, inputs, depth)?;
+        self.java_member_projection(source, callback, target, template, depth + 1)
+    }
+
+    fn java_source_callback_template(
+        &self,
+        source: u32,
+        callback: &JavaReceiver,
+        input: usize,
+        inputs: usize,
+        depth: usize,
+    ) -> Option<(u32, &JavaReceiver)> {
         let classes = self.java_receiver_classes(source, callback, depth + 1);
         let [class] = classes.as_slice() else {
             return None;
@@ -7506,7 +7585,7 @@ impl Builder {
                 })
             {
                 let parameter = Self::java_functional_input(template, input)?;
-                return self.java_member_projection(source, callback, *class, parameter, depth + 1);
+                return Some((*class, parameter));
             }
             let (method, result, arity) =
                 if self.java_is_factory(*class, &parent, "java::util::function::Predicate") {
@@ -7566,7 +7645,7 @@ impl Builder {
         }
         let template =
             java.reference_parameter(&symbol.name, symbol.line, symbol.java_site, input)?;
-        self.java_member_projection(source, callback, method, template, depth + 1)
+        Some((method, template))
     }
 
     fn java_functional_input(context: &JavaReceiver, index: usize) -> Option<&JavaReceiver> {

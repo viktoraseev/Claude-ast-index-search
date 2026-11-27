@@ -122,6 +122,7 @@ pub(super) struct JavaSource {
     constructor_variants: HashMap<CallKey, Vec<ConstructorSite>>,
     constructor_types: HashMap<(String, i64), Vec<Vec<String>>>,
     callback_parameters: HashMap<(String, i64, usize), Vec<Option<JavaReceiver>>>,
+    callback_parameter_spellings: HashMap<(String, i64, usize), Vec<Option<String>>>,
     reference_parameters: HashMap<(String, i64, usize), Vec<Option<JavaReceiver>>>,
     static_methods: HashSet<(String, i64, usize)>,
     bodyless_methods: HashSet<usize>,
@@ -4673,6 +4674,21 @@ impl JavaSource {
                             .collect(),
                     );
                     let mut cursor = parameters.walk();
+                    let spellings: Vec<_> = parameters
+                        .named_children(&mut cursor)
+                        .filter(|p| matches!(p.kind(), "formal_parameter" | "spread_parameter"))
+                        .map(|p| {
+                            let ty = parameter_type(p)?;
+                            (ty.kind() == "generic_type").then(|| invocation_type(ty, source))?
+                        })
+                        .collect();
+                    if spellings.iter().any(Option::is_some) {
+                        result.callback_parameter_spellings.insert(
+                            (key.0.clone(), key.1, name.start_byte()),
+                            spellings,
+                        );
+                    }
+                    let mut cursor = parameters.walk();
                     result.callback_parameters.insert(
                         (key.0.clone(), key.1, name.start_byte()),
                         parameters
@@ -5182,6 +5198,14 @@ impl JavaSource {
         declaration_metadata(&self.callback_parameters, name, line, site)?
             .get(index)?
             .as_ref()
+    }
+
+    pub fn callback_parameter_spelling(
+        &self, name: &str, line: i64, site: Option<usize>, index: usize,
+    ) -> Option<&str> {
+        declaration_metadata(&self.callback_parameter_spellings, name, line, site)?
+            .get(index)?
+            .as_deref()
     }
 
     pub fn reference_parameter(

@@ -591,6 +591,27 @@ class Probe {
 }
 
 #[test]
+fn lambda_overloads_choose_the_more_specific_source_predicate() {
+    check_direct_callers(
+        r#"import java.util.function.Predicate;
+interface Refined<T> extends Predicate<T> {
+ boolean matches(T value);
+ default boolean test(T value) { return matches(value); }
+}
+record Selected(int leaf) {}
+record Ignored(int other) {}
+class Probe<T> {
+ Ignored find(Predicate<? super T> predicate) { return new Ignored(1); }
+ Selected find(Refined<? super T> predicate) { return new Selected(1); }
+ int use() { return find(value -> true).leaf(); }
+}
+"#,
+        "leaf",
+        &[("use", 11)],
+    );
+}
+
+#[test]
 fn generic_factory_results_accept_nested_enum_constants() {
     check_direct_callers(
         r#"class Options { enum Mode { ENABLED } }
