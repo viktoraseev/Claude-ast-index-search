@@ -548,6 +548,22 @@ class Probe {
 }
 
 #[test]
+fn bare_inherited_invocations_project_their_implicit_receiver_type() {
+    check_direct_callers(
+        r#"interface Action { void leaf(); }
+class Item implements Action { public void leaf() {} }
+class Base<K, T extends Object & Action> { T load(K key, int count) { return null; } }
+class Middle<T extends Object & Action> extends Base<String, T> {}
+class Probe extends Middle<Item> {
+ void use() { load("key", 1).leaf(); }
+}
+"#,
+        "leaf",
+        &[("use", 6)],
+    );
+}
+
+#[test]
 fn generic_projection_keeps_nested_type_identity_across_packages() {
     check_direct_callers_in_files(
         r#"package app;

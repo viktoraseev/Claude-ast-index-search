@@ -6064,6 +6064,10 @@ impl Builder {
                         .unwrap_or(JavaReceiver::Unknown),
                     ));
                 }
+                let implicit_receiver = (source, JavaReceiver::This);
+                let projection_receiver = bound
+                    .as_ref()
+                    .or_else(|| receiver.is_none().then_some(&implicit_receiver));
                 if let Some(parameter) =
                     java.return_parameter(&symbol.name, symbol.line, symbol.java_site)
                 {
@@ -6073,7 +6077,7 @@ impl Builder {
                     {
                         let class = self.class_scope(*target)?;
                         let owner = &self.syms[class as usize];
-                        if let Some((context, receiver)) = &bound {
+                        if let Some((context, receiver)) = projection_receiver {
                             let template = JavaReceiver::Parameter(parameter.to_owned());
                             if let Some(value) = self.java_member_projection(
                                 *context,
@@ -6168,7 +6172,7 @@ impl Builder {
                         .map(|path| (*target, JavaReceiver::MethodResultBound(path.to_owned())));
                 }
                 if let (Some((context, receiver)), Some(template)) = (
-                    &bound,
+                    projection_receiver,
                     java.return_receiver(&symbol.name, symbol.line, symbol.java_site),
                 ) {
                     if matches!(template, JavaReceiver::ArrayOf(_))
@@ -6454,7 +6458,7 @@ impl Builder {
                         self.java_qualified_receiver(context, &value, depth + 1),
                     ));
                 }
-                if arguments.is_some() {
+                if arguments.is_some() || matches!(value, JavaReceiver::This) {
                     self.java_type_parameter_receiver(class, parameter)
                 } else {
                     java.type_bound(&owner.name, owner.line, owner.java_site, parameter)
