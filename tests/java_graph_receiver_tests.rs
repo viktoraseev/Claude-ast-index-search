@@ -548,6 +548,24 @@ class Probe {
 }
 
 #[test]
+fn same_return_overloads_preserve_a_chained_generic_receiver() {
+    check_direct_callers(
+        r#"interface Stubber { <T> T when(T mock); }
+interface Client { void leaf(); }
+class Probe {
+ static Stubber failWith(Throwable... errors) { return null; }
+ static Stubber failWith(Class<? extends Throwable> error) { return null; }
+ static void inspect(Client client) {
+  failWith(new IllegalStateException()).when(client).leaf();
+ }
+}
+"#,
+        "leaf",
+        &[("inspect", 6)],
+    );
+}
+
+#[test]
 fn wildcard_record_accessor_exposes_nonleading_intersection_bound() {
     check_direct_callers(
         r#"interface First {}

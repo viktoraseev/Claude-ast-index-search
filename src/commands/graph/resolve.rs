@@ -5110,6 +5110,30 @@ impl Builder {
         result
     }
 
+    /// Preserve a declared return type shared by all remaining overloads.
+    fn java_common_simple_return(&self, targets: &[u32]) -> Option<JavaReceiver> {
+        let mut common = None;
+        for &target in targets {
+            let symbol = &self.syms[target as usize];
+            let java = self.files[symbol.file as usize].java.as_ref()?;
+            if java.return_receiver(&symbol.name, symbol.line, symbol.java_site).is_some() {
+                return None;
+            }
+            let path = java.return_type(&symbol.name, symbol.line, symbol.java_site)?;
+            let classes = self.resolve_java_type(target, self.namespace_of(target), path, None);
+            let [class] = classes.as_slice() else {
+                return None;
+            };
+            if common.replace(*class).is_some_and(|previous| previous != *class) {
+                return None;
+            }
+        }
+        common.map(|class| JavaReceiver::BoundType {
+            class,
+            arguments: None,
+        })
+    }
+
     fn java_value_receiver_uncached(
         &self,
         source: u32,
@@ -6015,7 +6039,9 @@ impl Builder {
                     return Some((source, first_argument.as_deref()?.clone()));
                 }
                 let [target] = targets.as_slice() else {
-                    return None;
+                    return self
+                        .java_common_simple_return(&targets)
+                        .map(|value| (source, value));
                 };
                 let symbol = &self.syms[*target as usize];
                 let java = self.files[symbol.file as usize].java.as_ref()?;
