@@ -32,7 +32,7 @@ from common import (
     StreamableHttpMcpClient, ToolError, McpRemoteError, canonical_json, connect,
     discover_mcp_url, java_identifier_candidates, now_ms, source_snapshot, stable_id,
     java_code_without_literals, adapter_digest,
-    file_sha256, is_archive_member_path, java_files, reject_invalid_adapter_snapshot,
+    file_sha256, is_archive_member_path, java_files, oracle_response_id, reject_invalid_adapter_snapshot,
     verify_adapter_snapshot,
 )
 from build_index import (build_ast_index, capture_binary, freeze_binary,
@@ -3108,6 +3108,40 @@ def restore_text_evidence(state, source_path, root, metadata, server):
         text_snapshot.copy_snapshot(source, state, root)
 
 
+def restore_oracle_evidence(state, source_path, metadata, server):
+    """Load complete request-bound replies for a fresh production check."""
+    keys = ('project_root', 'snapshot_sha256', 'inventory_sha256',
+            'mcp_idea_model', 'mcp_idea_model_sha256')
+    with closing(connect(source_path, read_only=True)) as source, state:
+        previous = dict(source.execute('SELECT key,value FROM metadata'))
+        reject_invalid_adapter_snapshot(previous)
+        if any(previous.get(key) != metadata.get(key) for key in keys) \
+                or previous.get('mcp_server') != canonical_json(server):
+            raise ToolError('oracle evidence belongs to a different source or MCP snapshot')
+        rows = source.execute('''SELECT c.request_key,r.* FROM oracle_cache c
+            JOIN oracle_responses r ON r.id=c.response_id''')
+        for row in rows:
+            tool, request, response = row['tool'], row['request_json'], row['response_json']
+            try:
+                arguments, reply = json.loads(request), json.loads(response)
+            except (UnicodeError, json.JSONDecodeError):
+                raise ToolError('invalid archived oracle response JSON') from None
+            if not isinstance(arguments, dict) or not isinstance(reply, dict) \
+                    or tool not in InvocationOracle.READ_ONLY \
+                    or row['request_key'] != stable_id({'tool': tool, 'arguments': arguments}) \
+                    or row['id'] != oracle_response_id(tool, request, response):
+                raise ToolError('archived oracle request or response identity does not match')
+            # Cursor-bearing results are tied to the original IDE session.
+            if 'cursor' in arguments or any(reply.get(key) for key in (
+                'stale', 'truncated', 'incomplete', 'hasMore', 'nextCursor'
+            )):
+                continue
+            state.execute('INSERT OR IGNORE INTO oracle_responses VALUES (?,?,?,?)',
+                          (row['id'], tool, request, response))
+            state.execute('INSERT OR IGNORE INTO oracle_cache VALUES (?,?)',
+                          (row['request_key'], row['id']))
+
+
 def scan_locked(arguments: argparse.Namespace) -> dict[str, Any]:
     root = Path(arguments.project_root).expanduser().resolve()
     binary = Path(arguments.ast_index).expanduser().resolve()
@@ -3181,6 +3215,13 @@ def scan_locked(arguments: argparse.Namespace) -> dict[str, Any]:
             if seed == (directory / 'evidence.sqlite').resolve():
                 raise ToolError('text evidence must be a separate completed snapshot')
             restore_text_evidence(state, seed, root, metadata, server)
+        oracle_seed = getattr(arguments, 'oracle_evidence', None)
+        if oracle_seed is not None:
+            oracle_seed = oracle_seed.expanduser().resolve()
+            if oracle_seed == (directory / 'evidence.sqlite').resolve():
+                raise ToolError('oracle evidence must be a separate snapshot')
+            restore_oracle_evidence(state, oracle_seed,
+                                    {**metadata, 'inventory_sha256': inventory_hash}, server)
         database = directory / "index.sqlite"
         build_ast_index(str(binary), root, database, snapshot, 4, False)
         dependency_graph = prepare_java_dependency_graph(binary, root, database, snapshot, dependencies)
@@ -3273,6 +3314,8 @@ def main() -> int:
                         help='MCP full-line acquisition or legacy per-name searches; native CLI checks stay unchanged')
     parser.add_argument('--text-evidence', type=Path,
                         help='Revalidate a completed MCP text snapshot for the same project and server')
+    parser.add_argument('--oracle-evidence', type=Path,
+                        help='Reuse complete MCP replies for exactly the same project and server snapshot')
     parser.add_argument("--case-limit", type=int)
     parser.add_argument("--mcp-smoke", action="store_true",
                         help="Compare ten real Java class lookups with Index MCP")

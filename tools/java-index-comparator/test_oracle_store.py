@@ -5,8 +5,8 @@ import threading
 import unittest
 from unittest.mock import Mock, patch
 
-from audit import Fixture, InvocationOracle, SCHEMA, Unsupported, SearchCollectionCap
-from common import StreamableHttpMcpClient, canonical_json, connect
+from audit import Fixture, InvocationOracle, SCHEMA, Unsupported, SearchCollectionCap, restore_oracle_evidence
+from common import StreamableHttpMcpClient, ToolError, canonical_json, connect
 from oracle_store import Metrics, OracleStore
 from replay import StoredOracle
 
@@ -24,6 +24,42 @@ class OracleStorageTests(unittest.TestCase):
                                    [('first', 'Example'), ('second', 'Other')])
         self.client = Mock()
         self.client.call.return_value = {'classes': [{'name': 'Example', 'file': 'Example.java', 'line': 1}]}
+
+    def test_fresh_audit_reuses_exact_complete_requests_without_previous_verdicts(self):
+        metadata = {'project_root': str(self.root), 'snapshot_sha256': 'sources',
+                    'inventory_sha256': 'inventory', 'mcp_idea_model': 'model',
+                    'mcp_idea_model_sha256': 'module-data'}
+        server = {'serverInfo': {'name': 'fixture'}}
+        with self.state:
+            self.state.executemany('INSERT INTO metadata VALUES (?,?)', (
+                *metadata.items(), ('mcp_server', canonical_json(server)),
+            ))
+            self.state.execute("UPDATE checks SET status='complete',verdict='pass'")
+        oracle = InvocationOracle(self.client, self.state)
+        request = {'project_path': str(self.root), 'query': 'Example'}
+        oracle.call('ide_find_class', request)
+        self.client.call.return_value = {'classes': [], 'nextCursor': 'private-cursor', 'hasMore': True}
+        oracle.call('ide_find_class', {**request, 'query': 'Other'})
+        destination = connect(self.root / 'next.sqlite')
+        self.addCleanup(destination.close)
+        destination.executescript(SCHEMA)
+        with self.assertRaisesRegex(ToolError, 'different source or MCP snapshot'):
+            restore_oracle_evidence(destination, self.root / 'evidence.sqlite',
+                                    {**metadata, 'inventory_sha256': 'changed'}, server)
+        restore_oracle_evidence(destination, self.root / 'evidence.sqlite', metadata, server)
+        self.assertEqual(destination.execute('SELECT count(*) FROM checks').fetchone()[0], 0)
+        self.assertEqual(destination.execute('SELECT count(*) FROM oracle_cache').fetchone()[0], 1)
+        live = Mock()
+        live.call.return_value = {'classes': []}
+        replay = InvocationOracle(live, destination)
+        self.assertEqual(replay.call('ide_find_class', request)['classes'][0]['name'], 'Example')
+        live.call.assert_not_called()
+        replay.call('ide_find_class', {**request, 'query': 'Other'})
+        live.call.assert_called_once()
+        with self.state:
+            self.state.execute("UPDATE oracle_responses SET response_json='{}'")
+        with self.assertRaisesRegex(ToolError, 'identity does not match'):
+            restore_oracle_evidence(destination, self.root / 'evidence.sqlite', metadata, server)
 
     def test_repeated_captures_store_one_payload_and_preserve_all_ordered_operations(self):
         oracle = InvocationOracle(self.client, self.state)
