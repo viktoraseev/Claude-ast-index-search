@@ -4641,6 +4641,39 @@ impl Builder {
                 .is_empty()
     }
 
+    fn java_hierarchy_is_known(&self, class: u32) -> bool {
+        let mut pending = vec![class];
+        let mut visited = HashSet::new();
+        while let Some(class) = pending.pop() {
+            if !visited.insert(class) {
+                continue;
+            }
+            if visited.len() > 1024 {
+                return false;
+            }
+            let symbol = &self.syms[class as usize];
+            let Some(parents) = self.files[symbol.file as usize]
+                .java
+                .as_ref()
+                .and_then(|java| java.parent_types_at(symbol.java_site))
+            else {
+                return false;
+            };
+            for parent in parents {
+                match self
+                    .resolve_java_type(class, self.namespace_of(class), parent, None)
+                    .as_slice()
+                {
+                    [parent] => pending.push(*parent),
+                    [] if self.java_lang_type(class, parent).as_deref()
+                        == Some("java::lang::Object") => {}
+                    _ => return false,
+                }
+            }
+        }
+        true
+    }
+
     fn java_field_targets(
         &self,
         source: u32,
@@ -5335,6 +5368,7 @@ impl Builder {
                     value: Box::new(JavaReceiver::Type(name.clone())),
                     name: name.clone(),
                     boundary: boundary.clone(),
+                    require_known_hierarchy: false,
                 };
                 self.java_value_receiver(source, &receiver, depth + 1)
             }
@@ -5342,13 +5376,28 @@ impl Builder {
                 value,
                 name,
                 boundary,
+                require_known_hierarchy,
             } => {
-                let targets = self.java_field_targets(
-                    source,
-                    &JavaReceiver::Type(boundary.clone()),
-                    name,
-                    depth + 1,
-                );
+                let boundary = JavaReceiver::Type(boundary.clone());
+                let targets = if *require_known_hierarchy {
+                    let classes = self.java_receiver_classes(source, &boundary, depth + 1);
+                    let [class] = classes.as_slice() else {
+                        return None;
+                    };
+                    if !self.java_hierarchy_is_known(*class) {
+                        return None;
+                    }
+                    self.walk_hierarchy_matching(*class, source, name, false, |target| {
+                        matches!(
+                            self.syms[target as usize].kind.as_str(),
+                            "property" | "constant"
+                        )
+                    })
+                    .map(|found| found.targets)
+                    .unwrap_or_default()
+                } else {
+                    self.java_field_targets(source, &boundary, name, depth + 1)
+                };
                 if targets.is_empty() {
                     Some((source, value.as_ref().clone()))
                 } else {
@@ -5360,13 +5409,7 @@ impl Builder {
                         .java
                         .as_ref()?
                         .member_receiver(&symbol.name, symbol.line, symbol.java_site)?;
-                    self.java_member_projection(
-                        source,
-                        &JavaReceiver::Type(boundary.clone()),
-                        *target,
-                        template,
-                        depth + 1,
-                    )
+                    self.java_member_projection(source, &boundary, *target, template, depth + 1)
                 }
             }
             JavaReceiver::Field { receiver, name } => {

@@ -213,6 +213,7 @@ pub(super) enum JavaReceiver {
         value: Box<JavaReceiver>,
         name: String,
         boundary: String,
+        require_known_hierarchy: bool,
     },
     /// An undeclared syntax name may be an inherited field or a type qualifier.
     /// Only graph binding can prove the field exists.
@@ -1873,6 +1874,7 @@ fn captured_field(
 ) -> Option<JavaReceiver> {
     let mut ancestor = node.parent();
     let mut boundary = None;
+    let mut require_known_hierarchy = false;
     while let Some(scope) = ancestor {
         if let Some(bindings) = scopes.get(&scope.id()).and_then(|scope| scope.get(name)) {
             if let Some(binding) = bindings
@@ -1883,25 +1885,44 @@ fn captured_field(
                 if !binding.field {
                     return None;
                 }
-                let value = binding
+                let mut value = binding
                     .inferred
                     .clone()
                     .or_else(|| binding.declared.clone().map(JavaReceiver::Type))?;
+                if require_known_hierarchy {
+                    value = JavaReceiver::Declared {
+                        receiver: Box::new(value),
+                        site: binding.site.clone()?,
+                    };
+                }
                 return Some(JavaReceiver::CapturedField {
                     value: Box::new(value),
                     name: name.to_owned(),
                     boundary: boundary?,
+                    require_known_hierarchy,
                 });
             }
         }
         if let Some(creation) = scope.parent().filter(|parent| {
             scope.kind() == "class_body" && parent.kind() == "object_creation_expression"
         }) {
+            if require_known_hierarchy {
+                return None;
+            }
             boundary = creation
                 .child_by_field_name("type")
                 .and_then(|ty| type_name(ty, source));
         } else if blocks_enclosing_fields(scope, source) {
-            return None;
+            let class = scope.parent()?;
+            if boundary.is_some()
+                || class.kind() != "class_declaration"
+                || class.child_by_field_name("superclass").is_none()
+                || is_static(class, source)
+            {
+                return None;
+            }
+            boundary = Some(text(class.child_by_field_name("name")?, source).to_owned());
+            require_known_hierarchy = true;
         }
         ancestor = scope.parent();
     }

@@ -2379,6 +2379,26 @@ class Probe {
 }
 
 #[test]
+fn enclosing_field_lookup_checks_inherited_shadowing() {
+    let source = r#"class Item { int leaf() { return 1; } }
+class Other { int shadowedLeaf() { return 2; } }
+class EmptyBase {}
+class ShadowBase { Other value; }
+class Probe {
+ Item value;
+ class Nested extends EmptyBase {
+  int read() { return value.leaf(); }
+ }
+ class Shadowed extends ShadowBase {
+  int shadowed() { return value.shadowedLeaf(); }
+ }
+}
+"#;
+    check_direct_callers(source, "leaf", &[("read", 8)]);
+    check_direct_callers(source, "shadowedLeaf", &[("shadowed", 11)]);
+}
+
+#[test]
 fn enclosing_fields_cannot_cross_a_static_or_inherited_shadow_boundary() {
     for declaration in ["static class Nested", "class Nested extends LibraryBase"] {
         check_direct_callers(
