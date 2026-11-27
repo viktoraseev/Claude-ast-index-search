@@ -198,6 +198,7 @@ class CycleTests(unittest.TestCase):
                 mcp_url="http://localhost/test", mcp_name="test", max_rounds=None,
                 pr_repo="owner/repository",
                 defer_pr=defer_pr,
+                java_dependency_root=[root / "dependency-a", root / "dependency-b"],
             )
             status = {"head": "before", "dirty": no_progress_once, "failed": False,
                       "agent_calls": 0, "edits": 0}
@@ -291,6 +292,8 @@ class CycleTests(unittest.TestCase):
             self.assertEqual(scan.call_count, (1 if resume or no_progress_once else 2) + int(stale_ready))
             self.assertEqual(ready.call_count, 2 + int(stale_ready))
             self.assertTrue(all(call.args[0].case_limit is None for call in scan.call_args_list))
+            for call in scan.call_args_list:
+                self.assertEqual(call.args[0].java_dependency_root, arguments.java_dependency_root)
             self.assertIn(("git", "add", "--", "src/fix.rs"), commands)
             self.assertIn(("git", "push", "origin", "feature"), commands)
             self.assertEqual(sum(command[:4] == ("cargo", "test", "--release", "--workspace") for command in commands),

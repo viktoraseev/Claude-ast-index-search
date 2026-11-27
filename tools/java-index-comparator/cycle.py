@@ -437,6 +437,7 @@ def run(arguments: argparse.Namespace) -> int:
                             timeout=arguments.timeout, case_limit=None, problem_limit=100,
                             text_mode=getattr(arguments, 'text_mode', 'batch'),
                             mcp_idea_model=getattr(arguments, 'mcp_idea_model', None),
+                            java_dependency_root=dependencies,
                         )
                         summary = scan(scan_arguments)
                         print(canonical_json({**{key: summary[key] for key in ("counts", "remaining_checks", "unimplemented_features", "complete")},
