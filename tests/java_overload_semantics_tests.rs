@@ -335,6 +335,22 @@ class GenericProbe {
     // same-named type exists in the caller's package.
     for (path, source) in [
         (
+            "fixture/ProjectedOverload.java",
+            r#"package fixture;
+import java.util.Collection;
+record Pair<K, V>(K key, V value) {}
+abstract class Batch<K, V> implements Collection<Pair<K, V>> {}
+class Buffer<T> {
+ void append(T value) {}
+ void append(Collection<T> values) {}
+}
+class ProjectedOverload<K, V> {
+ private Buffer<Pair<K, V>> buffer;
+ void append(Batch<K, V> values) { buffer.append(values); }
+}
+"#,
+        ),
+        (
             "foreign/Value.java",
             "package foreign; public class Value {}\n",
         ),
@@ -403,6 +419,12 @@ class Scoped {
             "choose",
             "fixture/Scoped.java",
             vec![3],
+        ),
+        (
+            "fixture.ProjectedOverload.append",
+            "append",
+            "fixture/ProjectedOverload.java",
+            vec![7],
         ),
     ] {
         let document: serde_json::Value = serde_json::from_slice(&run(

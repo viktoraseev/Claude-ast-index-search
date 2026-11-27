@@ -3356,38 +3356,52 @@ impl Builder {
                 ))
             }
             JavaReceiver::Parameter(parameter) => {
-                let symbol = &self.syms[target as usize];
-                let java = self.files[symbol.file as usize].java.as_ref()?;
-                // A method parameter can shadow a class parameter with the same name.
-                if java
-                    .parameter_index(&symbol.name, symbol.line, symbol.java_site, parameter)
-                    .is_some()
-                {
-                    return None;
-                }
-                let class = self.class_scope(target)?;
-                let class_symbol = &self.syms[class as usize];
-                let index = java.parameter_index(
-                    &class_symbol.name,
-                    class_symbol.line,
-                    class_symbol.java_site,
-                    parameter,
-                )?;
-                let owner = &self.syms[source as usize];
-                let source_java = self.files[owner.file as usize].java.as_ref()?;
-                let call = source_java
-                    .expression_call(&owner.name, owner.line, owner.java_site, line, name)?
-                    .as_ref()?;
-                if self.java_receiver_classes(source, &call.receiver, 0) != [class] {
-                    return None;
-                }
                 let (owner, value) =
-                    self.java_argument_receiver(source, &call.receiver, index, 0)?;
+                    self.java_formal_class_argument(source, target, name, line, parameter)?;
                 let (owner, ty) = self.java_receiver_invocation_type(owner, &value)?;
                 self.java_invocation_identity(owner, &ty, 0)
             }
             _ => None,
         }
+    }
+
+    fn java_formal_class_argument(
+        &self,
+        source: u32,
+        target: u32,
+        name: &str,
+        line: i64,
+        parameter: &str,
+    ) -> Option<(u32, JavaReceiver)> {
+        let symbol = &self.syms[target as usize];
+        let java = self.files[symbol.file as usize].java.as_ref()?;
+        if java
+            .parameter_index(&symbol.name, symbol.line, symbol.java_site, parameter)
+            .is_some()
+        {
+            return None;
+        }
+        let class = self.class_scope(target)?;
+        let declaration = &self.syms[class as usize];
+        java.parameter_index(
+            &declaration.name,
+            declaration.line,
+            declaration.java_site,
+            parameter,
+        )?;
+        let owner = &self.syms[source as usize];
+        let call = self.files[owner.file as usize]
+            .java
+            .as_ref()?
+            .expression_call(&owner.name, owner.line, owner.java_site, line, name)?
+            .as_ref()?;
+        self.java_member_projection(
+            source,
+            &call.receiver,
+            target,
+            &JavaReceiver::Parameter(parameter.to_owned()),
+            0,
+        )
     }
 
     fn java_contextual_formals(
@@ -3587,6 +3601,37 @@ impl Builder {
                             standalone
                         }
                     });
+            let conversion = conversion.or_else(|| {
+                let java = self.files[symbol.file as usize].java.as_ref()?;
+                let JavaReceiver::Parameter(parameter) =
+                    java.reference_parameter(&symbol.name, symbol.line, symbol.java_site, index)?
+                else {
+                    return None;
+                };
+                let (context, formal) =
+                    self.java_formal_class_argument(source, target, name, line, parameter)?;
+                let formals = self.java_receiver_classes(context, &formal, 0);
+                let [formal] = formals.as_slice() else {
+                    return None;
+                };
+                if self.syms[*formal as usize].kind != "class" {
+                    return None;
+                }
+                let inputs = match input.as_ref()? {
+                    InvocationArgument::Type(ty) => {
+                        self.java_invocation_classes(source, ty.split('<').next()?, None)
+                    }
+                    InvocationArgument::Value(
+                        value @ (JavaReceiver::Declared { .. } | JavaReceiver::Parameterized { .. }),
+                    ) => self.java_receiver_classes(source, value, 0),
+                    _ => return None,
+                };
+                let [input] = inputs.as_slice() else {
+                    return None;
+                };
+                // Incompatible nominal classes rule out every generic specialization.
+                (self.java_class_widens(*input, *formal) == Some(false)).then_some(false)
+            });
             match conversion {
                 Some(false) => return Some(false),
                 Some(true) => {}
