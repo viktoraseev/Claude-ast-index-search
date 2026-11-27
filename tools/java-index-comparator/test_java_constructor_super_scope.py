@@ -174,6 +174,46 @@ class Child extends Item {
         self.assertEqual(result['verdict'], 'pass', result['error'])
         self.assertEqual(json.loads(result['expected_json'])['items'], [])
 
+    def test_unqualified_super_cannot_call_unimported_nested_type_in_another_file(self):
+        (self.root / 'Probe.java').write_text('''package fixture;
+class Host {
+ static class RuntimeException {
+  RuntimeException(String value) {}
+ }
+}
+''')
+        (self.root / 'Child.java').write_text('''package fixture;
+class Child extends RuntimeException {
+ Child() { super("value"); }
+}
+''')
+        subprocess.run(['javac', '-d', str(self.directory / 'compiled'),
+                        str(self.root / 'Probe.java'), str(self.root / 'Child.java')],
+                       check=True, capture_output=True, timeout=30)
+        self.fixture.cli('rebuild', '--force')
+        self.plan()
+
+        def response(tool, request):
+            if tool == 'ide_call_hierarchy':
+                return {'element': {'file': 'Probe.java', 'line': 4}, 'calls': []}
+            if tool == 'ide_find_references':
+                return {'resolvedSymbol': {'kind': 'constructor', 'name': 'RuntimeException',
+                                          'file': 'Probe.java', 'line': 4},
+                        'usages': [], 'totalIsExact': True, 'hasMore': False}
+            self.assertEqual(tool, 'ide_find_definition')
+            if request.get('file') == 'Child.java' or request['symbol'] == 'fixture.Child':
+                return {'file': 'Child.java', 'line': 2, 'column': 7, 'symbolName': 'Child'}
+            self.assertEqual(request['symbol'], 'fixture.Host.RuntimeException')
+            return {'file': 'Probe.java', 'line': 3, 'symbolName': 'RuntimeException'}
+
+        self.oracle.call.side_effect = response
+        result = self.check_name('RuntimeException')
+        self.assertEqual(result['verdict'], 'pass', result['error'])
+        self.assertEqual(json.loads(result['expected_json'])['items'], [])
+        self.assertTrue(any(call.args[1].get('file') == 'Child.java'
+                            for call in self.oracle.call.call_args_list
+                            if call.args[0] == 'ide_find_definition'))
+
     def test_qualified_generic_parent_and_enclosing_instance_keep_super_alias(self):
         source = self.root / 'Probe.java'
         source.write_text('''class Outer<T> {

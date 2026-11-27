@@ -921,6 +921,29 @@ def constructor_type_reference_owners(fixture, check, known, types=None):
     return len(known) - before
 
 
+def super_type_outside_lexical_scope(path, call, types, document):
+    """Exclude types that an unqualified extends cannot bring into scope."""
+    if call.get('parent_simple') is not True:
+        return False
+    package, imports = document.get('package'), document.get('imports')
+    if not isinstance(package, str) or not isinstance(imports, list) or any(
+        not isinstance(item, str) or item.endswith('.*') for item in imports
+    ):
+        return False
+    for (target_path, _, _), (owner, _) in types.items():
+        qualified = owner.get('qualified_name')
+        if not isinstance(qualified, str) or target_path == path \
+                or any(item.rpartition('.')[2] == call['constructor_type'] for item in imports):
+            return False
+        if owner.get('top_level') is True:
+            if qualified.rpartition('.')[0] in (package, 'java.lang'):
+                return False
+        elif owner.get('top_level') is not False or call.get('parent_enclosing_inheritance') is not False:
+            # Nested callers can see member types of their enclosing classes.
+            return False
+    return True
+
+
 def constructor_super_owners(fixture, check, known, types):
     """Bind explicit and implicit super calls through the Java extends type."""
     if not types:
@@ -937,6 +960,7 @@ def constructor_super_owners(fixture, check, known, types):
     for (path,) in paths:
         entries = fixture.structure(path)
         parents = {}
+        document = None
         for call in entries:
             if call.get('name') != 'super' or not constructor_usage(call, name):
                 continue
@@ -968,7 +992,7 @@ def constructor_super_owners(fixture, check, known, types):
                     definition = fixture.client.call('ide_find_definition', request)
                 except McpRemoteError:
                     parents[parent] = None
-                    unresolved = True
+                    exact = False
                 else:
                     fixture.oracle_store.page(check['id'], page, 'ide_find_definition', request, definition)
                     page += 1
@@ -978,10 +1002,13 @@ def constructor_super_owners(fixture, check, known, types):
                         and not any(definition.get(flag) for flag in ('stale', 'truncated', 'incomplete'))
                         and definition.get('symbolName') == name and source is not None
                         and type(definition.get('line')) is int and type(definition.get('column')) is int)
-                    unresolved |= not exact
                     parents[parent] = ((source.relative_to(fixture.root).as_posix(),
                                         definition['line'], definition['column'])
                                        if exact and source.is_relative_to(fixture.root) else None)
+                if not exact:
+                    if document is None:
+                        document = structure_server(fixture.database.parent).read(fixture.root / path, document=True)
+                    unresolved |= not super_type_outside_lexical_scope(path, call, types, document)
             target = parents[parent]
             if target in types:
                 if not any(accepts_source_arity(constructor, {'arguments': arguments})

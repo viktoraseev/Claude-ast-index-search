@@ -138,8 +138,21 @@ public class JavaStructure {
                     String name = parent instanceof IdentifierTree identifier ? identifier.getName().toString()
                         : parent instanceof MemberSelectTree member ? member.getIdentifier().toString() : null;
                     if (name == null) return "";
+                    boolean enclosingInheritance = false;
+                    boolean foundOwner = false;
+                    for (TreePath path = getCurrentPath(); path != null; path = path.getParentPath()) {
+                        if (path.getLeaf() == owner) foundOwner = true;
+                        else if (foundOwner && path.getLeaf() instanceof ClassTree enclosing
+                            && (enclosing.getExtendsClause() != null || !enclosing.getImplementsClause().isEmpty()
+                                || enclosing.getSimpleName().isEmpty())) {
+                            enclosingInheritance = true;
+                            break;
+                        }
+                    }
                     int position = end(parent) - name.length();
                     return ",\"constructor_type\":" + quote(name)
+                        + ",\"parent_simple\":" + (parent instanceof IdentifierTree)
+                        + ",\"parent_enclosing_inheritance\":" + (!foundOwner || enclosingInheritance)
                         + ",\"parent_line\":" + unit.getLineMap().getLineNumber(position)
                         + ",\"parent_column\":" + (position - source.lastIndexOf('\n', position - 1));
                 }
@@ -320,7 +333,8 @@ public class JavaStructure {
                         };
                         int position = start(tree) + anchor.start(1);
                         String extra = ",\"type_kind\":" + quote(tree.getKind().name())
-                            + ",\"type_start\":" + start(tree);
+                            + ",\"type_start\":" + start(tree)
+                            + ",\"top_level\":" + (getCurrentPath().getParentPath().getLeaf() == unit);
                         if (tree.getKind() == Tree.Kind.RECORD)
                             extra += ",\"record_arity\":" + recordComponents(tree).size()
                                 + ",\"record_owner_start\":" + start(tree);
@@ -422,8 +436,10 @@ public class JavaStructure {
             List<String> imports = new ArrayList<>();
             for (ImportTree declaration : unit.getImports())
                 imports.add(quote(importIdentifier(declaration.getQualifiedIdentifier())));
+            String packageName = unit.getPackageName() == null ? "" : unit.getPackageName().toString();
             return "{\"entries\":[" + String.join(",", entries)
-                + "],\"imports\":[" + String.join(",", imports) + "]}";
+                + "],\"package\":" + quote(packageName)
+                + ",\"imports\":[" + String.join(",", imports) + "]}";
         }
     }
 
