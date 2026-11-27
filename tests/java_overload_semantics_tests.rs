@@ -213,8 +213,8 @@ class Other {}
     )
     .unwrap();
     // Crossed is deliberately ambiguous Java; its graph must retain both
-    // declarations. Unknown return/library types and colliding line rows must
-    // likewise never turn incomplete syntax evidence into a scoped edge.
+    // declarations. Unknown return/library types must likewise keep their
+    // candidates. Each same-line call with known arguments resolves separately.
     fs::write(
         root.path().join("MoreProbe.java"),
         r#"package fixture;
@@ -282,7 +282,7 @@ class MoreProbe {
                 assert_eq!(edge["other"]["path"], "More.java");
                 assert_eq!(
                     edge["confidence"],
-                    if lines.len() == 1 {
+                    if lines.len() == 1 || name == "collide" {
                         "scoped"
                     } else {
                         "ambiguous"
