@@ -204,6 +204,27 @@ class CallHierarchyContractsTests(unittest.TestCase):
         self.assertEqual(json.loads(result['expected_json'])['items'],
                          [['Probe.java', 4, 'entry'], ['Use.java', 3, 'read']])
 
+    def test_same_named_accessors_share_exact_alias_probes(self):
+        (self.root / 'Leaf.java').write_text('record Leaf(int leaf) {}\n')
+        (self.root / 'Other.java').write_text('record Other(int leaf) {}\n')
+        (self.root / 'Use.java').write_text('class Use { int read(Leaf a, Other b) { return a.leaf() + b.leaf(); } }\n')
+        self.fixture.text_cli('rebuild', '--force')
+        self.plan()
+        anchors = self.state.execute("SELECT * FROM call_hierarchy_anchors WHERE kind='accessor' ORDER BY path").fetchall()
+        self.state.execute("DELETE FROM call_hierarchy_usage_anchors WHERE path<>'Use.java'")
+        sites = self.state.execute("SELECT * FROM call_hierarchy_usage_anchors WHERE name='leaf' AND path='Use.java' ORDER BY column").fetchall()
+        selections = {site['column']: dict(file=anchor['path'], line=anchor['line'], column=anchor['column'])
+                      for site, anchor in zip(sites, anchors, strict=True)}
+        self.oracle.call.side_effect = lambda _, request: {'element': selections[request['column']], 'calls': []}
+        check = self.state.execute('SELECT * FROM checks WHERE feature=? AND subject=?', (contracts.FEATURE, 'leaf')).fetchone()
+        probes = {}
+        page = 0
+        for anchor in anchors:
+            response, page = contracts.accessor_response(self.fixture, check, anchor, page, probes)
+            self.assertEqual(response['element']['file'], anchor['path'])
+        self.assertEqual(self.oracle.call.call_count, 2)
+        self.assertEqual(page, 2)
+
     def test_accessor_method_reference_in_field_initializer_supplements_a_successful_hierarchy(self):
         (self.root / 'Leaf.java').write_text('record Leaf(int leaf) {}\n')
         (self.root / 'Use.java').write_text('class Use {\n java.util.function.ToIntFunction<Leaf> read = Leaf::leaf;\n}\n')

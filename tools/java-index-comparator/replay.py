@@ -479,6 +479,7 @@ def replay(evidence: Path, root: Path, binary: Path, output: Path, limit: int = 
             snapshot_copied = False
             fixture = None
             hierarchy_ready = False
+            has_shared_accessor_probes = source.execute("SELECT 1 FROM sqlite_master WHERE name='call_hierarchy_shared_accessor_probes'").fetchone()
             has_text_snapshot = source.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='text_snapshot_dependencies'").fetchone()
             # The streamed cursor must use a separate connection so refreshing a
             # case can create and drop temporary request indexes on source.
@@ -542,6 +543,9 @@ def replay(evidence: Path, root: Path, binary: Path, output: Path, limit: int = 
                 if check['feature'] == 'explore:semantic-resolution':
                     from explore_acceptance import replay_children
                     replay_children(fixture, source)
+                fixture._legacy_accessor_pages = check['feature'] == call_hierarchy_contracts.FEATURE and not (
+                    has_shared_accessor_probes and source.execute(
+                        'SELECT 1 FROM call_hierarchy_shared_accessor_probes WHERE check_id=?', (check['id'],)).fetchone())
                 fixture.evaluate(check)
                 try:
                     oracle.assert_consumed()

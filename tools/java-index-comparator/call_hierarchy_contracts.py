@@ -50,6 +50,7 @@ CREATE TABLE IF NOT EXISTS call_hierarchy_usage_anchors(
  PRIMARY KEY(name,path,line,column)
 );
 CREATE INDEX IF NOT EXISTS call_hierarchy_usage_path ON call_hierarchy_usage_anchors(path);
+CREATE TABLE IF NOT EXISTS call_hierarchy_shared_accessor_probes(check_id TEXT PRIMARY KEY);
 CREATE TABLE IF NOT EXISTS call_hierarchy_planned_sources(
  path TEXT PRIMARY KEY, sha256 TEXT NOT NULL
 );
@@ -172,18 +173,22 @@ def native_callers(fixture, check):
     return actual
 
 
-def accessor_response(fixture, check, anchor, page):
+def accessor_response(fixture, check, anchor, page, probes=None):
     """An implicit getter has no method declaration token in source.
 
     Resolve a real source usage through MCP, and accept only its exact
     component anchor. A missing anchor remains unsupported, never empty truth.
     """
     fixture._accessor_reference_anchors = {}
+    target = anchor['path'], anchor['line'], anchor['column']
     positions = fixture.state.execute('''SELECT path,line,column FROM call_hierarchy_usage_anchors
         WHERE name=? ORDER BY path,line,column''', (anchor['name'],))
     for count, (path, line, column) in enumerate(positions):
         if count >= MAX_CALLERS:
             raise UnsupportedHierarchy('implicit accessor alias search exceeded bounded contract')
+        position = path, line, column
+        if probes is not None and position in probes and probes[position] != target:
+            continue
         request = dict(project_path=str(fixture.root), file=path, line=line, column=column,
                        direction='callers', depth=1, scope='project_files', includeGenerated=True)
         try:
@@ -192,19 +197,25 @@ def accessor_response(fixture, check, anchor, page):
             # InvocationOracle durably captures the remote failure. An error
             # is not a negative result; only a successful exact anchor binds.
             continue
-        fixture.oracle_store.page(check['id'], page, 'ide_call_hierarchy', request, response)
-        page += 1
+        if probes is None or position not in probes:
+            fixture.oracle_store.page(check['id'], page, 'ide_call_hierarchy', request, response)
+            page += 1
         selected = response.get('element', {}) if isinstance(response, dict) else {}
         selected_file = selected.get('file')
         if not isinstance(selected_file, str):
             raise UnsupportedHierarchy('MCP accessor alias response lacks a declaration path')
         selected_path = Path(selected_file)
         selected_path = (selected_path if selected_path.is_absolute() else fixture.root / selected_path).resolve()
+        cacheable = probes is not None and not any(response.get(flag) for flag in
+            ('stale', 'truncated', 'hasMore', 'nextCursor', 'incomplete'))
         if not selected_path.is_relative_to(fixture.root):
+            if cacheable:
+                probes[position] = None
             continue
-        if selected_path.relative_to(fixture.root).as_posix() == anchor['path'] \
-                and selected.get('line') == anchor['line'] \
-                and selected.get('column') == anchor['column']:
+        identity = selected_path.relative_to(fixture.root).as_posix(), selected.get('line'), selected.get('column')
+        if cacheable:
+            probes[position] = identity
+        if identity == target:
             fixture._accessor_reference_anchors = {
                 (anchor['name'], anchor['path'], anchor['line'], anchor['column']): (path, line, column)}
             return response, page
@@ -415,7 +426,7 @@ def hierarchy_owner_has_call(fixture, identity, name):
                for entry in entries)
 
 
-def anchor_owners(fixture, check, anchor, *, exact_member=False, pending_methods=None):
+def anchor_owners(fixture, check, anchor, *, exact_member=False, pending_methods=None, accessor_probes=None):
     """Bind one callable declaration; never union another same-name member."""
     expected = set()
     queries = fixture.state.execute(
@@ -426,7 +437,7 @@ def anchor_owners(fixture, check, anchor, *, exact_member=False, pending_methods
                    scope='project_files', includeGenerated=anchor['kind'] == 'accessor')
     if anchor['kind'] == 'accessor':
         try:
-            response, queries = accessor_response(fixture, check, anchor, queries)
+            response, queries = accessor_response(fixture, check, anchor, queries, accessor_probes)
         except UnsupportedHierarchy:
             expected.update(callable_reference_owners(fixture, check, anchor))
             if len(expected) > MAX_CALLERS:
@@ -1120,15 +1131,19 @@ def exercise(fixture, check):
     narrowed_overrides = 0
     unresolved_source_scope = False
     pending_methods = []
+    accessor_probes = None if getattr(fixture, '_legacy_accessor_pages', False) else {}
     inspected_caller_files = {}
     with fixture.state:
+        if accessor_probes is not None:
+            fixture.state.execute('INSERT OR IGNORE INTO call_hierarchy_shared_accessor_probes VALUES (?)', (check['id'],))
         fixture.state.execute('DELETE FROM call_hierarchy_source_scopes WHERE check_id=?', (check['id'],))
         fixture.state.execute('DELETE FROM call_hierarchy_constructor_proofs WHERE check_id=?', (check['id'],))
         fixture.state.execute('DELETE FROM call_hierarchy_jdk_conflicts WHERE check_id=?', (check['id'],))
     for anchor in fixture.state.execute(
         'SELECT * FROM call_hierarchy_anchors WHERE name=? ORDER BY path,line,column,kind',
         (check['subject'],)):
-        owners, narrow_override = anchor_owners(fixture, check, anchor, pending_methods=pending_methods)
+        owners, narrow_override = anchor_owners(fixture, check, anchor, pending_methods=pending_methods,
+                                                accessor_probes=accessor_probes)
         local_only = all(owner[0] == anchor['path'] for owner in owners)
         if anchor['kind'] == 'constructor' and not constructor_has_lexical_type(fixture, anchor) \
                 and (not owners or local_only and constructor_has_cross_file_sites(fixture, anchor)):
