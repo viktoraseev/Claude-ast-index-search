@@ -627,7 +627,7 @@ def type_source_scope(fixture, check, source_path, location, owners, role):
     return confirmed
 
 
-def constructor_caller_source_scopes(fixture, check, anchor, owners):
+def constructor_caller_source_scopes(fixture, check, anchor, owners, inspected):
     """Some cross-file callers do not establish scope for every caller file.
 
     Independently inventoried constructor syntax in an unreported file needs
@@ -643,8 +643,16 @@ def constructor_caller_source_scopes(fixture, check, anchor, owners):
             raise UnsupportedHierarchy('constructor caller source scope inventory exceeded bounded contract')
         if path in reported_paths:
             continue
+        if path in inspected:
+            file_confirmed, site_count = inspected[path]
+            probes += site_count
+            if probes > MAX_CALLERS:
+                raise UnsupportedHierarchy('constructor caller source scope probes exceeded bounded contract')
+            confirmed = file_confirmed and confirmed
+            continue
         entries = fixture.structure(path)
         seen = set()
+        file_confirmed = True
         for entry in entries:
             if not constructor_usage(entry, anchor['name']):
                 continue
@@ -663,7 +671,9 @@ def constructor_caller_source_scopes(fixture, check, anchor, owners):
             if probes > MAX_CALLERS:
                 raise UnsupportedHierarchy('constructor caller source scope probes exceeded bounded contract')
             if not type_source_scope(fixture, check, path, location, candidates, 'caller'):
-                confirmed = False
+                file_confirmed = False
+        inspected[path] = file_confirmed, len(seen)
+        confirmed = file_confirmed and confirmed
     return confirmed
 
 
@@ -1085,6 +1095,7 @@ def exercise(fixture, check):
     narrowed_overrides = 0
     unresolved_source_scope = False
     pending_methods = []
+    inspected_caller_files = {}
     with fixture.state:
         fixture.state.execute('DELETE FROM call_hierarchy_source_scopes WHERE check_id=?', (check['id'],))
         fixture.state.execute('DELETE FROM call_hierarchy_constructor_proofs WHERE check_id=?', (check['id'],))
@@ -1099,7 +1110,7 @@ def exercise(fixture, check):
             if not constructor_source_scope(fixture, check, anchor):
                 unresolved_source_scope = True
         elif anchor['kind'] == 'constructor' and not local_only:
-            if not constructor_caller_source_scopes(fixture, check, anchor, owners):
+            if not constructor_caller_source_scopes(fixture, check, anchor, owners, inspected_caller_files):
                 unresolved_source_scope = True
         expected.update(owners)
         if len(expected) > MAX_CALLERS:
@@ -1143,7 +1154,7 @@ def exercise(fixture, check):
         for count, anchor in enumerate(anchors):
             if count >= MAX_CALLERS:
                 raise UnsupportedHierarchy('constructor source scope inventory exceeded bounded contract')
-            if not constructor_caller_source_scopes(fixture, check, anchor, set()):
+            if not constructor_caller_source_scopes(fixture, check, anchor, set(), inspected_caller_files):
                 unresolved_source_scope = True
     if unresolved_source_scope and actual == expected:
         raise UnsupportedHierarchy('constructor oracle source scope is unresolved; equality cannot establish MCP equivalence')

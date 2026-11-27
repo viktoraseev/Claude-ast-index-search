@@ -64,6 +64,22 @@ class ConstructorCallerScopeTests(unittest.TestCase):
 
         self.oracle.call.side_effect = response
 
+    def test_constructor_anchors_reuse_caller_scope_without_hiding_failure(self):
+        self.prepare()
+        check = self.state.execute('SELECT * FROM checks WHERE feature=? AND subject=?',
+                                   (contracts.FEATURE, 'Item')).fetchone()
+        anchor = {'name': 'Item', 'path': 'Probe.java'}
+        reported = {('Known.java', 3, 'create')}
+        inspected = {}
+        self.assertFalse(contracts.constructor_caller_source_scopes(
+            self.fixture, check, anchor, reported, inspected))
+        self.assertFalse(contracts.constructor_caller_source_scopes(
+            self.fixture, check, {**anchor, 'path': 'Known.java'}, reported, inspected))
+        self.assertEqual(self.oracle.call.call_count, 1)
+        self.assertEqual(self.state.execute(
+            'SELECT status FROM call_hierarchy_source_scopes WHERE check_id=?', (check['id'],)
+        ).fetchone()[0], 'unresolved')
+
     def test_missing_caller_scope_retains_real_edges_and_cannot_become_a_partial_pass(self):
         self.prepare()
         actual = self.fixture.cli('call-tree', 'Item', '--depth', '1', '--in-file', '.java')
