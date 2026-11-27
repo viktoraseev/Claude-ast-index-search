@@ -570,7 +570,8 @@ def declaration_keys(items: list[dict[str, Any]], root: Path, name: str) -> Coun
 class Fixture:
     def __init__(self, root: Path, binary: Path, database: Path, state: sqlite3.Connection, client: Any,
                  *, schedule_followups: bool = True, batch_text: bool = False,
-                 symbol_initials: set[str] | None = None, dependency_graph: Path | None = None):
+                 symbol_initials: set[str] | None = None, dependency_graph: Path | None = None,
+                 reuse_search_output: bool = False):
         self.root, self.binary, self.state, self.client = root, binary, state, client
         client_metrics = getattr(client, 'metrics', None)
         self.metrics = client_metrics if isinstance(client_metrics, Metrics) else Metrics(state)
@@ -594,6 +595,7 @@ class Fixture:
         self._text_snapshot = None
         self.symbol_initials = symbol_initials
         self._symbol_prefetch_ready = False
+        self.reuse_search_output = reuse_search_output
         self._reference_counts_ready = False
         self._lifecycle_results = None
         self._lifecycle_error = None
@@ -1017,13 +1019,27 @@ class Fixture:
         expected = self.validate_navigation(check, check['subject'], expected, actual_keys)
         return expected, actual, declaration_keys(expected, self.root, check['subject']), actual_keys
 
+    def native_search_output(self, query: str):
+        # The completed navigation check records the exact unmodified CLI
+        # response for this immutable audit epoch.
+        if self.reuse_search_output:
+            captured = self.state.execute("""
+                SELECT actual_json FROM checks
+                WHERE feature='search' AND subject=? AND status='complete'
+                  AND actual_json IS NOT NULL
+            """, (query,)).fetchone()
+            if captured is not None:
+                self.metrics.record('cli.search_reuse')
+                return json.loads(captured[0])
+        return self.cli('search', query, '--limit', '1000000')
+
     def search_files_check(self, check: sqlite3.Row):
         name = check['subject']
         expected = self.paginated(check['id'], 'ide_find_file', {
             'project_path': str(self.root), 'query': name, 'scope': 'project_files',
             'includeGenerated': False, 'pageSize': 500,
         }, 'files')
-        actual = self.cli('search', name, '--limit', '1000000')
+        actual = self.native_search_output(name)
         def paths(items, *, oracle=False):
             return {relative_path(item['path'], self.root) for item in items
                     if item['path'].endswith('.java') and (not oracle or name.lower() in item['path'].lower())}
@@ -1098,7 +1114,7 @@ class Fixture:
             if len(items) != int(header[1]) or len(items) >= 1000000:
                 raise Unsupported('incomplete annotations output')
         else:
-            actual = self.cli('search', query, '--limit', '1000000')
+            actual = self.native_search_output(query)
             items = complete_items(actual, 'content_matches')
         return expected, actual, location_keys(expected, self.root), location_keys(items, self.root)
 
@@ -1555,7 +1571,7 @@ class Fixture:
             WHERE normalized >= ? AND normalized < ?
             ORDER BY frequency DESC,name
         ''', (prefix, prefix + b'\xff'))]
-        actual = self.cli('search', query, '--limit', '1000000')
+        actual = self.native_search_output(query)
         items = complete_items(actual, 'references')
         actual_keys = {(index, item['name'], item['usage_count']) for index, item in enumerate(items)}
         return expected, actual, {(index, *item) for index, item in enumerate(expected)}, actual_keys
@@ -3228,7 +3244,7 @@ def scan_locked(arguments: argparse.Namespace) -> dict[str, Any]:
         candidates = java_identifier_candidates(root)
         fixture = Fixture(root, binary, database, state, InvocationOracle(client, state, metrics=metrics),
                           batch_text=text_mode == 'batch', symbol_initials={name[0] for name in candidates},
-                          dependency_graph=dependency_graph)
+                          dependency_graph=dependency_graph, reuse_search_output=True)
         help_text = run_command([str(binary), "--help"], root, fixture.environment)
         plan(state, source_files, help_text, candidates, root, java_only=True)
         call_hierarchy_contracts.plan_methods(state, root, source_files, fixture.structure)

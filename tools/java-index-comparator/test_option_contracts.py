@@ -12,6 +12,32 @@ from common import connect
 
 
 class OptionContracts(unittest.TestCase):
+    def test_secondary_search_checks_reuse_only_an_exact_completed_cli_response(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            root = directory / 'project'
+            root.mkdir()
+            (root / 'Example.java').write_text(
+                'class Example { int leaf() { return 1; } int use() { return leaf(); } }\n')
+            binary = Path(os.environ.get('AST_INDEX_TEST_BINARY', 'target/release/ast-index')).resolve()
+            database = directory / 'index.sqlite'
+            build_ast_index(str(binary), root, database, 'search-output')
+            state = connect(directory / 'checks.sqlite')
+            self.addCleanup(state.close)
+            state.executescript(SCHEMA)
+            fixture = Fixture(root, binary, database, state, None, reuse_search_output=True)
+            captured = fixture.native_search_output('leaf')
+            with state:
+                state.execute("""INSERT INTO checks(id,feature,subject,status,verdict,actual_json)
+                    VALUES ('source','search','leaf','complete','pass',?)""", (json.dumps(captured),))
+            with patch.object(fixture, 'cli', wraps=fixture.cli) as native:
+                _, actual, expected_keys, actual_keys = fixture.search_aggregation_check({'subject': 'leaf'})
+                self.assertEqual(actual, captured)
+                self.assertEqual(expected_keys, actual_keys)
+                native.assert_not_called()
+                fixture.native_search_output('Leaf')
+                native.assert_called_once_with('search', 'Leaf', '--limit', '1000000')
+
     def test_reference_prefixes_preserve_exact_case_counts_and_unicode_lowering(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
