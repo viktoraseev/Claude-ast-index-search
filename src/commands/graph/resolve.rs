@@ -6088,6 +6088,8 @@ impl Builder {
                                 symbol.java_site,
                                 *parameter,
                             )?;
+                        let inherited = self.java_forwarded_function_callback(target, callback);
+                        let callback = inherited.as_ref().unwrap_or(callback);
                         let binding = match self.java_functional_arity(target, callback) {
                             Some(arity) if arity == *inputs => (
                                 target,

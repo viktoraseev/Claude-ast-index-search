@@ -609,6 +609,26 @@ class Probe {
 }
 
 #[test]
+fn a_forwarded_function_supplies_the_input_of_a_nested_lambda() {
+    check_direct_callers(
+        r#"import java.util.function.Function;
+record Item(int leaf) {}
+interface Mapper<T, R> extends Function<T, R> { R apply(T value); }
+class Option<T> {
+ <R> Option<R> flatMapO(Mapper<? super T, Option<R>> mapper) { return null; }
+}
+class Probe {
+ Option<Integer> use(Option<Item> source) {
+  return source.flatMapO(item -> { int value = item.leaf(); return null; });
+ }
+}
+"#,
+        "leaf",
+        &[("use", 8)],
+    );
+}
+
+#[test]
 fn an_unindexed_jdk_collection_does_not_introduce_a_project_superinterface() {
     check_direct_callers(
         r#"interface Path {}
