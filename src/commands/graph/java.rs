@@ -2095,6 +2095,24 @@ fn expression_receiver(
                         expression = parens;
                         parent = parens.parent();
                     }
+                    if let Some(ty) = parent
+                        .filter(|node| {
+                            node.kind() == "variable_declarator"
+                                && node.child_by_field_name("value") == Some(expression)
+                        })
+                        .and_then(|variable| variable.parent())
+                        .and_then(|declaration| declaration.child_by_field_name("type"))
+                    {
+                        let interface = generic_receiver_with_ground_target(
+                            ty, owner, source, 0, true, true,
+                        )
+                        .unwrap_or_else(|| typed(type_name(ty, source)));
+                        return JavaReceiver::FunctionalInput {
+                            interface: Box::new(interface),
+                            index,
+                            arity: bindings.len(),
+                        };
+                    }
                     if let Some(statement) = parent.filter(|node| {
                         node.kind() == "return_statement"
                             && node

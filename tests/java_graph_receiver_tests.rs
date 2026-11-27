@@ -1136,6 +1136,24 @@ fn implicit_record_accessor_return_type_binds_chained_calls() {
 }
 
 #[test]
+fn local_lambda_initializer_binds_the_declared_functional_input() {
+    check_direct_callers(
+        r#"record Box(Kind kind) {
+ enum Kind { VALUE; int leaf() { return 1; } }
+}
+interface Operation { int read(Box box); }
+class Probe {
+ void run() {
+  Operation callback = box -> box.kind().leaf();
+ }
+}
+"#,
+        "leaf",
+        &[("run", 6)],
+    );
+}
+
+#[test]
 fn lambda_capture_callers_keep_enclosing_method_ownership() {
     check_direct_callers(
         "class Item {\n int leaf() { return 1; }\n}\nclass Probe {\n Runnable use(Item value) { return () -> value.leaf(); }\n}\n",
