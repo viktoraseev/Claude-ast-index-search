@@ -2002,6 +2002,15 @@ fn recursive_java_call_through_a_chained_receiver_survives_graph_build() {
 }
 
 #[test]
+fn recursive_java_method_reference_keeps_the_declaring_method_as_a_caller() {
+    check_direct_callers(
+        "class Item {\n void update() { java.util.function.Consumer<Item> callback = Item::update; }\n}\n",
+        "update",
+        &[("update", 2)],
+    );
+}
+
+#[test]
 fn recursive_java_call_tree_survives_building_a_graph() {
     let artifacts = Path::new(env!("CARGO_MANIFEST_DIR")).join(".artifacts/tests");
     fs::create_dir_all(&artifacts).unwrap();

@@ -3951,7 +3951,14 @@ impl Builder {
         name: &str,
         arguments: Option<usize>,
     ) -> Vec<u32> {
-        self.java_receiver_members_matching(source, classes, name, arguments, |_| true)
+        self.java_receiver_members_matching(
+            source,
+            classes,
+            name,
+            arguments,
+            arguments.is_some(),
+            |_| true,
+        )
     }
 
     fn java_receiver_members_matching(
@@ -3960,12 +3967,13 @@ impl Builder {
         classes: &[u32],
         name: &str,
         arguments: Option<usize>,
+        include_source: bool,
         accepts: impl Fn(u32) -> bool,
     ) -> Vec<u32> {
         let [class] = classes else {
             return Vec::new();
         };
-        self.walk_hierarchy_matching(*class, source, name, arguments.is_some(), |target| {
+        self.walk_hierarchy_matching(*class, source, name, include_source, |target| {
             let symbol = &self.syms[target as usize];
             symbol.kind == "function"
                 && arguments.is_none_or(|count| {
@@ -4474,7 +4482,7 @@ impl Builder {
         };
         // An authored callback may use a different functional signature.
         if !self
-            .java_receiver_members_matching(source, &classes, "forEach", Some(1), |_| true)
+            .java_receiver_members_matching(source, &classes, "forEach", Some(1), true, |_| true)
             .is_empty()
         {
             return None;
@@ -4574,6 +4582,7 @@ impl Builder {
                 &classes,
                 name,
                 Some(arguments),
+                true,
                 |target| self.java_invocation_compatible(source, target, name, line),
             );
             self.java_narrow_invocation_targets(source, name, line, &mut targets);
@@ -5844,6 +5853,7 @@ impl Builder {
                                     &classes,
                                     name,
                                     Some(*arguments),
+                                    true,
                                     compatible,
                                 );
                             }
@@ -6663,6 +6673,7 @@ impl Builder {
                 &classes,
                 name,
                 call.arguments,
+                true,
                 |target| {
                     if call.arguments.is_none() {
                         return true;
@@ -8077,13 +8088,13 @@ fn resolve_file(
                             resolution.alternatives.clear();
                         }
                     }
-                    let recursive_java_call = owner.kind == "function"
+                    let recursive_java_reference = owner.kind == "function"
                         && owner.name == name
                         && file_node.java.as_ref().is_some_and(|java| {
                             java.recursive_arguments(&owner.name, owner.line, owner.java_site, line)
                                 .is_some()
                                 || (resolution.confidence.is_resolved()
-                                    && java
+                                    && !java
                                         .expression_variants(
                                             &owner.name,
                                             owner.line,
@@ -8091,8 +8102,7 @@ fn resolve_file(
                                             line,
                                             &name,
                                         )
-                                        .iter()
-                                        .any(|call| call.arguments.is_some()))
+                                        .is_empty())
                                 || java
                                     .constructor_call(
                                         &owner.name,
@@ -8108,10 +8118,10 @@ fn resolve_file(
                         });
                     resolution
                         .targets
-                        .retain(|&t| t != source || recursive_java_call);
+                        .retain(|&t| t != source || recursive_java_reference);
                     resolution
                         .alternatives
-                        .retain(|&t| t != source || recursive_java_call);
+                        .retain(|&t| t != source || recursive_java_reference);
                     if resolution.alternatives.len() > AMBIGUITY_CAP {
                         // Bound uncertain overloads without losing the resolved
                         // class dependency carried by this same occurrence.
