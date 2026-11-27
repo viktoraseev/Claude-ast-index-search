@@ -6016,6 +6016,7 @@ impl Builder {
             },
             JavaReceiver::Callback {
                 receiver,
+                constructor,
                 name,
                 line,
                 arguments,
@@ -6063,14 +6064,51 @@ impl Builder {
                         }
                     }
                 }
-                let candidates = self.java_invocation_targets(
-                    source,
-                    receiver.as_deref(),
-                    name,
-                    *line,
-                    *arguments,
-                    depth + 1,
-                );
+                let candidates = if *constructor {
+                    let receiver = receiver.as_deref()?;
+                    let classes = self.java_receiver_classes(source, receiver, depth + 1);
+                    let [class] = classes.as_slice() else {
+                        return None;
+                    };
+                    let mut candidates = self.java_constructors(source, *class, Some(*arguments));
+                    if candidates.is_empty() {
+                        let symbol = &self.syms[*class as usize];
+                        let template = self.files[symbol.file as usize]
+                            .java
+                            .as_ref()?
+                            .canonical_component_receiver(
+                                symbol.java_site,
+                                *arguments,
+                                *parameter,
+                            )?;
+                        let (scope, interface) = self.java_class_projection(
+                            source, receiver, *class, *class, template, depth + 1,
+                        )?;
+                        return self.java_declared_receiver(
+                            scope,
+                            &JavaReceiver::FunctionalInput {
+                                interface: Box::new(interface),
+                                index: *input,
+                                arity: *inputs,
+                            },
+                            depth + 1,
+                        );
+                    }
+                    candidates.retain(|&target| {
+                        self.java_invocation_compatible(source, target, name, *line)
+                    });
+                    self.java_narrow_invocation_targets(source, name, *line, &mut candidates);
+                    candidates
+                } else {
+                    self.java_invocation_targets(
+                        source,
+                        receiver.as_deref(),
+                        name,
+                        *line,
+                        *arguments,
+                        depth + 1,
+                    )
+                };
                 if candidates.is_empty() {
                     return self.java_value_receiver(source, library_input.as_deref()?, depth + 1);
                 }

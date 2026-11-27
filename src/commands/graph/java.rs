@@ -134,6 +134,7 @@ pub(super) struct JavaSource {
     bodyless_methods: HashSet<usize>,
     constructor_declarations: HashSet<(String, i64, usize)>,
     canonical_types: HashMap<usize, Vec<String>>,
+    canonical_receivers: HashMap<usize, Vec<Option<JavaReceiver>>>,
     creation_types: HashMap<CallKey, Vec<Option<String>>>,
     invocation_types: HashMap<CallKey, Option<SharedInvocationArguments>>,
     invocation_sites: HashMap<usize, SharedInvocationArguments>,
@@ -223,6 +224,7 @@ pub(super) enum JavaReceiver {
     },
     Callback {
         receiver: Option<Box<JavaReceiver>>,
+        constructor: bool,
         name: String,
         line: i64,
         arguments: usize,
@@ -2275,6 +2277,7 @@ fn expression_receiver(
                             ) {
                                 let name = path.rsplit("::").next().unwrap_or(&path).to_owned();
                                 return JavaReceiver::Callback {
+                                    constructor: true,
                                     receiver: Some(Box::new(
                                         generic_receiver(ty, owner, source)
                                             .unwrap_or(JavaReceiver::Type(path)),
@@ -2310,6 +2313,7 @@ fn expression_receiver(
                                     values.iter().position(|value| value.id() == scope.id())
                                 {
                                     return JavaReceiver::Callback {
+                                        constructor: false,
                                         receiver: None,
                                         name: text(name, source).to_owned(),
                                         line: name.start_position().row as i64 + 1,
@@ -2423,6 +2427,7 @@ fn expression_receiver(
                                         values.iter().position(|value| value.id() == scope.id())
                                     {
                                         return JavaReceiver::Callback {
+                                            constructor: false,
                                             receiver: Some(Box::new(expression_receiver(
                                                 object,
                                                 owner,
@@ -2541,6 +2546,7 @@ fn expression_receiver(
                                         values.iter().position(|value| value.id() == scope.id())
                                     {
                                         return JavaReceiver::Callback {
+                                            constructor: false,
                                             receiver: Some(Box::new(expression_receiver(
                                                 invocation_receiver,
                                                 owner,
@@ -4464,6 +4470,24 @@ impl JavaSource {
                             })
                             .collect();
                         result.canonical_types.insert(name.start_byte(), types);
+                        let mut cursor = parameters.walk();
+                        let receivers = parameters
+                            .named_children(&mut cursor)
+                            .filter(|parameter| {
+                                matches!(parameter.kind(), "formal_parameter" | "spread_parameter")
+                            })
+                            .map(|parameter| {
+                                parameter_type(parameter).and_then(|ty| {
+                                    generic_receiver_with_ground_target(
+                                        ty, node, source, 0, true, true,
+                                    )
+                                    .or_else(|| type_name(ty, source).map(JavaReceiver::Type))
+                                })
+                            })
+                            .collect();
+                        result
+                            .canonical_receivers
+                            .insert(name.start_byte(), receivers);
                     }
                     let mut cursor = parameters.walk();
                     for component in parameters.named_children(&mut cursor) {
@@ -5450,6 +5474,19 @@ impl JavaSource {
     pub fn canonical_parameters(&self, constructor_site: Option<usize>) -> Option<&[String]> {
         let owner = self.site_containers.get(&constructor_site?)?.as_ref()?;
         self.canonical_types.get(owner).map(Vec::as_slice)
+    }
+
+    pub fn canonical_component_receiver(
+        &self,
+        record_site: Option<usize>,
+        arity: usize,
+        index: usize,
+    ) -> Option<&JavaReceiver> {
+        let receivers = self.canonical_receivers.get(&record_site?)?;
+        if receivers.len() != arity {
+            return None;
+        }
+        receivers.get(index)?.as_ref()
     }
 
     pub fn constructor_parameters(

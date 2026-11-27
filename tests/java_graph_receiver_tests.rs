@@ -987,6 +987,25 @@ class Probe extends Middle<Item> {
 }
 
 #[test]
+fn record_constructor_components_supply_lambda_parameter_types() {
+    check_direct_callers(
+        r#"class Service { void leaf(String value, int count) {} }
+class Context { int count() { return 0; } }
+class Probe {
+ interface Action<T> { void run(Service service, T value, Context context); }
+ record Entry(int key, Action<String> action) {}
+ Entry[] entries() {
+  return new Entry[] { new Entry(1, (service, value, context) ->
+      service.leaf(value, context.count())) };
+ }
+}
+"#,
+        "leaf",
+        &[("entries", 6)],
+    );
+}
+
+#[test]
 fn generic_projection_keeps_nested_type_identity_across_packages() {
     check_direct_callers_in_files(
         r#"package app;
