@@ -548,6 +548,28 @@ class Probe {
 }
 
 #[test]
+fn generic_factory_results_infer_arguments_from_parameterized_bounds() {
+    check_direct_callers(
+        r#"interface Source<R> {}
+interface Model { void leaf(); }
+class Item implements Source<Model> {}
+class Product<T, R> {
+ Product<T, R> label(String value) { return this; }
+ R payload() { return null; }
+}
+class Factory {
+ static <T extends Source<R>, R> Product<T, R> make(T source) { return null; }
+}
+class Probe {
+ void use() { Factory.make(new Item()).label("value").payload().leaf(); }
+}
+"#,
+        "leaf",
+        &[("use", 12)],
+    );
+}
+
+#[test]
 fn java_calls_survive_a_text_block_closing_delimiter() {
     check_direct_callers(
         r#"record Params(String leaf) {}

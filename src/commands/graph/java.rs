@@ -106,7 +106,7 @@ pub(super) struct JavaSource {
     getter_receivers: HashMap<(String, i64, String), Option<(i64, JavaReceiver)>>,
     type_parameters: HashMap<(String, i64, usize), Vec<String>>,
     return_parameters: HashMap<(String, i64, usize), String>,
-    type_bounds: HashMap<(String, i64, usize), HashMap<String, Vec<(String, usize)>>>,
+    type_bounds: HashMap<(String, i64, usize), HashMap<String, Vec<JavaTypeBound>>>,
     expressions: HashMap<CallKey, Option<ExpressionCall>>,
     expression_variants: HashMap<CallKey, Vec<ExpressionCall>>,
     constructors: HashMap<CallKey, Option<ConstructorCall>>,
@@ -127,6 +127,12 @@ pub(super) struct JavaSource {
     invocation_signatures: HashMap<(String, i64), Vec<InvocationSignature>>,
     /// Syntax owners of call sites, before reference rows collapse byte positions.
     invocation_owners: HashMap<(i64, String), Vec<InvocationOwner>>,
+}
+
+pub(super) struct JavaTypeBound {
+    pub path: String,
+    pub position: usize,
+    pub template: Option<JavaReceiver>,
 }
 
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -3752,7 +3758,17 @@ impl JavaSource {
                                 bound
                                     .named_children(&mut bound.walk())
                                     .filter(|child| !child.is_extra())
-                                    .map(|child| Some((type_name(child, source)?, child.start_byte())))
+                                    .map(|child| {
+                                        Some(JavaTypeBound {
+                                            path: type_name(child, source)?,
+                                            position: child.start_byte(),
+                                            template: (child.kind() == "generic_type")
+                                                .then(|| generic_receiver_at(
+                                                    child, node, source, 0, true,
+                                                ))
+                                                .flatten(),
+                                        })
+                                    })
                                     .collect::<Option<Vec<_>>>()
                             });
                         if let Some(bounds) = bounds {
@@ -5432,7 +5448,7 @@ impl JavaSource {
     ) -> Option<&str> {
         self.type_bounds(name, line, site, parameter)
             .first()
-            .map(|(bound, _)| bound.as_str())
+            .map(|bound| bound.path.as_str())
     }
 
     pub fn type_bounds(
@@ -5441,7 +5457,7 @@ impl JavaSource {
         line: i64,
         site: Option<usize>,
         parameter: &str,
-    ) -> &[(String, usize)] {
+    ) -> &[JavaTypeBound] {
         declaration_metadata(&self.type_bounds, name, line, site)
             .and_then(|bounds| bounds.get(parameter))
             .map(Vec::as_slice)

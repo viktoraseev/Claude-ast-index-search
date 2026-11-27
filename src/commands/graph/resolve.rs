@@ -2436,36 +2436,36 @@ impl Builder {
             if depth >= 16 {
                 return None;
             }
-            match value {
-                JavaReceiver::Type(path) => Some(path.clone()),
+            let (path, arguments) = match value {
+                JavaReceiver::Type(path) => return Some(path.clone()),
                 JavaReceiver::BoundType {
                     class,
                     arguments: None,
-                } => Some(resolver.syms[*class as usize].qual.clone()),
-                JavaReceiver::Parameterized { path, arguments } => {
-                    let arguments: Option<Vec<_>> = arguments
-                        .iter()
-                        .map(|value| {
-                            let (context, value) = resolver.java_declared_receiver(
-                                owner,
-                                value.as_ref()?,
-                                depth + 1,
-                            )?;
-                            let ty = spelling(resolver, context, &value, depth + 1)?;
-                            resolver
-                                .java_invocation_identity(context, &ty, 0)
-                                .or_else(|| (context == owner).then_some(ty))
-                        })
-                        .collect();
-                    Some(format!("{path}<{}>", arguments?.join(",")))
+                } => return Some(resolver.syms[*class as usize].qual.clone()),
+                JavaReceiver::BoundType {
+                    class,
+                    arguments: Some(arguments),
+                } => (resolver.syms[*class as usize].qual.as_str(), arguments),
+                JavaReceiver::Parameterized { path, arguments } => (path.as_str(), arguments),
+                JavaReceiver::Array(Some(element)) => return Some(format!("{element}[]")),
+                JavaReceiver::ArrayOf(element) => {
+                    return Some(format!("{}[]", spelling(resolver, owner, element, depth + 1)?));
                 }
-                JavaReceiver::Array(Some(element)) => Some(format!("{element}[]")),
-                JavaReceiver::ArrayOf(element) => Some(format!(
-                    "{}[]",
-                    spelling(resolver, owner, element, depth + 1)?
-                )),
-                _ => None,
-            }
+                _ => return None,
+            };
+            let arguments: Option<Vec<_>> = arguments
+                .iter()
+                .map(|value| {
+                    let (context, value) = resolver.java_declared_receiver(
+                        owner, value.as_ref()?, depth + 1,
+                    )?;
+                    let ty = spelling(resolver, context, &value, depth + 1)?;
+                    resolver
+                        .java_invocation_identity(context, &ty, 0)
+                        .or_else(|| (context == owner).then_some(ty))
+                })
+                .collect();
+            Some(format!("{path}<{}>", arguments?.join(",")))
         }
         Some((owner, spelling(self, owner, &value, 0)?))
     }
@@ -2786,6 +2786,60 @@ impl Builder {
         }
     }
 
+    fn java_infer_parameterized_bounds(
+        &self,
+        target: u32,
+        result: &JavaReceiver,
+        bindings: &mut JavaResultBindings,
+    ) -> Option<()> {
+        let symbol = &self.syms[target as usize];
+        let java = self.files[symbol.file as usize].java.as_ref()?;
+        let parameters = java.method_type_parameters(&symbol.name, symbol.line, symbol.java_site);
+        while Self::java_type_variable_matches(result, &|name| !bindings.types.contains_key(name)) {
+            let previous = bindings.types.len();
+            for parameter in parameters {
+                let Some(input) = bindings.types.get(parameter) else {
+                    continue;
+                };
+                let value = Self::java_receiver_from_signature(input, 0)?;
+                for bound in java.type_bounds(&symbol.name, symbol.line, symbol.java_site, parameter) {
+                    let Some(template) = bound.template.as_ref() else {
+                        continue;
+                    };
+                    if !Self::java_type_variable_matches(template, &|name| {
+                        !bindings.types.contains_key(name)
+                    }) {
+                        continue;
+                    }
+                    let classes = self.resolve_java_type_reference(
+                        target,
+                        self.namespace_of(target),
+                        &bound.path,
+                        None,
+                        Some(TypeReference::Position(bound.position)),
+                    );
+                    let [class] = classes.as_slice() else {
+                        continue;
+                    };
+                    let Some((owner, parent)) = self.java_ancestor_receiver(
+                        target, &value, *class, 0, &mut HashSet::new(),
+                    ) else {
+                        continue;
+                    };
+                    let Some((owner, spelling)) = self.java_receiver_invocation_type(owner, &parent) else {
+                        continue;
+                    };
+                    let identity = self.java_invocation_identity(owner, &spelling, 0)?;
+                    self.java_match_result_slot(target, template, &identity, bindings, true, 0)?;
+                }
+            }
+            if previous == bindings.types.len() {
+                break;
+            }
+        }
+        Some(())
+    }
+
     /// Infer array/container results for a unique fixed-arity invocation.
     /// A known target type can fix invariant return slots before checking inputs.
     fn java_inferred_result_slots(
@@ -2851,6 +2905,7 @@ impl Builder {
             let identity = self.java_invocation_identity(context, &ty, 0)?;
             self.java_match_result_slot(target, formal, &identity, &mut bindings, false, 0)?;
         }
+        self.java_infer_parameterized_bounds(target, template, &mut bindings)?;
         self.java_substitute_result_slots(target, template, &bindings.types, 0)
     }
 
@@ -6480,17 +6535,17 @@ impl Builder {
         let owner = &self.syms[declaration as usize];
         let java = self.files[owner.file as usize].java.as_ref()?;
         let bounds = java.type_bounds(&owner.name, owner.line, owner.java_site, parameter);
-        let (first, _) = bounds.first()?;
+        let first = bounds.first()?;
         if bounds.len() > 1 {
             let classes = bounds
                 .iter()
-                .filter_map(|(path, position)| {
+                .filter_map(|bound| {
                     let classes = self.resolve_java_type_reference(
                         declaration,
                         self.namespace_of(declaration),
-                        path,
+                        &bound.path,
                         None,
-                        Some(TypeReference::Position(*position)),
+                        Some(TypeReference::Position(bound.position)),
                     );
                     match classes.as_slice() {
                         [class] => Some(*class),
@@ -6502,7 +6557,7 @@ impl Builder {
                 return Some((declaration, JavaReceiver::Intersection(classes)));
             }
         }
-        Some((declaration, JavaReceiver::Type(first.clone())))
+        Some((declaration, JavaReceiver::Type(first.path.clone())))
     }
 
     fn java_class_projection(
