@@ -335,6 +335,13 @@ def callable_reference_owners(fixture, check, anchor, contradictions=None):
             continue
         entries = fixture.structure(path)
         if reference_type in {'REFERENCE', 'VARIABLE'}:
+            if reference_type == 'REFERENCE' and any(
+                entry['kind'] == 'documentation_reference'
+                and entry['name'] == anchor['name']
+                and (entry['line'], entry['column']) == (usage.get('line'), usage.get('column'))
+                for entry in entries
+            ):
+                continue
             reference_aliases = {entry.get('usage_kind') for entry in entries if entry['kind'] == 'usage'
                                  and entry.get('usage_kind') == ('constructor_reference' if constructor else 'method_reference')
                                  and entry['name'] == anchor['name']

@@ -227,6 +227,26 @@ class CallHierarchyContractsTests(unittest.TestCase):
         self.assertEqual(json.loads(result['expected_json'])['items'],
                          [['Probe.java', 4, 'entry'], ['Use.java', 2, 'read']])
 
+    def test_javadoc_member_reference_is_not_a_callable_owner(self):
+        doc = ' /** See {@link #leaf()}. */\n'
+        (self.root / 'Probe.java').write_text('class Probe {\n'
+            ' int leaf() { return 1; }\n' + doc +
+            ' int entry() { return leaf(); }\n}\n')
+        self.fixture.text_cli('rebuild', '--force')
+        self.plan()
+        def response(tool, request):
+            if tool == 'ide_find_references':
+                return {'resolvedSymbol': {'kind': 'method', 'name': 'leaf', 'file': 'Probe.java', 'line': 2},
+                        'usages': [{'file': 'Probe.java', 'line': 3, 'column': doc.index('leaf') + 1,
+                                    'type': 'REFERENCE'},
+                                   {'file': 'Probe.java', 'line': 4, 'type': 'METHOD_CALL'}],
+                        'totalIsExact': True, 'hasMore': False}
+            return {'element': {'file': 'Probe.java', 'line': 2}, 'calls': []}
+        self.oracle.call.side_effect = response
+        result = self.evaluate()
+        self.assertEqual(result['verdict'], 'pass', result['error'])
+        self.assertEqual(json.loads(result['expected_json'])['items'], [['Probe.java', 4, 'entry']])
+
     def test_generated_accessor_references_bind_the_successful_usage_anchor(self):
         (self.root / 'Leaf.java').write_text('record Leaf(int leaf) {}\n')
         (self.root / 'Use.java').write_text('class Use {\n java.util.function.ToIntFunction<Leaf> read = Leaf::leaf;\n}\n')

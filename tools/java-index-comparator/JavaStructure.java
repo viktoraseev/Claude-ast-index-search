@@ -1,4 +1,6 @@
 import com.sun.source.tree.*;
+import com.sun.source.doctree.DocCommentTree;
+import com.sun.source.doctree.ReferenceTree;
 import com.sun.source.util.*;
 import javax.tools.*;
 import java.io.*;
@@ -8,6 +10,7 @@ import java.util.regex.*;
 
 /** Parse Java syntax with the JDK, independently of ast-index and its database. */
 public class JavaStructure {
+    static final Pattern DOC_MEMBER = Pattern.compile("#\\s*(\\p{javaJavaIdentifierStart}\\p{javaJavaIdentifierPart}*)");
     static String quote(String text) {
         StringBuilder out = new StringBuilder("\"");
         for (char c : text.toCharArray()) {
@@ -44,7 +47,8 @@ public class JavaStructure {
             CompilationUnitTree unit = task.parse().iterator().next();
             if (diagnostics.getDiagnostics().stream().anyMatch(d -> d.getKind() == Diagnostic.Kind.ERROR))
                 return "{\"error\":\"JDK cannot parse this source version\"}";
-            SourcePositions positions = Trees.instance(task).getSourcePositions();
+            DocTrees docs = DocTrees.instance(task);
+            DocSourcePositions positions = docs.getSourcePositions();
             List<String> entries = new ArrayList<>();
             new TreePathScanner<Void, Void>() {
                 int start(Tree tree) { return (int) positions.getStartPosition(unit, tree); }
@@ -75,7 +79,7 @@ public class JavaStructure {
                 }
                 void emit(String kind, String name, int position, int finish, String extra) {
                     String qualified = qualifiedName(kind, name);
-                    boolean api = !List.of("import", "usage", "annotation", "component").contains(kind)
+                    boolean api = !List.of("import", "usage", "annotation", "component", "documentation_reference").contains(kind)
                         && publicApi(getCurrentPath(), kind.equals("accessor"));
                     entries.add("{\"kind\":" + quote(kind) + ",\"name\":" + quote(name)
                         + ",\"line\":" + unit.getLineMap().getLineNumber(position)
@@ -111,7 +115,7 @@ public class JavaStructure {
                     return owner instanceof CompilationUnitTree || (owner instanceof ClassTree && publicApi(parent, false));
                 }
                 String qualifiedName(String kind, String name) {
-                    if (List.of("import", "usage", "annotation").contains(kind)) return null;
+                    if (List.of("import", "usage", "annotation", "documentation_reference").contains(kind)) return null;
                     List<String> owners = new ArrayList<>();
                     TreePath current = getCurrentPath();
                     for (TreePath path = current; path != null; path = path.getParentPath()) {
@@ -164,7 +168,25 @@ public class JavaStructure {
                         .map(member -> (VariableTree) member)
                         .toList();
                 }
+                void emitDocumentationReferences() {
+                    DocCommentTree comment = docs.getDocCommentTree(getCurrentPath());
+                    if (comment == null) return;
+                    new DocTreeScanner<Void, Void>() {
+                        @Override public Void visitReference(ReferenceTree tree, Void unused) {
+                            int begin = (int) positions.getStartPosition(unit, comment, tree);
+                            int finish = (int) positions.getEndPosition(unit, comment, tree);
+                            if (begin < 0 || finish <= begin) return null;
+                            Matcher member = DOC_MEMBER.matcher(source).region(begin, finish);
+                            if (member.find()) {
+                                int position = member.start(1);
+                                emit("documentation_reference", member.group(1), position);
+                            }
+                            return null;
+                        }
+                    }.scan(comment, null);
+                }
                 @Override public Void visitMethod(MethodTree tree, Void unused) {
+                    emitDocumentationReferences();
                     if (tree.getName().contentEquals("<init>")) {
                         ClassTree owner = (ClassTree) getCurrentPath().getParentPath().getLeaf();
                         String name = owner.getSimpleName().toString();
@@ -296,6 +318,7 @@ public class JavaStructure {
                     return super.visitMethodInvocation(tree, unused);
                 }
                 @Override public Void visitVariable(VariableTree tree, Void unused) {
+                    emitDocumentationReferences();
                     if (getCurrentPath().getParentPath().getLeaf() instanceof ClassTree owner
                         && (owner.getKind() != Tree.Kind.RECORD || tree.getModifiers().getFlags().contains(javax.lang.model.element.Modifier.STATIC))) {
                         String name = tree.getName().toString();
@@ -318,6 +341,7 @@ public class JavaStructure {
                     return super.visitVariable(tree, unused);
                 }
                 @Override public Void visitClass(ClassTree tree, Void unused) {
+                    emitDocumentationReferences();
                     String typeName = tree.getSimpleName().toString();
                     if (!typeName.isEmpty()) {
                         // Java comments are whitespace between declaration tokens.
