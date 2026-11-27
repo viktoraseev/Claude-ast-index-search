@@ -7651,14 +7651,6 @@ impl Builder {
                 _ => Ok(Resolution::new(Confidence::Ambiguous, types)),
             };
         }
-        let ruby = node.family == "ruby";
-        let usage = classify_usage(context, name, ruby);
-        match usage {
-            Usage::Namespace => return Err(DropReason::Namespace),
-            Usage::Label => return Err(DropReason::Label),
-            Usage::Prose => return Err(DropReason::Prose),
-            _ => {}
-        }
         if let Some(resolution) = self.resolve_java_parameter_call(file, source, name, line) {
             return resolution;
         }
@@ -7710,6 +7702,16 @@ impl Builder {
         }
         if let Some(resolution) = self.resolve_java_expression_call(file, source, name, line) {
             return resolution;
+        }
+        // Java's parsed call sites take precedence over the line heuristic.
+        // A stored line can start with a text block's closing delimiter.
+        let ruby = node.family == "ruby";
+        let usage = classify_usage(context, name, ruby);
+        match usage {
+            Usage::Namespace => return Err(DropReason::Namespace),
+            Usage::Label => return Err(DropReason::Label),
+            Usage::Prose => return Err(DropReason::Prose),
+            _ => {}
         }
         let mut cands = self.candidates(name, node.family, file);
         if node.java.is_some() {

@@ -548,6 +548,28 @@ class Probe {
 }
 
 #[test]
+fn java_calls_survive_a_text_block_closing_delimiter() {
+    check_direct_callers(
+        r#"record Params(String leaf) {}
+class Probe {
+ String use(Params params) {
+  return """
+   value %s
+   """.formatted(params.leaf());
+ }
+ String onlyText() {
+  return """
+   params.leaf()
+   """;
+ }
+}
+"#,
+        "leaf",
+        &[("use", 3)],
+    );
+}
+
+#[test]
 fn empty_generic_factory_result_excludes_a_primitive_overload() {
     check_direct_callers(
         r#"class Option<T> { static <T> Option<T> empty() { return null; } }
