@@ -548,6 +548,28 @@ class Probe {
 }
 
 #[test]
+fn class_typed_arguments_preserve_generic_results_for_chained_calls() {
+    check_direct_callers(
+        r#"class Item {}
+interface Mapper<S, D, R> { R apply(S source, D destination, int index); }
+class Batch<K, V> {
+ <R> Batch<K, R> map(Class<R> kind, Mapper<V, R, Void> callback) { return null; }
+ Batch<K, V> append(Batch<?, V> extra) { return this; }
+}
+class Probe {
+ Class<Item> kind = Item.class;
+ Batch<String, Item> convert(Batch<String, String> input, Batch<String, String> extra) {
+  return input.map(kind, (value, destination, index) -> null)
+      .append(extra.map(kind, (value, destination, index) -> null));
+ }
+}
+"#,
+        "append",
+        &[("convert", 9)],
+    );
+}
+
+#[test]
 fn generic_factory_results_keep_types_inferred_from_non_lambda_arguments() {
     check_direct_callers(
         r#"import java.util.function.Predicate;

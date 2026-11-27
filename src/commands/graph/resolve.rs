@@ -1907,6 +1907,7 @@ impl Builder {
             "Float",
             "Double",
             "Cloneable",
+            "Class",
         ];
         if !self
             .java_invocation_classes(context, path, position)
