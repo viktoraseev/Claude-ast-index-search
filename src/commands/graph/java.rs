@@ -106,7 +106,7 @@ pub(super) struct JavaSource {
     getter_receivers: HashMap<(String, i64, String), Option<(i64, JavaReceiver)>>,
     type_parameters: HashMap<(String, i64, usize), Vec<String>>,
     return_parameters: HashMap<(String, i64, usize), String>,
-    type_bounds: HashMap<(String, i64, usize), HashMap<String, String>>,
+    type_bounds: HashMap<(String, i64, usize), HashMap<String, Vec<(String, usize)>>>,
     expressions: HashMap<CallKey, Option<ExpressionCall>>,
     expression_variants: HashMap<CallKey, Vec<ExpressionCall>>,
     constructors: HashMap<CallKey, Option<ConstructorCall>>,
@@ -141,6 +141,8 @@ pub(super) enum JavaReceiver {
         class: u32,
         arguments: Option<Vec<Option<JavaReceiver>>>,
     },
+    /// Every resolved declaration contributes members to an intersection type.
+    Intersection(Vec<u32>),
     /// A generic invocation bound describes available members without fixing its inferred type.
     MethodResultBound(String),
     Type(String),
@@ -3687,17 +3689,22 @@ impl JavaSource {
                         let parameter_name = text(identifier, source).to_owned();
                         declared.push(parameter_name.clone());
                         let mut children = parameter.walk();
-                        let bound = parameter
+                        let bounds = parameter
                             .named_children(&mut children)
                             .find(|child| child.kind() == "type_bound")
-                            .and_then(|bound| bound.named_child(0))
-                            .and_then(|bound| type_name(bound, source));
-                        if let Some(bound) = bound {
+                            .and_then(|bound| {
+                                bound
+                                    .named_children(&mut bound.walk())
+                                    .filter(|child| !child.is_extra())
+                                    .map(|child| Some((type_name(child, source)?, child.start_byte())))
+                                    .collect::<Option<Vec<_>>>()
+                            });
+                        if let Some(bounds) = bounds {
                             result
                                 .type_bounds
                                 .entry(key.clone())
                                 .or_default()
-                                .insert(parameter_name, bound);
+                                .insert(parameter_name, bounds);
                         }
                     }
                 }
@@ -5367,9 +5374,22 @@ impl JavaSource {
         site: Option<usize>,
         parameter: &str,
     ) -> Option<&str> {
-        declaration_metadata(&self.type_bounds, name, line, site)?
-            .get(parameter)
-            .map(String::as_str)
+        self.type_bounds(name, line, site, parameter)
+            .first()
+            .map(|(bound, _)| bound.as_str())
+    }
+
+    pub fn type_bounds(
+        &self,
+        name: &str,
+        line: i64,
+        site: Option<usize>,
+        parameter: &str,
+    ) -> &[(String, usize)] {
+        declaration_metadata(&self.type_bounds, name, line, site)
+            .and_then(|bounds| bounds.get(parameter))
+            .map(Vec::as_slice)
+            .unwrap_or_default()
     }
 
     pub fn type_declaration_at(

@@ -3995,6 +3995,58 @@ impl Builder {
         .unwrap_or_default()
     }
 
+    fn java_receiver_intersection(
+        &self,
+        source: u32,
+        receiver: &JavaReceiver,
+        depth: usize,
+    ) -> bool {
+        matches!(receiver, JavaReceiver::Intersection(_))
+            || self
+                .java_value_receiver(source, receiver, depth + 1)
+                .is_some_and(|(owner, value)| {
+                    self.java_receiver_intersection(owner, &value, depth + 1)
+                })
+    }
+
+    fn java_value_members_matching(
+        &self,
+        source: u32,
+        receiver: (u32, &JavaReceiver, usize),
+        classes: &[u32],
+        name: &str,
+        arguments: Option<usize>,
+        accepts: impl Fn(u32) -> bool,
+    ) -> Vec<u32> {
+        let (context, value, depth) = receiver;
+        if classes.len() <= 1 || !self.java_receiver_intersection(context, value, depth) {
+            return self.java_receiver_members_matching(
+                source,
+                classes,
+                name,
+                arguments,
+                true,
+                accepts,
+            );
+        }
+        let mut targets = classes
+            .iter()
+            .flat_map(|class| {
+                self.java_receiver_members_matching(
+                    source,
+                    std::slice::from_ref(class),
+                    name,
+                    arguments,
+                    true,
+                    &accepts,
+                )
+            })
+            .collect::<Vec<_>>();
+        targets.sort_unstable();
+        targets.dedup();
+        targets
+    }
+
     /// Constructors belong to their declaring class and may instantiate their
     /// own overload. Ordinary inherited-member lookup excludes that self edge.
     fn java_constructors(&self, source: u32, class: u32, arguments: Option<usize>) -> Vec<u32> {
@@ -4093,6 +4145,7 @@ impl Builder {
         }
         match receiver {
             JavaReceiver::BoundType { class, .. } => vec![*class],
+            JavaReceiver::Intersection(classes) => classes.clone(),
             JavaReceiver::MethodResultBound(path) => {
                 self.resolve_java_type(source, self.namespace_of(source), path, None)
             }
@@ -4190,7 +4243,9 @@ impl Builder {
                         return Vec::new();
                     };
                     let classes = self.java_receiver_classes(owner, &value, depth + 1);
-                    self.java_receiver_members(source, &classes, name, Some(*arguments))
+                    self.java_value_members_matching(
+                        source, (owner, &value, depth), &classes, name, Some(*arguments), |_| true,
+                    )
                 } else {
                     self.java_invocation_targets(source, None, name, *line, *arguments, depth + 1)
                 };
@@ -4599,12 +4654,12 @@ impl Builder {
         }
         if let Some(receiver) = receiver {
             let classes = self.java_receiver_classes(source, receiver, depth + 1);
-            let mut targets = self.java_receiver_members_matching(
+            let mut targets = self.java_value_members_matching(
                 source,
+                (source, receiver, depth),
                 &classes,
                 name,
                 Some(arguments),
-                true,
                 |target| self.java_invocation_compatible(source, target, name, line),
             );
             self.java_narrow_invocation_targets(source, name, line, &mut targets);
@@ -5800,8 +5855,9 @@ impl Builder {
                 }
                 let targets = if let Some((context, receiver)) = &bound {
                     let classes = self.java_receiver_classes(*context, receiver, depth + 1);
-                    let mut targets =
-                        self.java_receiver_members(source, &classes, name, Some(*arguments));
+                    let mut targets = self.java_value_members_matching(
+                        source, (*context, receiver, depth), &classes, name, Some(*arguments), |_| true,
+                    );
                     if targets.is_empty() && *arguments == 0 {
                         if let [class] = classes.as_slice() {
                             let symbol = &self.syms[*class as usize];
@@ -5870,12 +5926,12 @@ impl Builder {
                             };
                             targets.retain(|&target| compatible(target));
                             if targets.is_empty() {
-                                targets = self.java_receiver_members_matching(
+                                targets = self.java_value_members_matching(
                                     source,
+                                    (*context, receiver, depth),
                                     &classes,
                                     name,
                                     Some(*arguments),
-                                    true,
                                     compatible,
                                 );
                             }
@@ -6134,6 +6190,7 @@ impl Builder {
                 | JavaReceiver::This
                 | JavaReceiver::Super
                 | JavaReceiver::BoundType { .. }
+                | JavaReceiver::Intersection(_)
         ) {
             Some((source, receiver.clone()))
         } else {
@@ -6257,6 +6314,39 @@ impl Builder {
         found
     }
 
+    fn java_type_parameter_receiver(
+        &self,
+        declaration: u32,
+        parameter: &str,
+    ) -> Option<(u32, JavaReceiver)> {
+        let owner = &self.syms[declaration as usize];
+        let java = self.files[owner.file as usize].java.as_ref()?;
+        let bounds = java.type_bounds(&owner.name, owner.line, owner.java_site, parameter);
+        let (first, _) = bounds.first()?;
+        if bounds.len() > 1 {
+            let classes = bounds
+                .iter()
+                .filter_map(|(path, position)| {
+                    let classes = self.resolve_java_type_reference(
+                        declaration,
+                        self.namespace_of(declaration),
+                        path,
+                        None,
+                        Some(TypeReference::Position(*position)),
+                    );
+                    match classes.as_slice() {
+                        [class] => Some(*class),
+                        _ => None,
+                    }
+                })
+                .collect::<Vec<_>>();
+            if !classes.is_empty() {
+                return Some((declaration, JavaReceiver::Intersection(classes)));
+            }
+        }
+        Some((declaration, JavaReceiver::Type(first.clone())))
+    }
+
     fn java_class_projection(
         &self,
         source: u32,
@@ -6317,8 +6407,12 @@ impl Builder {
                         self.java_qualified_receiver(context, &value, depth + 1),
                     ));
                 }
-                java.type_bound(&owner.name, owner.line, owner.java_site, parameter)
-                    .map(|bound| (target, JavaReceiver::Type(bound.to_owned())))
+                if arguments.is_some() {
+                    self.java_type_parameter_receiver(class, parameter)
+                } else {
+                    java.type_bound(&owner.name, owner.line, owner.java_site, parameter)
+                        .map(|path| (target, JavaReceiver::Type(path.to_owned())))
+                }
             }
             JavaReceiver::Parameterized { path, arguments } => {
                 // A raw generic owner erases a parameterized field to its raw
@@ -6690,12 +6784,12 @@ impl Builder {
                     .unwrap_or_else(|| self.java_receiver_classes(source, &call.receiver, 0))
             };
             let arguments = call.argument_types.as_deref();
-            let mut targets = self.java_receiver_members_matching(
+            let mut targets = self.java_value_members_matching(
                 source,
+                (source, &call.receiver, 0),
                 &classes,
                 name,
                 call.arguments,
-                true,
                 |target| {
                     if call.arguments.is_none() {
                         return true;

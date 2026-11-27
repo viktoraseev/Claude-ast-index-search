@@ -548,6 +548,24 @@ class Probe {
 }
 
 #[test]
+fn wildcard_record_accessor_exposes_nonleading_intersection_bound() {
+    check_direct_callers(
+        r#"interface First {}
+interface Required { Status status(); }
+interface Status { boolean enabled(); }
+interface Other {}
+record Box<T extends First & Required, U extends Other>(T value) {}
+class Probe {
+ static boolean inspect(Box<?, ?> box) { return box.value().status().enabled(); }
+ static boolean inspectRaw(Box box) { return box.value().status().enabled(); }
+}
+"#,
+        "enabled",
+        &[("inspect", 7)],
+    );
+}
+
+#[test]
 fn constructor_arguments_convert_through_nonleading_intersection_bounds() {
     check_direct_callers(
         r#"interface First {}
