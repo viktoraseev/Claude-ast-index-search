@@ -1154,6 +1154,39 @@ class Probe {
 }
 
 #[test]
+fn inherited_iterable_foreach_keeps_the_project_element_type() {
+    check_direct_callers(
+        r#"class Item { void leaf() {} }
+interface Base<T> extends java.util.List<T> {}
+interface Batch<T> extends Base<T> {}
+class Probe {
+ void run(Batch<Item> collection) {
+  collection.forEach(item -> item.leaf());
+ }
+}
+"#,
+        "leaf",
+        &[("run", 5)],
+    );
+}
+
+#[test]
+fn project_foreach_keeps_its_declared_callback_input() {
+    check_direct_callers(
+        r#"class Item { void leaf() {} }
+interface Batch<T> { void forEach(java.util.function.Consumer<T> callback); }
+class Probe {
+ void run(Batch<Item> collection) {
+  collection.forEach(item -> item.leaf());
+ }
+}
+"#,
+        "leaf",
+        &[("run", 4)],
+    );
+}
+
+#[test]
 fn lambda_capture_callers_keep_enclosing_method_ownership() {
     check_direct_callers(
         "class Item {\n int leaf() { return 1; }\n}\nclass Probe {\n Runnable use(Item value) { return () -> value.leaf(); }\n}\n",

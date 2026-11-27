@@ -4458,6 +4458,103 @@ impl Builder {
         }
     }
 
+    fn java_inherited_iterable_element(
+        &self,
+        source: u32,
+        receiver: &JavaReceiver,
+        depth: usize,
+    ) -> Option<(u32, JavaReceiver)> {
+        if depth >= 32 {
+            return None;
+        }
+        let (context, value) = self.java_declared_receiver(source, receiver, depth + 1)?;
+        let classes = self.java_receiver_classes(context, &value, depth + 1);
+        let [class] = classes.as_slice() else {
+            return None;
+        };
+        // An authored callback may use a different functional signature.
+        if !self
+            .java_receiver_members_matching(source, &classes, "forEach", Some(1), |_| true)
+            .is_empty()
+        {
+            return None;
+        }
+        let mut pending = vec![(*class, context, value)];
+        let mut visited = HashMap::new();
+        let mut element = None;
+        while let Some((class, context, value)) = pending.pop() {
+            if let Some(previous) = visited.get(&class) {
+                if previous != &(context, value) {
+                    return None;
+                }
+                continue;
+            }
+            if visited.len() >= 128 {
+                return None;
+            }
+            let symbol = &self.syms[class as usize];
+            let java = self.files[symbol.file as usize].java.as_ref()?;
+            for (template, site) in java.parent_receivers(symbol.java_site) {
+                if matches!(
+                    self.java_collection_kind(class, template, depth + 1).as_deref(),
+                    Some("List" | "Set" | "Collection" | "Iterable")
+                ) {
+                    let JavaReceiver::Parameterized { arguments, .. } = template else {
+                        return None;
+                    };
+                    let input = arguments.first()?.as_ref()?;
+                    let projected =
+                        self.java_class_projection(context, &value, class, class, input, depth + 1)?;
+                    if element.as_ref().is_some_and(|previous| previous != &projected) {
+                        return None;
+                    }
+                    element = Some(projected);
+                    continue;
+                }
+                let parents = self.resolve_java_type_reference(
+                    class,
+                    self.namespace_of(class),
+                    &site.path,
+                    Some(class),
+                    Some(TypeReference::Position(site.position)),
+                );
+                let [parent] = parents.as_slice() else {
+                    continue;
+                };
+                if !self.parents_of(class).is_some_and(|parents| parents.contains(parent)) {
+                    continue;
+                }
+                let (owner, projected) = self.java_class_projection(
+                    context, &value, class, class, template, depth + 1,
+                )?;
+                let arguments = match projected {
+                    JavaReceiver::Parameterized { arguments, .. } => Some(
+                        arguments
+                            .into_iter()
+                            .map(|argument| {
+                                argument.map(|input| {
+                                    self.java_bind_receiver_site(owner, &input, site, depth + 1)
+                                })
+                            })
+                            .collect(),
+                    ),
+                    JavaReceiver::Type(_) => None,
+                    _ => continue,
+                };
+                pending.push((
+                    *parent,
+                    owner,
+                    JavaReceiver::BoundType {
+                        class: *parent,
+                        arguments,
+                    },
+                ));
+            }
+            visited.insert(class, (context, value));
+        }
+        element
+    }
+
     fn java_invocation_targets(
         &self,
         source: u32,
@@ -5438,7 +5535,13 @@ impl Builder {
                         return None;
                     }
                 }
-                let kind = self.java_collection_kind(source, receiver, depth + 1)?;
+                let Some(kind) = self.java_collection_kind(source, receiver, depth + 1) else {
+                    return if operation == "forEach" {
+                        self.java_inherited_iterable_element(source, receiver, depth + 1)
+                    } else {
+                        None
+                    };
+                };
                 let applicable = match operation.as_str() {
                     "collector-value" | "map-key" | "map-value" => kind == "Map",
                     "future-element" => kind == "CompletableFuture",
