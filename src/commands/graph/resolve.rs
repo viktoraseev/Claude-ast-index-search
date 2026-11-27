@@ -4489,7 +4489,7 @@ impl Builder {
         }
         let mut pending = vec![(*class, context, value)];
         let mut visited = HashMap::new();
-        let mut element = None;
+        let mut element: Option<(u32, JavaReceiver)> = None;
         while let Some((class, context, value)) = pending.pop() {
             if let Some(previous) = visited.get(&class) {
                 if previous != &(context, value) {
@@ -4503,22 +4503,6 @@ impl Builder {
             let symbol = &self.syms[class as usize];
             let java = self.files[symbol.file as usize].java.as_ref()?;
             for (template, site) in java.parent_receivers(symbol.java_site) {
-                if matches!(
-                    self.java_collection_kind(class, template, depth + 1).as_deref(),
-                    Some("List" | "Set" | "Collection" | "Iterable")
-                ) {
-                    let JavaReceiver::Parameterized { arguments, .. } = template else {
-                        return None;
-                    };
-                    let input = arguments.first()?.as_ref()?;
-                    let projected =
-                        self.java_class_projection(context, &value, class, class, input, depth + 1)?;
-                    if element.as_ref().is_some_and(|previous| previous != &projected) {
-                        return None;
-                    }
-                    element = Some(projected);
-                    continue;
-                }
                 let parents = self.resolve_java_type_reference(
                     class,
                     self.namespace_of(class),
@@ -4526,12 +4510,50 @@ impl Builder {
                     Some(class),
                     Some(TypeReference::Position(site.position)),
                 );
-                let [parent] = parents.as_slice() else {
-                    continue;
+                let parent = match parents.as_slice() {
+                    [parent] if self.parents_of(class).is_some_and(|known| known.contains(parent)) => {
+                        Some(*parent)
+                    }
+                    _ => None,
                 };
-                if !self.parents_of(class).is_some_and(|parents| parents.contains(parent)) {
+                let indexed_library_parent = parent.is_some_and(|parent| {
+                    let symbol = &self.syms[parent as usize];
+                    let file = &self.files[symbol.file as usize];
+                    !file.root_path.is_empty()
+                        && matches!(
+                            symbol.qual.as_str(),
+                            "java::util::List" | "java::util::Set" | "java::util::Collection" | "java::lang::Iterable"
+                        )
+                        && Path::new(&file.path).ends_with(format!("{}.java", symbol.qual.replace("::", "/")))
+                });
+                if indexed_library_parent
+                    || matches!(
+                        self.java_collection_kind(class, template, depth + 1).as_deref(),
+                        Some("List" | "Set" | "Collection" | "Iterable")
+                    )
+                {
+                    let JavaReceiver::Parameterized { arguments, .. } = template else {
+                        return None;
+                    };
+                    let input = arguments.first()?.as_ref()?;
+                    let projected =
+                        self.java_class_projection(context, &value, class, class, input, depth + 1)?;
+                    if let Some(previous) = &element {
+                        // A bound declaration carries its identity across both inheritance paths.
+                        let same_bound_type = matches!(
+                            projected.1,
+                            JavaReceiver::BoundType { arguments: None, .. }
+                        ) && previous.1 == projected.1;
+                        if previous != &projected && !same_bound_type {
+                            return None;
+                        }
+                    }
+                    element = Some(projected);
                     continue;
                 }
+                let Some(parent) = parent else {
+                    continue;
+                };
                 let (owner, projected) = self.java_class_projection(
                     context, &value, class, class, template, depth + 1,
                 )?;
@@ -4550,10 +4572,10 @@ impl Builder {
                     _ => continue,
                 };
                 pending.push((
-                    *parent,
+                    parent,
                     owner,
                     JavaReceiver::BoundType {
-                        class: *parent,
+                        class: parent,
                         arguments,
                     },
                 ));

@@ -1171,6 +1171,35 @@ class Probe {
 }
 
 #[test]
+fn attached_jdk_sources_preserve_inherited_foreach_element_types() {
+    let artifacts = Path::new(env!("CARGO_MANIFEST_DIR")).join(".artifacts/tests");
+    fs::create_dir_all(&artifacts).unwrap();
+    let fixture = tempfile::tempdir_in(&artifacts).unwrap();
+    let project = fixture.path().join("project");
+    let cache = fixture.path().join("cache");
+    let jdk = fixture.path().join("jdk");
+    fs::create_dir_all(project.join(".git")).unwrap();
+    fs::create_dir_all(jdk.join("java/util")).unwrap();
+    fs::write(
+        jdk.join("java/util/List.java"),
+        "package java.util; public interface List<T> extends SequencedCollection<T> {}\n",
+    )
+    .unwrap();
+    fs::write(
+        project.join("Probe.java"),
+        "class Item { void leaf() {} }\ninterface Batch<T> extends Intermediate<T>, java.util.List<T> {}\ninterface Intermediate<T> extends java.lang.Iterable<T> {}\nclass Probe { void run(Batch<Item> values) { values.forEach(item -> item.leaf()); } }\n",
+    )
+    .unwrap();
+    run(&project, &cache, &["rebuild", "--force"]);
+    run(&project, &cache, &["add-root", jdk.to_str().unwrap()]);
+    run(&project, &cache, &["rebuild", "--force"]);
+    run(&project, &cache, &["graph", "build"]);
+    let output = run(&project, &cache, &["call-tree", "leaf", "--depth", "1"]);
+    assert_eq!(String::from_utf8(output.stdout).unwrap(),
+        "Call tree for 'leaf':\n  leaf\n    ← run (Probe.java:4)\n");
+}
+
+#[test]
 fn project_foreach_keeps_its_declared_callback_input() {
     check_direct_callers(
         r#"class Item { void leaf() {} }
