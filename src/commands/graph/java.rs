@@ -2277,7 +2277,7 @@ fn expression_receiver(
                                     }
                                     .to_owned(),
                             };
-                            if operation == "filter" {
+                            if matches!(operation, "filter" | "map") {
                                 if let Some(arguments) = invocation.child_by_field_name("arguments")
                                 {
                                     let values: Vec<_> = arguments

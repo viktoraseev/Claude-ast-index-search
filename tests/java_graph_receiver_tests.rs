@@ -316,6 +316,25 @@ class Probe {
 }
 
 #[test]
+fn source_container_map_binds_the_input_of_an_abstract_generic_method() {
+    check_direct_callers(
+        r#"import java.util.function.Function;
+abstract class Choice<T> {
+ abstract <R> Choice<R> map(Function<? super T, R> mapper);
+ abstract T orElse(T fallback);
+}
+record Entry(int leaf) {}
+class Probe {
+ Choice<Entry> entries() { return null; }
+ int use() { return entries().map(item -> item.leaf()).orElse(0); }
+}
+"#,
+        "leaf",
+        &[("use", 9)],
+    );
+}
+
+#[test]
 fn source_callback_infers_the_second_input_of_a_biconsumer_bridge() {
     check_direct_callers(
         r#"import java.util.function.BiConsumer;
