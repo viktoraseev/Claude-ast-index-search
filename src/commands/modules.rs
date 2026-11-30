@@ -7,6 +7,7 @@
 //! - module-route: Show dependency path(s) between two modules
 //! - unused_deps: Find unused dependencies
 
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::Path;
 use std::time::Instant;
@@ -643,6 +644,20 @@ pub fn cmd_unused_deps_with_format(
     // which kinds of symbols (structs, extensions, free functions) it touches.
     let (_, module_root) = module_location(&conn, &module_name)?;
     let module_imports = db::find_swift_imports_under(&conn, &module_path)?;
+    let mut java_usage_ready = false;
+    let mut count_usage = |dependency_path: &str, dependency_root: &str| {
+        if !java_usage_ready {
+            collect_java_dependency_usage(&conn, root, &module_path, &module_root)?;
+            java_usage_ready = true;
+        }
+        count_symbols_used_in_module(
+            &conn,
+            dependency_path,
+            &module_path,
+            dependency_root,
+            &module_root,
+        )
+    };
 
     let mut dep_usages: HashMap<String, DepUsage> = HashMap::new();
     let mut unused: Vec<(String, String, String)> = vec![];
@@ -663,14 +678,7 @@ pub fn cmd_unused_deps_with_format(
             usage.direct_count = 1;
             usage.direct_symbols = vec![format!("import {}", dep_module_name)];
         } else {
-            let (direct_count, direct_names) = count_symbols_used_in_module(
-                &conn,
-                root,
-                dep_path,
-                &module_path,
-                &dependency_root,
-                &module_root,
-            )?;
+            let (direct_count, direct_names) = count_usage(dep_path, &dependency_root)?;
             usage.direct_count = direct_count;
             usage.direct_symbols = direct_names;
         }
@@ -695,14 +703,7 @@ pub fn cmd_unused_deps_with_format(
             })?;
             for export in exports {
                 let (name, path) = export?;
-                let (count, names) = count_symbols_used_in_module(
-                    &conn,
-                    root,
-                    &path,
-                    &module_path,
-                    &module_location(&conn, &name)?.1,
-                    &module_root,
-                )?;
+                let (count, names) = count_usage(&path, &module_location(&conn, &name)?.1)?;
                 if count > 0 {
                     usage.transitive_count += count;
                     usage.transitive_via.push((name, names));
@@ -2259,6 +2260,8 @@ struct JavaDependencyType {
     platform: bool,
 }
 
+type JavaDeclarationCache = RefCell<HashMap<(String, String), Option<JavaDependencyType>>>;
+
 #[derive(Clone)]
 struct JavaDependencyValue {
     owner: JavaDependencyType,
@@ -2472,6 +2475,7 @@ struct JavaDependencyLookup<'a> {
     >,
     local_bindings: &'a [(String, String, std::ops::Range<usize>)],
     resolving_parent: bool,
+    declaration_cache: Option<&'a JavaDeclarationCache>,
 }
 
 impl JavaDependencyLookup<'_> {
@@ -2483,14 +2487,27 @@ impl JavaDependencyLookup<'_> {
                 platform: false,
             }));
         }
-        Ok(
+        let key = self.declaration_cache.map(|_| (self.package.to_owned(), name.to_owned()));
+        if let (Some(cache), Some(key)) = (self.declaration_cache, key.as_ref()) {
+            if let Some(value) = cache.borrow().get(key) {
+                return Ok(value.clone());
+            }
+        }
+        let result =
             java_dependency_declaration(self.conn, self.root, self.resolver, name, self.package)?
                 .map(|declaration| JavaDependencyType {
                     identity: name.to_owned(),
                     declaration,
                     platform: false,
-                }),
-        )
+                });
+        if let (Some(cache), Some(key)) = (self.declaration_cache, key) {
+            let mut cache = cache.borrow_mut();
+            if cache.len() >= 32 {
+                cache.clear();
+            }
+            cache.insert(key, result.clone());
+        }
+        Ok(result)
     }
 
     fn subclass(&self, name: &str, base: &str, visiting: &mut HashSet<String>) -> Result<bool> {
@@ -4971,6 +4988,7 @@ pub(crate) fn java_resource_references(
             local_types: &syntax.local_types,
             local_bindings: &syntax.local_bindings,
             resolving_parent: false,
+            declaration_cache: None,
         };
         let field = (reference.qualifier.clone(), false);
         if lookup
@@ -5090,16 +5108,12 @@ pub(crate) fn java_resource_references(
 }
 
 /// Check dependency identities using Java syntax and other languages' indexed refs.
-fn count_symbols_used_in_module(
+fn collect_java_dependency_usage(
     conn: &Connection,
     root: &Path,
-    dependency_path: &str,
     module_path: &str,
-    dependency_root: &str,
     module_root: &str,
-) -> Result<(usize, Vec<String>)> {
-    let used = UsedDependencySymbols::new()?;
-
+) -> Result<()> {
     // Bind declarations to the selected consumer's classpath before reading
     // accessibility or member metadata. Unrelated roots/modules cannot supply
     // a more accessible copy of an identical Java qualified name. Consumer
@@ -5107,7 +5121,11 @@ fn count_symbols_used_in_module(
     conn.execute_batch(
         "CREATE TEMP TABLE IF NOT EXISTS java_dependency_scope(
              file_id INTEGER PRIMARY KEY, is_consumer INTEGER NOT NULL);
-         DELETE FROM temp.java_dependency_scope;",
+         DELETE FROM temp.java_dependency_scope;
+         CREATE TEMP TABLE IF NOT EXISTS java_dependency_usage(
+             identity TEXT NOT NULL, file_id INTEGER NOT NULL,
+             PRIMARY KEY(identity,file_id)) WITHOUT ROWID;
+         DELETE FROM temp.java_dependency_usage;",
     )?;
     let membership = MODULE_FILE_SCOPE.replace("?1", "m.path");
     conn.execute(
@@ -5146,13 +5164,8 @@ fn count_symbols_used_in_module(
          WHERE substr(f.path,-5)='.java' AND s.qualified_name=?1
          AND s.kind IN ('class','interface','enum'))",
     )?;
-    let mut owners = conn.prepare_cached(&format!(
-        "SELECT DISTINCT s.name FROM symbols s JOIN files f ON s.file_id=f.id
-         WHERE {MODULE_FILE_SCOPE} AND (?3='' OR f.root_path=?3) AND substr(f.path,-5)='.java' AND s.qualified_name=?2
-         AND s.kind IN ('class','interface','enum')
-         AND s.file_id=?4
-         ORDER BY s.name"
-    ))?;
+    let mut record =
+        conn.prepare("INSERT OR IGNORE INTO temp.java_dependency_usage VALUES (?1,?2)")?;
     for row in rows {
         let (path, root_path) = row?;
         let source_path = root.join(resolver.resolve_with_root_raw(&path, Some(&root_path)));
@@ -5161,6 +5174,7 @@ fn count_symbols_used_in_module(
             crate::indexer::max_file_size_bytes(),
         )?;
         let syntax = crate::parsers::treesitter::java::dependency_syntax(&content)?;
+        let declaration_cache = JavaDeclarationCache::default();
         let lookup = JavaDependencyLookup {
             conn,
             root,
@@ -5170,6 +5184,7 @@ fn count_symbols_used_in_module(
             local_types: &syntax.local_types,
             local_bindings: &syntax.local_bindings,
             resolving_parent: false,
+            declaration_cache: Some(&declaration_cache),
         };
         let mut identities = std::collections::BTreeSet::new();
         let mut explicit = HashMap::new();
@@ -5447,13 +5462,31 @@ fn count_symbols_used_in_module(
             let Some((source_id, _, _)) = java_dependency_source(conn, &identity)? else {
                 continue;
             };
-            for name in owners.query_map(
-                params![dependency_path, identity, dependency_root, source_id],
-                |row| row.get::<_, String>(0),
-            )? {
-                used.insert(&name?)?;
-            }
+            record.execute(params![identity, source_id])?;
         }
+    }
+    Ok(())
+}
+
+fn count_symbols_used_in_module(
+    conn: &Connection,
+    dependency_path: &str,
+    module_path: &str,
+    dependency_root: &str,
+    module_root: &str,
+) -> Result<(usize, Vec<String>)> {
+    let used = UsedDependencySymbols::new()?;
+    let mut owners = conn.prepare_cached(&format!(
+        "SELECT DISTINCT s.name FROM temp.java_dependency_usage u
+         JOIN symbols s ON s.file_id=u.file_id AND s.qualified_name=u.identity
+         JOIN files f ON s.file_id=f.id
+         WHERE {MODULE_FILE_SCOPE} AND (?2='' OR f.root_path=?2) AND substr(f.path,-5)='.java'
+           AND s.kind IN ('class','interface','enum')"
+    ))?;
+    for name in owners.query_map(params![dependency_path, dependency_root], |row| {
+        row.get::<_, String>(0)
+    })? {
+        used.insert(&name?)?;
     }
 
     // Stream every indexed type instead of either truncating the dependency
