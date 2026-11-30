@@ -1,10 +1,9 @@
 #!/usr/bin/env python3
-"""Stream comparison cases through one strict, extensible test fixture.
+"""Replay Java audit cases against the current ast-index binary.
 
-"Supported" means that a feature handler consumed both stored sides and every
-diff atom without a fallback.  It does not mean that ast-index already agrees
-with the MCP reference result: mismatch cases are expected to remain failures
-until the implementation is fixed.
+The legacy --comparison-db mode validates the shape of historical stored
+results. Production replay runs the commands again and compares their results
+with request-bound MCP evidence.
 """
 
 from __future__ import annotations
@@ -340,17 +339,22 @@ def run_fixture(
         connection.close()
 
 
-def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description=__doc__)
+def parse_args(argv: list[str]) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Validate historical comparison JSON contracts.")
     parser.add_argument("--comparison-db", required=True)
     parser.add_argument("--limit", type=int)
     parser.add_argument("--after-id")
     parser.add_argument("--json", action="store_true")
-    return parser.parse_args()
+    return parser.parse_args(argv)
 
 
-def main() -> int:
-    arguments = parse_args()
+def main(argv: list[str] | None = None) -> int:
+    argv = sys.argv[1:] if argv is None else argv
+    if not any(argument == "--comparison-db" or argument.startswith("--comparison-db=")
+               for argument in argv):
+        from replay import main as replay
+        return replay(argv)
+    arguments = parse_args(argv)
     try:
         outcomes = run_fixture(
             Path(arguments.comparison_db).expanduser().resolve(),

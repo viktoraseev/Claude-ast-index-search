@@ -94,13 +94,13 @@ or error contract. Each check executes the current CLI against a rebuilt index;
 all recorded oracle operations and pagination requests are bound to their
 original scope. Reference checks are planned only for confirmed project
 declarations, rather than lexical keywords and unresolved external names.
-Use `replay.py --mcp-name intellij-index` to resolve the server through Codex
+Use `case_fixture.py --mcp-name intellij-index` to resolve the server through Codex
 and refresh checks that need oracle requests absent from the saved evidence.
 Replay retains the original caller expectation and records additive constructor
 corrections only when each added caller has matching MCP and JDK source evidence.
 When the adapter needs additional queries, `--oracle-evidence` can supply them
 from another capture of the same source snapshot and IntelliJ model.
-Repeat `--java-dependency-root` with `audit.py`, `replay.py` or `cycle.py` to
+Repeat `--java-dependency-root` with `audit.py`, `case_fixture.py` or `cycle.py` to
 attach explicit Java source directories to a separate graph. The graph uses
 their signatures, and caller queries report only main-project files. Audit
 and replay fingerprint these sources and rebuild the graph when they change.
@@ -152,6 +152,7 @@ Requests absent from the archive and cursor-bearing replies use the live server.
 Both commands accept `--text-evidence` to reuse hash-verified text snapshots in
 batch mode. Pass both archive options again when resuming `cycle.py`.
 
-Legacy collect.py, compare.py and case_fixture.py remain available locally.
-They are not the live repair process; the legacy fixture validates stored
-JSON contracts rather than executing current production behaviour.
+The repair cycle invokes `case_fixture.py --evidence` to verify the saved
+batch against the current binary. Historical databases from `collect.py`
+and `compare.py` can still be inspected with `case_fixture.py --comparison-db`,
+which validates stored JSON contracts.

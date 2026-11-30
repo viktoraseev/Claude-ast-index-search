@@ -138,7 +138,7 @@ def scan(arguments: argparse.Namespace) -> dict:
 
 def replay(evidence: Path, root: Path, binary: Path, output: Path, *, mcp_url: str | None = None,
            oracle_evidence: Path | None = None, java_dependency_roots=()) -> dict:
-    command = [sys.executable, str(Path(__file__).with_name("replay.py")),
+    command = [sys.executable, str(Path(__file__).with_name("case_fixture.py")),
                "--evidence", str(evidence), "--project-root", str(root),
                "--ast-index", str(binary), "--output-dir", str(output), "--limit", "100"]
     if mcp_url:

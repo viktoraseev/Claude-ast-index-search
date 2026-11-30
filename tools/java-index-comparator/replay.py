@@ -730,7 +730,7 @@ def replay(evidence: Path, root: Path, binary: Path, output: Path, limit: int = 
         source.close()
 
 
-def main():
+def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--evidence", required=True, type=Path)
     parser.add_argument("--project-root", required=True, type=Path)
@@ -743,7 +743,7 @@ def main():
     oracle = parser.add_mutually_exclusive_group()
     oracle.add_argument("--mcp-url", help="Read-only oracle for checks requiring new partition/normalization requests")
     oracle.add_argument("--mcp-name", help="Read-only MCP server name from the Codex configuration")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     if args.limit < 1:
         parser.error("limit must be positive")
     try:

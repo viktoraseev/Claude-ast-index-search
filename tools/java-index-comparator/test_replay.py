@@ -1,4 +1,6 @@
-from contextlib import closing
+from contextlib import closing, redirect_stdout
+from io import StringIO
+import json
 import os
 from pathlib import Path
 import tempfile
@@ -215,6 +217,7 @@ class ReplayTests(unittest.TestCase):
         from argparse import Namespace
         from audit import Fixture, scan_locked
         from call_hierarchy_contracts import FEATURE
+        from case_fixture import main as run_case_fixture
 
         artifacts = Path('.artifacts/tests').resolve()
         artifacts.mkdir(parents=True, exist_ok=True)
@@ -257,7 +260,15 @@ public class Box<T> {
                                   (canonical_json(request), canonical_json(result)))
             output = directory / 'replays'
             self.assertEqual(replay(evidence, root, binary, output)['counts'], {'fail': 1})
-            checked = replay(evidence, root, binary, output, java_dependency_roots=(dependency,))
+            summary = StringIO()
+            with redirect_stdout(summary):
+                status = run_case_fixture([
+                    '--evidence', str(evidence), '--project-root', str(root),
+                    '--ast-index', str(binary), '--output-dir', str(output),
+                    '--java-dependency-root', str(dependency),
+                ])
+            checked = json.loads(summary.getvalue())
+            self.assertEqual(status, 0, checked)
             self.assertTrue(checked['verified'], checked['counts'])
             baseline = Path(checked['verification']).parent / 'index.sqlite'
             with closing(connect(baseline, read_only=True)) as state:
