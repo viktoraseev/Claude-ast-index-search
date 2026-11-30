@@ -126,6 +126,16 @@ class CallHierarchyContractsTests(unittest.TestCase):
         self.assertEqual(self.state.execute('SELECT count(*) FROM oracle_pages').fetchone()[0], 1)
         self.assertEqual(self.oracle.call.call_count, 1)
 
+    def test_incomplete_hierarchy_is_rejected_before_building_the_native_graph(self):
+        self.oracle.call.return_value = {'element': {'file': 'Probe.java', 'line': 3},
+                                         'calls': [], 'truncated': True}
+        self.oracle.call.side_effect = None
+        with patch.object(self.fixture, 'cli', wraps=self.fixture.cli) as cli:
+            result = self.evaluate()
+        self.assertEqual(result['verdict'], 'unsupported')
+        self.assertIn('incomplete', result['error'])
+        cli.assert_not_called()
+
     def test_wrong_oracle_edges_cannot_pass_on_json_shape_alone(self):
         def empty_results(tool, request):
             if tool == 'ide_find_definition':

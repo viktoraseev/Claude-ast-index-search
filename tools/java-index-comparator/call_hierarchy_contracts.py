@@ -1168,9 +1168,6 @@ METHOD_REFERENCE_SOURCE = ('; MCP selected-callable reference locations with ind
 
 
 def exercise(fixture, check):
-    if not getattr(fixture, '_call_hierarchy_graph_ready', False):
-        fixture.cli('graph', 'build')
-        fixture._call_hierarchy_graph_ready = True
     expected, queries, declarations = set(), 0, 0
     narrowed_overrides = 0
     unresolved_source_scope = False
@@ -1222,6 +1219,9 @@ def exercise(fixture, check):
     enum_owners, unresolved_enum = enum_constructor_owners(fixture, check, expected)
     if not declarations:
         raise UnsupportedHierarchy('call hierarchy check has no independently scheduled declarations')
+    if not getattr(fixture, '_call_hierarchy_graph_ready', False):
+        fixture.cli('graph', 'build')
+        fixture._call_hierarchy_graph_ready = True
     actual = native_callers(fixture, check)
     if not positions_probed and (extra := actual - expected):
         unbound_methods = method_position_owners(fixture, check, expected, extra)
