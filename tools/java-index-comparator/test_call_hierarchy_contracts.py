@@ -379,6 +379,43 @@ class CallHierarchyContractsTests(unittest.TestCase):
         self.assertEqual(result['verdict'], 'pass', result['error'])
         self.assertIn('reference locations', json.loads(result['expected_json'])['source'])
 
+    def test_omitted_record_accessor_caller_requires_exact_positional_evidence(self):
+        (self.root / 'Box.java').write_text('package fixture;\nrecord Box(int value) {}\n')
+        (self.root / 'Use.java').write_text(
+            'package fixture;\nclass Use { int read(Box box) { return box.value(); } }\n')
+        self.fixture.text_cli('rebuild', '--force')
+        self.plan()
+        check = self.state.execute('SELECT * FROM checks WHERE feature=? AND subject=?',
+                                   (contracts.FEATURE, 'value')).fetchone()
+        anchor = self.state.execute("SELECT * FROM call_hierarchy_anchors WHERE name='value' AND kind='accessor'").fetchone()
+        entries = self.fixture.structure('Use.java')
+        caller = next(entry for entry in entries if entry['kind'] == 'method')
+        site = next(entry for entry in entries if entry.get('usage_kind') == 'call')
+        enclosing = dict(file='Use.java', line=caller['line'], column=caller['column'], symbolName='read')
+        definition = enclosing
+
+        def response(tool, request):
+            if tool == 'ide_call_hierarchy':
+                return {'element': enclosing, 'calls': []}
+            if tool == 'ide_find_references':
+                return {'usages': [], 'totalIsExact': True,
+                        'resolvedSymbol': dict(kind='record component', file='Box.java',
+                                               line=anchor['line'], name='value')}
+            self.assertEqual(tool, 'ide_find_definition')
+            self.assertEqual((request['file'], request['line'], request['column']),
+                             ('Use.java', site['line'], site['column']))
+            return definition
+
+        self.oracle.call.side_effect = response
+        self.fixture.evaluate(check)
+        self.assertEqual(self.state.execute('SELECT verdict FROM checks WHERE id=?',
+                                           (check['id'],)).fetchone()[0], 'unsupported')
+        definition = dict(file='Box.java', line=anchor['line'], column=anchor['column'], symbolName='value')
+        self.fixture.evaluate(check)
+        result = self.state.execute('SELECT verdict,expected_json FROM checks WHERE id=?', (check['id'],)).fetchone()
+        self.assertEqual(result['verdict'], 'pass')
+        self.assertEqual(json.loads(result['expected_json'])['items'], [['Use.java', caller['line'], 'read']])
+
     def test_accessor_reference_fallback_cannot_hide_a_real_missing_caller(self):
         (self.root / 'Box.java').write_text('package fixture;\nrecord Box(int unused) {}\n')
         self.fixture.text_cli('rebuild', '--force')

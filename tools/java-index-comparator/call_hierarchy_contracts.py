@@ -537,7 +537,8 @@ def method_position_owners(fixture, check, known, candidates=None):
     """Bind individual call sites omitted from both incoming searches."""
     name = check['subject']
     declarations = {tuple(row) for row in fixture.state.execute(
-        "SELECT path,line,column FROM call_hierarchy_anchors WHERE name=? AND kind='method'", (name,))}
+        "SELECT path,line,column FROM call_hierarchy_anchors "
+        "WHERE name=? AND kind IN ('method','accessor')", (name,))}
     if not declarations:
         return set()
     page = fixture.state.execute('SELECT coalesce(max(page)+1,0) FROM pages WHERE check_id=?',
