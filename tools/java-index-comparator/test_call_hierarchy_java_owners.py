@@ -468,6 +468,34 @@ class Other {
         self.assertEqual(result['verdict'], 'unsupported')
         self.assertIn('recursive caller coverage', result['error'])
 
+    def test_override_uses_positional_evidence_when_incoming_queries_omit_the_caller(self):
+        (self.root / 'Probe.java').write_text(
+            'class Probe {\n'
+            ' @Override public String toString() { return ""; }\n'
+            ' String caller(Probe probe) { return probe.toString(); }\n'
+            '}\n')
+        self.fixture.text_cli('rebuild', '--force')
+        self.plan()
+        entries = self.fixture.structure('Probe.java')
+        declaration = next(entry for entry in entries if entry['kind'] == 'method' and entry['name'] == 'toString')
+        site = next(entry for entry in entries if entry.get('usage_kind') == 'call' and entry['name'] == 'toString')
+
+        def response(tool, request):
+            if tool == 'ide_call_hierarchy':
+                return {'element': {'file': 'Probe.java', 'line': 2}, 'calls': []}
+            if tool == 'ide_find_references':
+                return {'resolvedSymbol': {'kind': 'method', 'name': 'toString',
+                                           'file': 'Probe.java', 'line': 2},
+                        'usages': [], 'totalIsExact': True}
+            self.assertEqual(tool, 'ide_find_definition')
+            self.assertEqual((request['line'], request['column']), (site['line'], site['column']))
+            return dict(file='Probe.java', line=2, column=declaration['column'], symbolName='toString')
+
+        self.oracle.call.side_effect = response
+        result = self.check_name('toString')
+        self.assertEqual(result['verdict'], 'pass', result['error'])
+        self.assertEqual(json.loads(result['expected_json'])['items'], [['Probe.java', 3, 'caller']])
+
     def test_enum_constants_are_constructor_calls_with_constant_owners(self):
         (self.root / 'Probe.java').write_text('enum Probe {\n'
             ' FIRST("one"),\n SECOND("two");\n Probe(String value) {}\n}\n')

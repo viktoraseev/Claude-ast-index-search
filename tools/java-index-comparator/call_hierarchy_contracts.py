@@ -511,10 +511,13 @@ def anchor_owners(fixture, check, anchor, *, exact_member=False, pending_methods
     return expected, narrow_override
 
 
-def uncovered_method_sites(fixture, name, known):
+def uncovered_method_sites(fixture, name, known, candidates=None):
     """Yield independently parsed method sites outside the caller evidence."""
-    paths = fixture.state.execute('''SELECT DISTINCT path FROM call_hierarchy_usage_anchors
-        WHERE name=? ORDER BY path''', (name,))
+    if candidates is None:
+        paths = fixture.state.execute('''SELECT DISTINCT path FROM call_hierarchy_usage_anchors
+            WHERE name=? ORDER BY path''', (name,))
+    else:
+        paths = ((path,) for path in sorted({owner[0] for owner in candidates}))
     for count, (path,) in enumerate(paths):
         if count >= MAX_CALLERS:
             raise UnsupportedHierarchy('method caller source inventory exceeded bounded contract')
@@ -526,19 +529,21 @@ def uncovered_method_sites(fixture, name, known):
                 caller = invocation_owner(path, site['line'], entries)
             except UnsupportedHierarchy:
                 caller = None
-            if caller not in known:
+            if caller not in known and (candidates is None or caller in candidates):
                 yield path, site, caller
 
 
-def method_position_owners(fixture, check, known):
+def method_position_owners(fixture, check, known, candidates=None):
     """Bind individual call sites omitted from both incoming searches."""
     name = check['subject']
     declarations = {tuple(row) for row in fixture.state.execute(
         "SELECT path,line,column FROM call_hierarchy_anchors WHERE name=? AND kind='method'", (name,))}
+    if not declarations:
+        return set()
     page = fixture.state.execute('SELECT coalesce(max(page)+1,0) FROM pages WHERE check_id=?',
                                  (check['id'],)).fetchone()[0]
     unbound = set()
-    for count, (path, site, caller) in enumerate(uncovered_method_sites(fixture, name, known)):
+    for count, (path, site, caller) in enumerate(uncovered_method_sites(fixture, name, known, candidates)):
         if count >= MAX_CALLERS:
             raise UnsupportedHierarchy('method definition probes exceed bounded contract')
         if caller is None:
@@ -1199,7 +1204,9 @@ def exercise(fixture, check):
             raise UnsupportedHierarchy('MCP caller declarations exceed bounded contract')
         narrowed_overrides += int(narrow_override)
     unbound_methods = set()
-    if pending_methods and next(uncovered_method_sites(fixture, check['subject'], expected), None) is not None:
+    positions_probed = bool(pending_methods) and next(
+        uncovered_method_sites(fixture, check['subject'], expected), None) is not None
+    if positions_probed:
         for anchor in pending_methods:
             expected.update(callable_reference_owners(fixture, check, anchor))
             if len(expected) > MAX_CALLERS:
@@ -1216,6 +1223,8 @@ def exercise(fixture, check):
     if not declarations:
         raise UnsupportedHierarchy('call hierarchy check has no independently scheduled declarations')
     actual = native_callers(fixture, check)
+    if not positions_probed and (extra := actual - expected):
+        unbound_methods = method_position_owners(fixture, check, expected, extra)
     if expected - actual:
         record_jdk_conflicts(fixture, check, expected - actual)
     if actual == expected and not unresolved_source_scope:
