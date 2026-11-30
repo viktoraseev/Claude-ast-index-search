@@ -1357,6 +1357,33 @@ class Probe {
 }
 
 #[test]
+fn comparator_method_reference_preserves_a_chained_generic_result() {
+    check_direct_callers(
+        r#"import java.util.Comparator;
+import java.util.function.Function;
+class Key { String code() { return ""; } }
+class Row { Key key() { return new Key(); } Integer number() { return 1; } }
+interface Next<V, I> { default void target() {} }
+interface Stage<R, I> {
+ default <V> Next<V, I> step(String name, Function<I,V> fun, Comparator<V> order) {
+  return null;
+ }
+}
+class Factory<R, I> implements Stage<R, I> {
+ static <I, R extends Comparable<R>> Factory<R,I> start(Function<I, R> f) { return null; }
+}
+class Probe {
+ void caller() {
+  Factory.start(Row::number).step("first", Row::key, Comparator.comparing(Key::code)).target();
+ }
+}
+"#,
+        "target",
+        &[("caller", 15)],
+    );
+}
+
+#[test]
 fn enum_method_references_use_functional_arity_before_overload_union() {
     check_direct_callers(
         r#"import java.util.function.*;

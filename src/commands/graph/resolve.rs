@@ -5523,6 +5523,60 @@ impl Builder {
         self.java_is_factory(source, receiver, "java::util::Arrays")
     }
 
+    /// Comparator.comparing(Type::key) uses the unbound receiver as its
+    /// element type when the selected key method and its bound are known.
+    fn java_comparing_element(&self, source: u32, position: usize) -> Option<JavaReceiver> {
+        let caller = &self.syms[source as usize];
+        let java = self.files[caller.file as usize].java.as_ref()?;
+        let [Some(InvocationArgument::MethodReference(FunctionalResult::MethodReference {
+            name,
+            line,
+        }))] = java.invocation_arguments_at(position)?
+        else {
+            return None;
+        };
+        let [reference] =
+            java.expression_variants(&caller.name, caller.line, caller.java_site, *line, name)
+        else {
+            return None;
+        };
+        if reference.arguments.is_some()
+            || self.java_qualifier_path(source, &reference.receiver, 0).as_deref()
+                != reference.qualifier_type.as_deref()
+            || reference.qualifier_type.is_none()
+        {
+            return None;
+        }
+        let resolution = self
+            .resolve_java_expression_call(caller.file, source, name, *line)?
+            .ok()?;
+        let [target] = resolution.targets.as_slice() else {
+            return None;
+        };
+        if !resolution.confidence.is_resolved() {
+            return None;
+        }
+        let key = &self.syms[*target as usize];
+        let declaration = self.files[key.file as usize].java.as_ref()?;
+        if declaration.is_static_method(&key.name, key.line, key.java_site)
+            || !declaration.accepts_arguments_at(&key.name, key.line, key.java_callable_ordinal, 0)
+        {
+            return None;
+        }
+        let result = declaration.return_type(&key.name, key.line, key.java_site)?;
+        let result =
+            self.java_invocation_identity(*target, Self::java_boxed_type(result).unwrap_or(result), 0)?;
+        if !self.java_self_comparable((*target, &result)) {
+            return None;
+        }
+        let classes = self.java_receiver_classes(source, &reference.receiver, 0);
+        let [class] = classes.as_slice() else {
+            return None;
+        };
+        let (context, element) = self.java_declared_receiver(source, &reference.receiver, 0)?;
+        Some(self.java_bind_result_identity(context, *class, element, 0))
+    }
+
     fn java_is_factory(&self, source: u32, receiver: &JavaReceiver, qualified: &str) -> bool {
         let Some((source, receiver)) = self.java_declared_receiver(source, receiver, 0) else {
             return false;
@@ -6573,6 +6627,20 @@ impl Builder {
                 let bound = receiver
                     .as_deref()
                     .and_then(|receiver| self.java_declared_receiver(source, receiver, depth + 1));
+                if name == "comparing"
+                    && *arguments == 1
+                    && receiver.as_deref().is_some_and(|receiver| {
+                        self.java_is_factory(source, receiver, "java::util::Comparator")
+                    })
+                {
+                    return Some((
+                        source,
+                        JavaReceiver::Parameterized {
+                            path: "java::util::Comparator".to_owned(),
+                            arguments: vec![Some(self.java_comparing_element(source, (*position)?)?)],
+                        },
+                    ));
+                }
                 if let Some((context, receiver)) = &bound {
                     let context = *context;
                     let kind = self.java_collection_kind(context, receiver, depth + 1);
