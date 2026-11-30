@@ -3797,9 +3797,22 @@ impl Builder {
                     });
             let conversion = conversion.or_else(|| {
                 let java = self.files[symbol.file as usize].java.as_ref()?;
-                let JavaReceiver::Parameter(parameter) =
-                    java.reference_parameter(&symbol.name, symbol.line, symbol.java_site, index)?
-                else {
+                let formal =
+                    java.reference_parameter(&symbol.name, symbol.line, symbol.java_site, index)?;
+                if let JavaReceiver::Parameterized { path, .. } = formal {
+                    // Unbound class parameters can hide a formal's full type.
+                    // Its declared erasure still rules out unrelated factories.
+                    let (factory, result) =
+                        self.java_argument_factory_result_erasure(source, input.as_ref()?)?;
+                    return (self.java_invocation_conversion_at(
+                        (factory, result, self.syms[factory as usize].java_site),
+                        (target, path, symbol.java_site),
+                        false,
+                        0,
+                    ) == Some(false))
+                    .then_some(false);
+                }
+                let JavaReceiver::Parameter(parameter) = formal else {
                     return None;
                 };
                 let (context, formal) =

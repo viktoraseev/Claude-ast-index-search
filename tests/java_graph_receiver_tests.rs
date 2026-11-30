@@ -2079,10 +2079,10 @@ class Derived extends Base {
  Derived() { super("value"); }
 }
 class Option<T> implements Serializable { static <T> Option<T> empty() { return null; } }
-interface Filter {}
-class OptionalFilter {
- OptionalFilter(Filter filter) {}
- OptionalFilter(Option<Filter> filter) {}
+interface Filter<T> {}
+class OptionalFilter<T> {
+ OptionalFilter(Filter<T> filter) {}
+ OptionalFilter(Option<Filter<T>> filter) {}
  OptionalFilter() { this(Option.empty()); }
 }
 "#,
