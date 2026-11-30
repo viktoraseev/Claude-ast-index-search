@@ -438,6 +438,32 @@ class Other {
         self.assertEqual(result['verdict'], 'unsupported')
         self.assertIn('enclosing callers', result['error'])
 
+    def test_method_position_does_not_invent_recursion_from_enclosing_declaration(self):
+        (self.root / 'Probe.java').write_text(
+            'class Probe {\n String strip(String value) { return value.strip(); }\n}\n')
+        (self.root / 'Other.java').write_text(
+            'class Other {\n String strip() { return ""; }\n}\n')
+        self.fixture.text_cli('rebuild', '--force')
+        self.plan()
+        declaration = next(entry for entry in self.fixture.structure('Probe.java')
+                           if entry['kind'] == 'method' and entry['name'] == 'strip')
+
+        def response(tool, request):
+            if tool == 'ide_call_hierarchy':
+                return {'element': {'file': request['file'], 'line': 2}, 'calls': []}
+            if tool == 'ide_find_references':
+                return {'resolvedSymbol': {'kind': 'method', 'name': 'strip',
+                                           'file': request['file'], 'line': 2},
+                        'usages': [], 'totalIsExact': True}
+            self.assertEqual(tool, 'ide_find_definition')
+            return {'file': 'Probe.java', 'line': 2, 'column': declaration['column'],
+                    'symbolName': 'strip'}
+
+        self.oracle.call.side_effect = response
+        result = self.check_name('strip')
+        self.assertEqual(result['verdict'], 'unsupported')
+        self.assertIn('recursive caller coverage', result['error'])
+
     def test_enum_constants_are_constructor_calls_with_constant_owners(self):
         (self.root / 'Probe.java').write_text('enum Probe {\n'
             ' FIRST("one"),\n SECOND("two");\n Probe(String value) {}\n}\n')

@@ -561,12 +561,14 @@ def method_position_owners(fixture, check, known):
             continue
         target = location.relative_to(fixture.root).as_posix(), response.get('line'), response.get('column')
         symbol = response.get('symbolName')
-        if symbol == name and all(type(value) is int for value in target[1:]) and target in declarations:
+        if (target[0], target[1], symbol) == caller:
+            # Definition lookup can return the enclosing declaration even
+            # when a same-named call uses a different receiver.
+            unbound.add(caller)
+        elif symbol == name and all(type(value) is int for value in target[1:]) and target in declarations:
             known.add(caller)
             if len(known) > MAX_CALLERS:
                 raise UnsupportedHierarchy('MCP caller union exceeds bounded contract')
-        elif symbol != name and (target[0], target[1], symbol) == caller:
-            unbound.add(caller)
     return unbound - known
 
 
@@ -1231,6 +1233,8 @@ def exercise(fixture, check):
         raise UnsupportedHierarchy('incomplete MCP constructor positional evidence')
     if actual > expected and actual - expected <= unbound_methods:
         raise UnsupportedHierarchy('MCP method positions resolved only to their enclosing callers')
+    if actual == expected and any(owner[2] == check['subject'] for owner in unbound_methods):
+        raise UnsupportedHierarchy('MCP enclosing declaration cannot establish recursive caller coverage')
     # Retain every existing mismatch and expected owner. Scope diagnostics do
     # not filter callers, waive failures, or manufacture replacement oracle truth.
     reference_count = fixture.state.execute("SELECT count(*) FROM pages WHERE check_id=? AND tool='ide_find_references'",
