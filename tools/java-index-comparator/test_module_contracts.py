@@ -76,6 +76,16 @@ class ModuleContracts(unittest.TestCase):
 
         with patch.object(self.fixture, 'cli', side_effect=incorrect_total):
             self.evaluate(arc_module_contracts.FEATURE, 'fail')
+        text_cli = self.fixture.text_cli
+
+        def incorrect_rendered_edge(*args):
+            output = text_cli(*args)
+            if args == ('deps', 'app'):
+                return output.replace('[peerdir]', '[api]')
+            return output
+
+        with patch.object(self.fixture, 'text_cli', side_effect=incorrect_rendered_edge):
+            self.evaluate(arc_module_contracts.FEATURE, 'fail')
         routes = self.state.execute('SELECT * FROM checks WHERE feature=? ORDER BY subject',
                                     (arc_module_contracts.ROUTE_FEATURE,)).fetchall()
         self.assertEqual([route['subject'] for route in routes], ['app', 'fake', 'lib'])

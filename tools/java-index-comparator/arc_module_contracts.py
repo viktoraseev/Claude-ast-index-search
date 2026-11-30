@@ -13,7 +13,7 @@ ROUTE_FEATURE = 'module-route:arc-explicit-graph'
 UNUSED_FEATURE = 'unused-deps:arc-strict-edges'
 SUBJECT = 'explicit-peerdir'
 REASON = ('independent ya.make inventory and literal PEERDIR declarations; '
-          'CLI module listing and forward/reverse edges')
+          'JSON and text CLI module listing and forward/reverse edges')
 ROUTE_REASON = 'independent simple paths over literal PEERDIR edges, shortest routes, kind filters and CLI limits'
 UNUSED_REASON = 'independent literal PEERDIR identities and strict-mode usage accounting'
 DESCRIPTORS = "path='ya.make' OR path LIKE '%/ya.make'"
@@ -121,11 +121,15 @@ def load_graph(fixture):
 
 def verify(fixture):
     from audit import Unsupported, complete_items
+    from module_contracts import edge_rows, module_rows
 
     modules, edges = load_graph(fixture)
     expected = {('deps', a, b, 'peerdir') for a, b in edges}
     expected.update(('dependents', b, a, 'peerdir') for a, b in edges)
     actual = set()
+    expected_text = {(command, source, name, modules[name], kind)
+                     for command, source, name, kind in expected}
+    actual_text = set()
     for name in sorted(modules):
         for command in ('deps', 'dependents'):
             output = fixture.cli(command, name)
@@ -137,11 +141,16 @@ def verify(fixture):
                                              and item['path'] != modules[item['name']] for item in items):
                 raise Unsupported('invalid CLI dependency identities for literal ya.make graph')
             actual.update(keys)
+            text_rows = edge_rows(fixture.text_cli(command, name), command)
+            text_keys = {(command, name, target, path or '.', kind) for target, path, kind in text_rows}
+            if len(text_keys) != len(text_rows):
+                raise Unsupported('duplicate rendered dependency identities for literal ya.make graph')
+            actual_text.update(text_keys)
     selectors = {'', '%', '_', 'missing%module'}
     selectors.update(modules)
     selectors.update(name.upper() for name in modules)
     selector_failures = []
-    expected_pages, actual_pages = set(), set()
+    expected_pages, actual_pages, actual_text_pages = set(), set(), set()
     ordered = sorted(modules.items())
     for query in sorted(selectors):
         pattern = re.compile(re.escape(query).replace('%', '.*').replace('_', '.'),
@@ -159,10 +168,17 @@ def verify(fixture):
                     and output.get('empty_reason') == (None if matches else 'no_matches')):
                 actual_pages.add(key)
             else:
-                selector_failures.append((query, limit))
-    return ({'source': REASON, 'edges': sorted(expected), 'selector_pages': len(expected_pages)},
-            {'edges': sorted(actual), 'selector_failures': selector_failures},
-            expected | expected_pages, actual | actual_pages)
+                selector_failures.append(('json', query, limit))
+            text = fixture.text_cli('module', query, '--limit', str(limit))
+            if [(name, path or '.') for name, path in module_rows(text)] == matches[:limit]:
+                actual_text_pages.add(('text', *key))
+            else:
+                selector_failures.append(('text', query, limit))
+    return ({'source': REASON, 'edges': sorted(expected), 'text_edges': len(expected_text),
+             'selector_pages': len(expected_pages)},
+            {'edges': sorted(actual), 'text_edges': len(actual_text), 'selector_failures': selector_failures},
+            expected | expected_text | expected_pages | {('text', *key) for key in expected_pages},
+            actual | actual_text | actual_pages | actual_text_pages)
 
 
 def verify_unused(fixture, modules, edges, origin):
