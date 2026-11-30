@@ -31,6 +31,9 @@ use crate::db::{self, SymbolEdgeRow};
 /// and a cap keeps a malformed cyclic `inheritance` table from looping.
 const MAX_ANCESTOR_DEPTH: usize = 8;
 
+// A fluent call consumes depth in both declaration and value resolution.
+const JAVA_RECEIVER_RESOLUTION_DEPTH: usize = 64;
+
 type JavaValueCache = HashMap<(u32, JavaReceiver, usize), Option<(u32, JavaReceiver)>>;
 type JavaInvocationSites = HashSet<(u32, i64, Option<usize>, String)>;
 
@@ -4784,7 +4787,7 @@ impl Builder {
         receiver: &JavaReceiver,
         depth: usize,
     ) -> Vec<u32> {
-        if depth >= 32 {
+        if depth >= JAVA_RECEIVER_RESOLUTION_DEPTH {
             return Vec::new();
         }
         if let Some((owner, value)) = self.java_value_receiver(source, receiver, depth + 1) {
@@ -5612,7 +5615,7 @@ impl Builder {
         site: &ReceiverTypeSite,
         depth: usize,
     ) -> JavaReceiver {
-        if depth >= 32 {
+        if depth >= JAVA_RECEIVER_RESOLUTION_DEPTH {
             return JavaReceiver::Unknown;
         }
         let (path, arguments) = match receiver {
@@ -5795,7 +5798,7 @@ impl Builder {
         value: &JavaReceiver,
         depth: usize,
     ) -> Option<(u32, JavaReceiver)> {
-        if depth >= 32 {
+        if depth >= JAVA_RECEIVER_RESOLUTION_DEPTH {
             return None;
         }
         let key = (source, value.clone(), depth);
@@ -7038,7 +7041,7 @@ impl Builder {
         receiver: &JavaReceiver,
         depth: usize,
     ) -> Option<(u32, JavaReceiver)> {
-        if depth >= 32 {
+        if depth >= JAVA_RECEIVER_RESOLUTION_DEPTH {
             return None;
         }
         if let Some((owner, value)) = self.java_value_receiver(source, receiver, depth + 1) {

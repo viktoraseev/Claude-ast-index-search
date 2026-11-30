@@ -1318,6 +1318,16 @@ fn check_direct_callers(source: &str, query: &str, callers: &[(&str, usize)]) {
 }
 
 #[test]
+fn java_call_tree_keeps_calls_at_the_end_of_a_long_fluent_chain() {
+    let chain = "\n   .step(1)".repeat(20);
+    let source = format!(
+        "class Builder {{\n Builder step(int value) {{ return this; }}\n void target() {{}}\n}}\n\
+         class Probe {{\n void caller(Builder builder) {{\n  builder{chain}.target();\n }}\n}}\n"
+    );
+    check_direct_callers(&source, "target", &[("caller", 6)]);
+}
+
+#[test]
 fn enum_method_references_use_functional_arity_before_overload_union() {
     check_direct_callers(
         r#"import java.util.function.*;

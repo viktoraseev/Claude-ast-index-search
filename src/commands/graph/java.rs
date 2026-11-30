@@ -2123,7 +2123,9 @@ fn expression_receiver(
     scopes: &VariableScopes,
     depth: usize,
 ) -> JavaReceiver {
-    if depth >= 16 || node.has_error() {
+    // Fluent call receivers can contain many ordinary invocation nodes.
+    // Bound the expression walk without losing common builder chains.
+    if depth >= 32 || node.has_error() {
         return JavaReceiver::Unknown;
     }
     let typed = |name: Option<String>| {
