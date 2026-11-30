@@ -3204,7 +3204,8 @@ def scan_locked(arguments: argparse.Namespace) -> dict[str, Any]:
             metadata.update(mcp_idea_model=str(model), mcp_idea_model_sha256=model_client.fingerprint)
         with state:
             state.executemany("INSERT OR REPLACE INTO metadata VALUES (?,?)", metadata.items())
-            state.execute("UPDATE checks SET status='pending' WHERE status='running'")
+            state.execute("""UPDATE checks SET status='pending',verdict=NULL,error=NULL,completed_at=NULL
+                             WHERE status='running' OR verdict='error'""")
             # Keep case evidence, not cached answers from an earlier IDE session.
             state.execute("DELETE FROM invocation_cache")
         metrics = Metrics(state)
