@@ -630,10 +630,7 @@ fn collect_tree_callers(
     let resolver = conn
         .map(|conn| PathResolver::try_from_conn(root, conn))
         .transpose()?;
-    let word_index = match conn {
-        Some(conn) => super::WordIndex::load(root, conn)?,
-        None => None,
-    };
+    let mut word_index = None;
     loop {
         let missing = walk_call_tree(function_name, max_depth, &callers, &mut |_, _, _| {});
         if missing.is_empty() {
@@ -665,9 +662,26 @@ fn collect_tree_callers(
                 CallerTarget::JavaSymbol(_) => None,
             })
             .collect();
-        let prefilter = if names.len() == missing.len() {
+        // An exact Java-only graph lookup never uses the lexical prefilter.
+        // Avoid loading every file's word table for these calls.
+        let graph_only = names.iter().all(|name| !name.contains('.'))
+            && files
+                .iter()
+                .all(|path| path.extension().is_some_and(|ext| ext == "java"))
+            && conn
+                .map(db::symbol_graph_state)
+                .transpose()?
+                .is_some_and(|state| state.built && !state.stale);
+        let prefilter = if names.len() == missing.len() && !graph_only {
+            if word_index.is_none() {
+                word_index = Some(match conn {
+                    Some(conn) => super::WordIndex::load(root, conn)?,
+                    None => None,
+                });
+            }
             word_index
                 .as_ref()
+                .and_then(Option::as_ref)
                 .and_then(|words| words.prefilter(&names))
         } else {
             None
