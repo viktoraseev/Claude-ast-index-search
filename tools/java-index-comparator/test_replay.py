@@ -8,7 +8,7 @@ import unittest
 from unittest.mock import patch
 
 from audit import SCHEMA
-from common import ToolError, canonical_json, connect, source_snapshot
+from common import ToolError, canonical_json, connect, oracle_response_id, source_snapshot, stable_id
 from replay import ArchiveOracle, StoredOracle, problem_batch, replay
 
 
@@ -134,10 +134,14 @@ class ReplayTests(unittest.TestCase):
                 supplemental.executemany('INSERT INTO metadata VALUES (?,?)', self.source.execute(
                     'SELECT key,value FROM metadata'))
                 supplemental.execute("INSERT INTO checks(id,feature,subject) VALUES ('case','class-qualified','A')")
-                supplemental.executemany("INSERT INTO pages VALUES ('case',?,?,?,'ide_find_class')", (
-                    (0, canonical_json(self.arguments), canonical_json({'classes': []})),
-                    (1, canonical_json(extra), canonical_json({'classes': []})),
-                ))
+                supplemental.execute("INSERT INTO pages VALUES ('case',0,?,?,'ide_find_class')",
+                                     (canonical_json(self.arguments), canonical_json({'classes': []})))
+                request, payload = map(canonical_json, (extra, {'classes': []}))
+                ident = oracle_response_id('ide_find_class', request, payload)
+                supplemental.execute('INSERT INTO oracle_responses VALUES (?,?,?,?)',
+                                     (ident, 'ide_find_class', request, payload))
+                supplemental.execute('INSERT INTO oracle_cache VALUES (?,?)',
+                                     (stable_id({'tool': 'ide_find_class', 'arguments': extra}), ident))
 
         def check(fixture, row):
             if row['id'] == 'next':

@@ -15,7 +15,7 @@ from build_index import (build_ast_index, capture_binary, freeze_binary,
                          java_dependency_snapshots, prepare_java_dependency_graph)
 from common import (
     McpRemoteError, StreamableHttpMcpClient, ToolError, adapter_digest, canonical_json,
-    connect, discover_mcp_url, file_sha256, reject_invalid_adapter_snapshot, source_snapshot,
+    connect, discover_mcp_url, file_sha256, oracle_response_id, reject_invalid_adapter_snapshot, source_snapshot,
     stable_id, verify_adapter_snapshot,
 )
 from oracle_store import OracleStore
@@ -98,6 +98,9 @@ class ArchiveOracle:
         self.source, self.check_id, self.live = source, check_id, live
         self.diagnostics = diagnostics
         self.request_table = None
+        self.has_cache = source.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='oracle_cache'"
+        ).fetchone() is not None
         self.lookup_sql = ("SELECT response_json FROM pages WHERE check_id=? "
                            "AND tool=? AND request_json=? ORDER BY page LIMIT 1")
         if source.execute("SELECT 1 FROM pages WHERE check_id=? AND page>=512 LIMIT 1",
@@ -121,9 +124,22 @@ class ArchiveOracle:
             self.source.execute(f'DROP TABLE IF EXISTS temp.{self.request_table}')
 
     def call(self, tool, arguments):
-        row = self.source.execute(self.lookup_sql, (self.check_id, tool, canonical_json(arguments))).fetchone()
+        request = canonical_json(arguments)
+        row = self.source.execute(self.lookup_sql, (self.check_id, tool, request)).fetchone()
         if row is not None:
             return json.loads(row[0])
+        if self.has_cache and tool in InvocationOracle.READ_ONLY and 'cursor' not in arguments:
+            key = stable_id({'tool': tool, 'arguments': arguments})
+            cached = self.source.execute('''SELECT r.id,r.response_json FROM oracle_cache c
+                JOIN oracle_responses r ON r.id=c.response_id
+                WHERE c.request_key=? AND r.tool=? AND r.request_json=?''', (key, tool, request)).fetchone()
+            if cached is not None:
+                ident, payload = cached
+                reply = json.loads(payload)
+                if ident != oracle_response_id(tool, request, payload) or not isinstance(reply, dict) \
+                        or any(reply.get(flag) for flag in ('stale', 'truncated', 'incomplete', 'hasMore', 'nextCursor')):
+                    raise ToolError('invalid cached supplemental oracle response')
+                return reply
         if self.live is None:
             replay_diagnostic(self.source, tool, arguments, self.diagnostics)
             raise ToolError("supplemental oracle operation is missing; live oracle required")
@@ -525,6 +541,9 @@ def replay(evidence: Path, root: Path, binary: Path, output: Path, limit: int = 
                 raise ToolError('supplemental oracle file-type inventory differs from target')
             if archived_metadata.get('mcp_idea_model_sha256') != metadata.get('mcp_idea_model_sha256'):
                 raise ToolError('supplemental oracle IntelliJ model differs from captured evidence')
+            if 'mcp_server' in metadata and 'mcp_server' in archived_metadata \
+                    and archived_metadata['mcp_server'] != metadata['mcp_server']:
+                raise ToolError('supplemental oracle MCP server differs from captured evidence')
         binary, binary_hash = capture_binary(binary, output / 'binaries')
         contract = adapter_digest()
         epoch = stable_id({"evidence": str(evidence.resolve()), "snapshot": snapshot, "inventory": inventory_hash, "binary": binary_hash, "limit": limit,
@@ -567,7 +586,7 @@ def replay(evidence: Path, root: Path, binary: Path, output: Path, limit: int = 
                     "java_dependency_sources": canonical_json(dependency_snapshots),
                 }.items())
                 state.executemany("INSERT OR REPLACE INTO metadata VALUES (?,?)", (
-                    (key, metadata[key]) for key in ('mcp_idea_model', 'mcp_idea_model_sha256')
+                    (key, metadata[key]) for key in ('mcp_idea_model', 'mcp_idea_model_sha256', 'mcp_server')
                     if key in metadata
                 ))
                 state.executemany("INSERT OR REPLACE INTO coverage VALUES (?,?,?)",
@@ -580,7 +599,9 @@ def replay(evidence: Path, root: Path, binary: Path, output: Path, limit: int = 
                     client = IdeaModelClient(mcp_url, 120, model=Path(model), root=root, metrics=None)
                     if client.fingerprint != metadata.get('mcp_idea_model_sha256'):
                         raise ToolError('IntelliJ model differs from captured evidence')
-                client.initialize()
+                server = client.initialize()
+                if 'mcp_server' in metadata and canonical_json(server) != metadata['mcp_server']:
+                    raise ToolError('live oracle MCP server differs from captured evidence')
                 live = InvocationOracle(client, state)
                 with state:
                     state.execute("DELETE FROM invocation_cache")
