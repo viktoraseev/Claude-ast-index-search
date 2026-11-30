@@ -5359,10 +5359,11 @@ impl Builder {
         }
     }
 
-    fn java_inherited_iterable_element(
+    fn java_inherited_collection_element(
         &self,
         source: u32,
         receiver: &JavaReceiver,
+        operation: &str,
         depth: usize,
     ) -> Option<(u32, JavaReceiver)> {
         if depth >= 32 {
@@ -5373,9 +5374,14 @@ impl Builder {
         let [class] = classes.as_slice() else {
             return None;
         };
-        // An authored callback may use a different functional signature.
+        let kinds: &[&str] = if operation == "get" {
+            &["List"]
+        } else {
+            &["List", "Set", "Collection", "Iterable"]
+        };
+        // An authored member may have a different signature or result type.
         if !self
-            .java_receiver_members_matching(source, &classes, "forEach", Some(1), true, |_| true)
+            .java_receiver_members_matching(source, &classes, operation, Some(1), true, |_| true)
             .is_empty()
         {
             return None;
@@ -5417,13 +5423,12 @@ impl Builder {
                             symbol.qual.as_str(),
                             "java::util::List" | "java::util::Set" | "java::util::Collection" | "java::lang::Iterable"
                         )
+                        && symbol.qual.rsplit("::").next().is_some_and(|kind| kinds.contains(&kind))
                         && Path::new(&file.path).ends_with(format!("{}.java", symbol.qual.replace("::", "/")))
                 });
                 if indexed_library_parent
-                    || matches!(
-                        self.java_collection_kind(class, template, depth + 1).as_deref(),
-                        Some("List" | "Set" | "Collection" | "Iterable")
-                    )
+                    || self.java_collection_kind(class, template, depth + 1).as_deref()
+                        .is_some_and(|kind| kinds.contains(&kind))
                 {
                     let JavaReceiver::Parameterized { arguments, .. } = template else {
                         return None;
@@ -6671,7 +6676,7 @@ impl Builder {
                 }
                 let Some(kind) = self.java_collection_kind(source, receiver, depth + 1) else {
                     return if operation == "forEach" {
-                        self.java_inherited_iterable_element(source, receiver, depth + 1)
+                        self.java_inherited_collection_element(source, receiver, "forEach", depth + 1)
                     } else {
                         None
                     };
@@ -7087,6 +7092,29 @@ impl Builder {
                     && self.java_is_mockito_verify(source, receiver.as_deref())
                 {
                     return Some((source, first_argument.as_deref()?.clone()));
+                }
+                if targets.is_empty() && name == "get" && *arguments == 1 {
+                    let java = self.files[self.syms[source as usize].file as usize]
+                        .java
+                        .as_ref()?;
+                    let [Some(index)] = java.invocation_arguments_at((*position)?)? else {
+                        return None;
+                    };
+                    let (owner, ty) = self.java_invocation_argument(source, index)?;
+                    if self.java_invocation_conversion_at(
+                        (owner, &ty, None),
+                        (source, "int", *position),
+                        true,
+                        0,
+                    ) == Some(true)
+                    {
+                        return self.java_inherited_collection_element(
+                            source,
+                            receiver.as_deref()?,
+                            "get",
+                            depth + 1,
+                        );
+                    }
                 }
                 let [target] = targets.as_slice() else {
                     return self

@@ -1045,6 +1045,22 @@ class Probe {
 }
 
 #[test]
+fn inherited_list_get_projects_the_element_type() {
+    check_direct_callers(
+        r#"import java.util.List;
+interface Layer<K, T> extends List<T> {}
+interface Items<T> extends Layer<String, T> {}
+class Item { void abort() {} }
+class Probe {
+ void caller(Items<Item> items, int position) { items.get(position).abort(); }
+}
+"#,
+        "abort",
+        &[("caller", 6)],
+    );
+}
+
+#[test]
 fn enclosing_argument_types_bind_nested_generic_lambda_parameters() {
     check_direct_callers(
         r#"interface Matcher<T> { boolean matches(T value); }
