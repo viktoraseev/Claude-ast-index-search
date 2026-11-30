@@ -1329,8 +1329,7 @@ fn java_call_tree_keeps_calls_at_the_end_of_a_long_fluent_chain() {
 
 #[test]
 fn unbound_method_reference_infers_the_factory_receiver_type() {
-    check_direct_callers(
-        r#"import java.util.function.Function;
+    let source = r#"import java.util.function.Function;
 interface Fluent<R, I> {
  default <V> Next<R, V, I> target(String key, Function<I, V> read) { return null; }
 }
@@ -1346,10 +1345,15 @@ class Probe {
   return Outer.Factory.start("first", Row::count).target("second", Row::flag);
  }
 }
-"#,
-        "target",
-        &[("caller", 13)],
-    );
+"#;
+    check_direct_callers(source, "target", &[("caller", 13)]);
+    let bounded = source.replace("<I, R> Factory", "<I, R extends Comparable<R>> Factory");
+    check_direct_callers(&bounded, "target", &[("caller", 13)]);
+    let source_comparable = bounded
+        .replace("Integer", "Key")
+        .replace("return 1;", "return new Key();")
+        + "\nclass Key implements Comparable<Key> { public int compareTo(Key other) { return 0; } }";
+    check_direct_callers(&source_comparable, "target", &[("caller", 13)]);
 }
 
 #[test]

@@ -1911,6 +1911,7 @@ impl Builder {
             "Double",
             "Cloneable",
             "Class",
+            "Comparable",
         ];
         if !self
             .java_invocation_classes(context, path, position)
@@ -1956,6 +1957,13 @@ impl Builder {
             "double" => "java::lang::Double",
             _ => return None,
         })
+    }
+
+    fn java_lang_self_comparable(ty: &str) -> bool {
+        matches!(ty,
+            "java::lang::String" | "java::lang::Boolean" | "java::lang::Byte"
+            | "java::lang::Short" | "java::lang::Character" | "java::lang::Integer"
+            | "java::lang::Long" | "java::lang::Float" | "java::lang::Double")
     }
 
     /// Three-valued conversion evidence: absent library ancestry remains unknown.
@@ -2235,6 +2243,8 @@ impl Builder {
         if let (Some(input), Some(parameter)) = (&input_jdk, &parameter_jdk) {
             return Some(
                 input == parameter
+                    || parameter == "java::lang::Comparable"
+                        && Self::java_lang_self_comparable(input)
                     || parameter == "java::lang::Number"
                         && matches!(
                             input.as_str(),
@@ -2796,15 +2806,51 @@ impl Builder {
         let Some(java) = self.files[symbol.file as usize].java.as_ref() else {
             return false;
         };
-        java.type_bound(&symbol.name, symbol.line, symbol.java_site, parameter)
-            .is_none_or(|bound| {
+        java.type_bounds(&symbol.name, symbol.line, symbol.java_site, parameter)
+            .first().is_none_or(|bound| {
+                if let Some(JavaReceiver::Parameterized { arguments, .. }) = &bound.template {
+                    if matches!(arguments.as_slice(), [Some(JavaReceiver::Parameter(name))] if name == parameter)
+                        && self.java_lang_type_at(target, &bound.path, Some(bound.position)).as_deref()
+                            == Some("java::lang::Comparable")
+                    {
+                        return self.java_self_comparable(input);
+                    }
+                }
                 self.java_invocation_conversion_at(
                     (input.0, input.1, None),
-                    (target, bound, symbol.java_site),
+                    (target, &bound.path, Some(bound.position)),
                     false,
                     0,
                 ) == Some(true)
             })
+    }
+
+    /// Prove an invariant Comparable<T> bound for T itself. Raw Comparable
+    /// and Comparable of an unrelated type do not satisfy this proof.
+    fn java_self_comparable(&self, (context, input): (u32, &str)) -> bool {
+        if self.java_lang_type(context, input)
+            .is_some_and(|ty| Self::java_lang_self_comparable(&ty))
+        {
+            return true;
+        }
+        let classes = self.java_invocation_classes(context, input, None);
+        let [class] = classes.as_slice() else { return false; };
+        let symbol = &self.syms[*class as usize];
+        let Some(java) = self.files[symbol.file as usize].java.as_ref() else { return false; };
+        let Some(receiver) = Self::java_receiver_from_signature(input, 0) else { return false; };
+        java.parent_receivers(symbol.java_site).iter().any(|(parent, site)| {
+            if self.java_lang_type_at(*class, &site.path, Some(site.position)).as_deref()
+                != Some("java::lang::Comparable")
+            {
+                return false;
+            }
+            let JavaReceiver::Parameterized { arguments, .. } = parent else { return false; };
+            let [Some(argument)] = arguments.as_slice() else { return false; };
+            self.java_class_projection(context, &receiver, *class, *class, argument, 0)
+                .and_then(|(owner, value)| self.java_receiver_invocation_type(owner, &value))
+                .and_then(|(owner, ty)| self.java_invocation_identity(owner, &ty, 0))
+                .as_deref() == Some(input)
+        })
     }
 
     fn java_receiver_from_signature(ty: &str, depth: usize) -> Option<JavaReceiver> {
