@@ -36,6 +36,20 @@ def verify(evidence: Path, root: Path, binary: Path) -> dict:
                 fingerprints['mcp_idea_model_sha256'] = model_fingerprint(Path(model))
             except (OSError, ToolError) as error:
                 raise StaleEvidence('final IntelliJ model cannot be fingerprinted') from error
+        if 'java_dependency_sources' in metadata:
+            from build_index import java_dependency_snapshots
+            try:
+                dependencies = json.loads(metadata['java_dependency_sources'])
+                if not isinstance(dependencies, list) or not all(
+                    isinstance(entry, list) and len(entry) == 2
+                    and isinstance(entry[0], str) and Path(entry[0]).is_absolute()
+                    and isinstance(entry[1], str) for entry in dependencies
+                ):
+                    raise ValueError('invalid Java dependency source inventory')
+                fingerprints['java_dependency_sources'] = canonical_json(
+                    java_dependency_snapshots(root, [path for path, _ in dependencies]))
+            except (OSError, ToolError, ValueError) as error:
+                raise StaleEvidence('final Java dependency sources cannot be fingerprinted') from error
         for key, value in fingerprints.items():
             if metadata.get(key) != value:
                 raise StaleEvidence('final audit fingerprint changed: ' + key)

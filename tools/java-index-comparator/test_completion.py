@@ -7,7 +7,7 @@ import unittest
 from unittest.mock import patch
 
 from audit import JAVA_EXCLUDED_FEATURES, SCHEMA, required_features
-from common import ToolError, adapter_digest, connect, file_sha256, source_snapshot
+from common import ToolError, adapter_digest, canonical_json, connect, file_sha256, source_snapshot
 from completion import StaleEvidence, verify
 import android_contracts
 from mobile_contracts import inventory, inventory_snapshot
@@ -181,6 +181,23 @@ class CompletionTests(unittest.TestCase):
         self.assertTrue(self.check()['verified'])
         (idea / 'misc.xml').write_text('<project><component name="ProjectRootManager"/></project>')
         with self.assertRaisesRegex(StaleEvidence, 'mcp_idea_model_sha256'):
+            self.check()
+
+    def test_java_dependency_source_change_invalidates_final_evidence(self):
+        from build_index import java_dependency_snapshots
+        root = self.root.parent / 'dependency'
+        root.mkdir()
+        source = root / 'Dependency.java'
+        source.write_text('class Dependency { int version = 1; }')
+        snapshots = canonical_json(java_dependency_snapshots(self.root, [root]))
+        self.mutate('INSERT INTO metadata VALUES (?,?)', ('java_dependency_sources', snapshots))
+        self.assertTrue(self.check()['verified'])
+        source.write_text('class Dependency { int version = 2; }')
+        with self.assertRaisesRegex(StaleEvidence, 'java_dependency_sources'):
+            self.check()
+        source.unlink()
+        root.rmdir()
+        with self.assertRaisesRegex(StaleEvidence, 'dependency sources cannot be fingerprinted'):
             self.check()
 
     def test_android_contract_change_invalidates_the_actual_final_gate(self):
