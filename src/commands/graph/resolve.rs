@@ -1922,6 +1922,16 @@ impl Builder {
         if path == "java::io::Serializable" {
             return Some(path.to_owned());
         }
+        if path == "Serializable" {
+            let java = self.files[self.syms[context as usize].file as usize]
+                .java
+                .as_ref()?;
+            return java
+                .imports
+                .iter()
+                .any(|import| import == "java::io::Serializable")
+                .then(|| "java::io::Serializable".to_owned());
+        }
         let short = path.strip_prefix("java::lang::").unwrap_or(path);
         if !TYPES.contains(&short) {
             return None;

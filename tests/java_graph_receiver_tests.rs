@@ -2069,7 +2069,8 @@ fn constructor_delegation_selects_exact_overload_edges() {
     fs::create_dir(project.path().join(".git")).unwrap();
     fs::write(
         project.path().join("Probe.java"),
-        r#"class Base {
+        r#"import java.io.Serializable;
+class Base {
  Base(int value) {}
  Base(String value) {}
  Base() { this(1); }
@@ -2077,7 +2078,7 @@ fn constructor_delegation_selects_exact_overload_edges() {
 class Derived extends Base {
  Derived() { super("value"); }
 }
-class Option<T> { static <T> Option<T> empty() { return null; } }
+class Option<T> implements Serializable { static <T> Option<T> empty() { return null; } }
 interface Filter {}
 class OptionalFilter {
  OptionalFilter(Filter filter) {}
@@ -2097,8 +2098,8 @@ class OptionalFilter {
             "SELECT source.line AS caller, target.line AS callee FROM symbol_edges e \
              JOIN symbols source ON source.id=e.source_id \
              JOIN symbols target ON target.id=e.target_id \
-             WHERE ((source.line IN (4, 7) AND target.name='Base') \
-                    OR (source.line=14 AND target.name='OptionalFilter')) AND target.kind='function' \
+             WHERE ((source.line IN (5, 8) AND target.name='Base') \
+                    OR (source.line=15 AND target.name='OptionalFilter')) AND target.kind='function' \
              ORDER BY caller, callee",
         ],
     );
@@ -2106,9 +2107,9 @@ class OptionalFilter {
     assert_eq!(
         report["rows"],
         serde_json::json!([
-            {"caller": 4, "callee": 2},
-            {"caller": 7, "callee": 3},
-            {"caller": 14, "callee": 13},
+            {"caller": 5, "callee": 3},
+            {"caller": 8, "callee": 4},
+            {"caller": 15, "callee": 14},
         ])
     );
 }
