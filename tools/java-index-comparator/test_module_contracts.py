@@ -58,13 +58,21 @@ class ModuleContracts(unittest.TestCase):
         self.write('lib/ya.make', 'JAVA_LIBRARY()\nEND()')
         self.write('fake/ya.make', 'JAVA_LIBRARY()\nEND()')
         self.prepare()
-        arc_module_contracts.plan(self.state)
+        plan(self.state, [{'path': 'app/Probe.java'}], '', root=self.root, java_only=True)
         check = self.evaluate(arc_module_contracts.FEATURE)
         expected = json.loads(self.state.execute(
             'SELECT expected_json FROM checks WHERE id=?', (check['id'],)).fetchone()[0])
         self.assertEqual(expected['edges'], [
             ['dependents', 'lib', 'app', 'peerdir'], ['deps', 'app', 'lib', 'peerdir'],
         ])
+        routes = self.state.execute('SELECT * FROM checks WHERE feature=? ORDER BY subject',
+                                    (arc_module_contracts.ROUTE_FEATURE,)).fetchall()
+        self.assertEqual([route['subject'] for route in routes], ['app', 'fake', 'lib'])
+        for route in routes:
+            self.fixture.evaluate(route)
+        self.assertEqual(self.state.execute(
+            'SELECT count(*) FROM checks WHERE feature=? AND verdict=?',
+            (arc_module_contracts.ROUTE_FEATURE, 'pass')).fetchone()[0], 3)
 
     def test_completed_edgeless_java_graph_is_not_unindexed(self):
         self.write('pom.xml', '''<project xmlns="http://maven.apache.org/POM/4.0.0">

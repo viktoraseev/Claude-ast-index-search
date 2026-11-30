@@ -9,9 +9,11 @@ import subprocess
 from common import ToolError, stable_id
 
 FEATURE = 'module:arc-explicit-graph'
+ROUTE_FEATURE = 'module-route:arc-explicit-graph'
 SUBJECT = 'explicit-peerdir'
 REASON = ('independent ya.make inventory and literal PEERDIR declarations; '
           'CLI module listing and forward/reverse edges')
+ROUTE_REASON = 'independent simple paths over literal PEERDIR edges and CLI route limits'
 DESCRIPTORS = "path='ya.make' OR path LIKE '%/ya.make'"
 TOKEN = re.compile(r"""#[^\n]*|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[()]|[^()\s#'"]+""")
 
@@ -24,13 +26,26 @@ def applicable(state):
     return state.execute(f'SELECT 1 FROM file_inventory WHERE ({DESCRIPTORS}) LIMIT 1').fetchone() is not None
 
 
-def plan(state):
+def route_origins(state, root):
+    prefix = repository_prefix(root)
+    return sorted({(prefix / Path(row['path']).parent).as_posix()
+                   for row in descriptor_rows(state)} - {'.'})
+
+
+def plan(state, root):
     if applicable(state):
+        names = route_origins(state, root)
         with state:
             state.execute('INSERT OR REPLACE INTO coverage VALUES (?,?,?)',
                           (FEATURE, 'implemented', REASON))
             state.execute('INSERT OR IGNORE INTO checks(id,feature,subject) VALUES (?,?,?)',
                           (stable_id({'feature': FEATURE, 'subject': SUBJECT}), FEATURE, SUBJECT))
+            if names:
+                state.execute('INSERT OR REPLACE INTO coverage VALUES (?,?,?)',
+                              (ROUTE_FEATURE, 'implemented', ROUTE_REASON))
+                state.executemany('INSERT OR IGNORE INTO checks(id,feature,subject) VALUES (?,?,?)',
+                                  ((stable_id({'feature': ROUTE_FEATURE, 'subject': name}),
+                                    ROUTE_FEATURE, name) for name in names))
 
 
 def literal_peers(source):
@@ -63,7 +78,7 @@ def repository_prefix(root):
     return Path('.')
 
 
-def verify(fixture):
+def load_graph(fixture):
     from audit import Unsupported, complete_items
     from module_contracts import MAX_BYTES, MAX_MODULES
 
@@ -98,6 +113,13 @@ def verify(fixture):
 
     edges = {(origin, target) for origin, targets in declared.items() for target in targets
              if target in modules}
+    return modules, edges
+
+
+def verify(fixture):
+    from audit import Unsupported, complete_items
+
+    modules, edges = load_graph(fixture)
     expected = {('deps', a, b, 'peerdir') for a, b in edges}
     expected.update(('dependents', b, a, 'peerdir') for a, b in edges)
     actual = set()
@@ -113,3 +135,68 @@ def verify(fixture):
                 raise Unsupported('invalid CLI dependency identities for literal ya.make graph')
             actual.update(keys)
     return {'source': REASON, 'edges': sorted(expected)}, {'edges': sorted(actual)}, expected, actual
+
+
+def verify_routes(fixture, modules, edges, origin):
+    from audit import Unsupported
+    from module_contracts import MAX_PATHS
+
+    if origin not in modules:
+        raise Unsupported('planned Arc route origin is outside the literal PEERDIR inventory')
+    neighbors = {name: [] for name in modules}
+    for start, end in sorted(edges):
+        neighbors[start].append(end)
+    pending = [(origin, ())]
+    by_target = {}
+    route_count = 0
+    while pending:
+        current, path = pending.pop()
+        for target in neighbors[current]:
+            if target == origin or target in path:
+                continue
+            route = (*path, target)
+            by_target.setdefault(target, []).append(route)
+            pending.append((target, route))
+            route_count += 1
+            if route_count > MAX_PATHS:
+                raise Unsupported('all literal PEERDIR routes from one module exceed the evidence cap')
+    if (unreachable := next((name for name in sorted(modules)
+                             if name != origin and name not in by_target), None)) is not None:
+        by_target[unreachable] = []
+    by_target[origin] = [(origin,)] if (origin, origin) in edges else []
+    route_count += len(by_target[origin])
+
+    expected, actual = set(), set()
+    for target, routes in sorted(by_target.items()):
+        routes.sort(key=lambda route: (len(route), route))
+        full_cap = len(routes) + 1
+        for cap in (full_cap, 1) if len(routes) > 1 else (full_cap,):
+            bounded = cap != full_cap
+            result = fixture.cli('module-route', '--from', origin, '--to', target, '--all',
+                                 '--max-depth', str(len(modules)), '--max-paths', str(cap))
+            actual_paths = result.get('paths')
+            if not isinstance(actual_paths, list):
+                raise Unsupported('invalid literal PEERDIR route response')
+            key = target, cap
+            empty_reason = ('self' if target == origin else 'unreachable') if not routes else None
+            expected.add((*key, 'envelope', len(routes[:cap]), bounded,
+                          'max_paths' if bounded else None, empty_reason))
+            actual.add((*key, 'envelope', result.get('count'), result.get('truncated'),
+                        result.get('truncation_reason'), result.get('empty_reason')))
+            expected.add((*key, 'length', len(routes[:cap])))
+            actual.add((*key, 'length', len(actual_paths)))
+            for index, route in enumerate(actual_paths):
+                current = origin
+                seen = []
+                for hop in route['hops']:
+                    if hop['from'] != current or hop['kind'] != 'peerdir':
+                        raise Unsupported('invalid edge in CLI literal PEERDIR path')
+                    current = hop['to']
+                    seen.append(current)
+                if current != target or route['length'] != len(seen):
+                    raise Unsupported('invalid CLI literal PEERDIR path length or destination')
+                path = tuple(seen)
+                actual.add((*key, 'path', index, path in routes if bounded else path))
+            for index, route in enumerate(routes[:cap]):
+                expected.add((*key, 'path', index, True if bounded else route))
+    return {'source': ROUTE_REASON, 'simple_paths': route_count}, {'pairs': len(by_target)}, expected, actual

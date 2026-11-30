@@ -589,6 +589,7 @@ class Fixture:
         self.schedule_followups = schedule_followups
         self._injection_ready = False
         self._inventory_ready = False
+        self._arc_module_graph = None
         self._java_dependency_results = None
         self._java_on_demand_results = None
         self._android_dependency_results = None
@@ -1904,6 +1905,10 @@ class Fixture:
             self._inventory_ready = True
         if check['feature'] == arc_module_contracts.FEATURE:
             return arc_module_contracts.verify(self)
+        if check['feature'] == arc_module_contracts.ROUTE_FEATURE:
+            if self._arc_module_graph is None:
+                self._arc_module_graph = arc_module_contracts.load_graph(self)
+            return arc_module_contracts.verify_routes(self, *self._arc_module_graph, check['subject'])
         return module_contracts.verify(self, check['feature'])
 
     def profile_check(self, check: sqlite3.Row):
@@ -2576,7 +2581,9 @@ class Fixture:
                 handler = self.install_check
             if check['feature'] in delegate_contracts.FEATURES:
                 handler = self.delegate_check
-            if check['feature'] in module_contracts.FEATURES or check['feature'] == arc_module_contracts.FEATURE:
+            if check['feature'] in module_contracts.FEATURES or check['feature'] in {
+                arc_module_contracts.FEATURE, arc_module_contracts.ROUTE_FEATURE,
+            }:
                 handler = self.module_check
             if check['feature'] in profile_contracts.FEATURES:
                 handler = self.profile_check
@@ -3006,7 +3013,7 @@ def plan(state: sqlite3.Connection, source_files: list[dict[str, Any]], help_tex
     annotation_contracts.plan_annotations(state, root)
     module_contracts.plan_modules(state, root)
     if java_only and root is not None:
-        arc_module_contracts.plan(state)
+        arc_module_contracts.plan(state, root)
     profile_contracts.plan_profiles(state, root)
     route_contracts.plan_routes(state, root)
     android_contracts.plan_android(state, root)

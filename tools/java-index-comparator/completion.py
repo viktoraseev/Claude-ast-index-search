@@ -67,6 +67,14 @@ def verify(evidence: Path, root: Path, binary: Path) -> dict:
         import arc_module_contracts
         if arc_module_contracts.applicable(state):
             required.add(arc_module_contracts.FEATURE)
+            origins = arc_module_contracts.route_origins(state, root)
+            if origins:
+                required.add(arc_module_contracts.ROUTE_FEATURE)
+                subjects = [row[0] for row in state.execute(
+                    'SELECT subject FROM checks WHERE feature=? ORDER BY subject',
+                    (arc_module_contracts.ROUTE_FEATURE,))]
+                if subjects != origins:
+                    raise ToolError('final evidence omits Arc PEERDIR route origins')
         if required - coverage.keys():
             raise ToolError('final evidence omits required CLI coverage contracts')
         if any(status not in {'implemented', 'inapplicable', 'out-of-scope'} for status in coverage.values()):
