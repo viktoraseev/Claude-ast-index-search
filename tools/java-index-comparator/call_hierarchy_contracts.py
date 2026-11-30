@@ -10,6 +10,7 @@ from itertools import islice
 import json
 import re
 import subprocess
+import time
 
 from common import McpRemoteError, ToolError, canonical_json, file_sha256, is_archive_member_path, stable_id
 from java_structure import structure_server
@@ -147,9 +148,13 @@ def native_callers(fixture, check):
     output = directory / (check['id'] + '.stdout.log')
     command, environment = fixture.native_command('call-tree', check['subject'],
         '--depth', '1', '--limit', str(MAX_CALLERS + 1), '--in-file', '.java')
-    with output.open('wb') as stdout, output.with_suffix('.stderr.log').open('wb') as stderr:
-        completed = subprocess.run(command, cwd=fixture.root, env=environment,
-                                   stdout=stdout, stderr=stderr, timeout=120)
+    started = time.perf_counter()
+    try:
+        with output.open('wb') as stdout, output.with_suffix('.stderr.log').open('wb') as stderr:
+            completed = subprocess.run(command, cwd=fixture.root, env=environment,
+                                       stdout=stdout, stderr=stderr, timeout=120)
+    finally:
+        fixture.metrics.record('cli.call-tree.depth1', time.perf_counter() - started)
     if completed.returncode:
         raise ToolError('native call hierarchy failed; inspect private command logs')
     actual = set()
