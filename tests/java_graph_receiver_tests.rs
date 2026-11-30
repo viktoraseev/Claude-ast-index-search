@@ -706,6 +706,32 @@ class Probe {
 }
 
 #[test]
+fn inherited_object_method_reference_infers_a_generic_result() {
+    check_direct_callers(
+        r#"import java.util.function.Function;
+class Item {}
+record Selection<T>(T value) {}
+interface Choices<E> {
+ default <T> Selection<T> select(Function<? super E, T> callback) { return null; }
+}
+class Factory {
+ static <T> Product<T> make(Selection<T> value) { return null; }
+ static class Product<T> {
+  int finish() { return 1; }
+ }
+}
+class Probe {
+ int use(Choices<Item> choices) {
+  return Factory.make(choices.select(Item::toString)).finish();
+ }
+}
+"#,
+        "finish",
+        &[("use", 14)],
+    );
+}
+
+#[test]
 fn an_unindexed_jdk_collection_does_not_introduce_a_project_superinterface() {
     check_direct_callers(
         r#"interface Path {}

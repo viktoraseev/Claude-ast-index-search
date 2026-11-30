@@ -14,8 +14,8 @@ use rusqlite::Connection;
 use serde::Serialize;
 
 use super::java::{
-    FunctionalResult, InvocationArgument, JavaReceiver, JavaSource, ReceiverTypeSite, TypeAccess,
-    TypeReference,
+    ExpressionCall, FunctionalResult, InvocationArgument, JavaReceiver, JavaSource,
+    ReceiverTypeSite, TypeAccess, TypeReference,
 };
 use super::metrics::compute_metrics;
 use super::rust::{crate_name, module_location, parse_uses, FileUses, ModuleScope};
@@ -3337,7 +3337,15 @@ impl Builder {
             return None;
         }
         let inputs = self.java_functional_arity(factory, callback)?;
-        let resolution = self.resolve_java_expression_call(owner.file, source, name, line)?.ok()?;
+        let resolution = match self.resolve_java_expression_call(owner.file, source, name, line)? {
+            Ok(resolution) => resolution,
+            Err(DropReason::ReceiverUnresolved) if name == "toString" && inputs == 1 => {
+                return self.java_inherited_to_string_reference(
+                    source, factory, reference, callback, bindings,
+                );
+            }
+            Err(_) => return None,
+        };
         let [target] = resolution.targets.as_slice() else {
             return None;
         };
@@ -3423,6 +3431,55 @@ impl Builder {
         })()?;
         bindings.types.extend(inferred_receiver);
         Some(result)
+    }
+
+    /// An unindexed Object.toString still supplies a String result when the
+    /// source hierarchy proves that no declared method can compete.
+    fn java_inherited_to_string_reference(
+        &self,
+        source: u32,
+        factory: u32,
+        reference: &ExpressionCall,
+        callback: &JavaReceiver,
+        bindings: &mut JavaResultBindings,
+    ) -> Option<(u32, String)> {
+        let path = self.java_qualifier_path(source, &reference.receiver, 0)?;
+        if reference.qualifier_type.as_deref() != Some(path.as_str()) {
+            return None;
+        }
+        let classes = self.java_receiver_classes(source, &reference.receiver, 0);
+        let [class] = classes.as_slice() else {
+            return None;
+        };
+        if self.syms[*class as usize].kind != "class"
+            || !self.java_hierarchy_is_known(*class)
+            || !self.java_value_members_matching(
+                source, (source, &reference.receiver, 0), &classes, "toString", None, |_| true,
+            ).is_empty()
+        {
+            return None;
+        }
+        let receiver = &self.syms[*class as usize].qual;
+        let input = Self::java_functional_input(callback, 0)?;
+        let (owner, ty) = if let JavaReceiver::Parameter(variable) = input {
+            if let Some(bound) = bindings.types.get(variable) {
+                bound.clone()
+            } else if !bindings.explicit
+                && self.java_has_method_variable(factory, input)
+                && self.java_result_bound_accepts(factory, variable, (source, receiver))
+            {
+                bindings.types.insert(variable.clone(), (source, receiver.clone()));
+                return Some((source, "java::lang::String".to_owned()));
+            } else {
+                return None;
+            }
+        } else {
+            let value = self.java_substitute_result_slots(factory, input, &bindings.types, 0)?;
+            self.java_receiver_invocation_type(factory, &value)?
+        };
+        (self.java_invocation_conversion_at(
+            (owner, &ty, None), (source, receiver, None), true, 0,
+        ) == Some(true)).then(|| (source, "java::lang::String".to_owned()))
     }
 
     /// Substitute class parameters only through that exact declaring receiver.
