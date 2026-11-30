@@ -178,6 +178,28 @@ class Other {
         self.assertEqual(contracts.constructor_delegation_owners(self.fixture, check, owners), 1)
         self.assertEqual(owners, {('Probe.java', 3, 'Item')})
 
+    def test_enum_delegation_can_bind_the_only_distinct_same_arity_overload(self):
+        (self.root / 'Probe.java').write_text('''enum Item {
+ FIRST("sample");
+ Item(String value) { this(value.length()); }
+ Item(int value) {}
+}
+''')
+        self.fixture.text_cli('rebuild', '--force')
+        self.fixture.cli('graph', 'build')
+        self.plan()
+        check = self.state.execute('SELECT * FROM checks WHERE feature=? AND subject=?',
+                                   (contracts.FEATURE, 'Item')).fetchone()
+        caller = next(entry for entry in self.fixture.structure('Probe.java')
+                      if entry['kind'] == 'constructor' and entry['line'] == 3)
+        self.oracle.call.side_effect = None
+        self.oracle.call.return_value = {'file': 'Probe.java', 'line': caller['line'],
+                                         'column': caller['column'], 'symbolName': 'Item'}
+        owners = set()
+        self.assertEqual(contracts.constructor_delegation_owners(self.fixture, check, owners), 1)
+        self.assertEqual(owners, {('Probe.java', 3, 'Item')})
+        self.assertLessEqual(owners, contracts.native_callers(self.fixture, check))
+
     def test_enclosing_record_constructor_binding_recognizes_implicit_canonical_target(self):
         (self.root / 'Probe.java').write_text('''record Item(String value) {
  Item(int value) { this(Integer.toString(value)); }

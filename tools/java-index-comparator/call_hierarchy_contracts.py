@@ -813,11 +813,11 @@ def constructor_delegation_owners(fixture, check, known):
             resolved = (selected is not None and selected is not caller
                         and type(caller_type) is int and selected.get('constructor_owner_start') == caller_type
                         and accepts_source_arity(selected, call))
-            if selected is caller and caller.get('constructor_owner_kind') == 'CLASS' \
+            if selected is caller and caller.get('constructor_owner_kind') in {'CLASS', 'ENUM'} \
                     and type(caller_type) is int and type(call.get('arguments')) is int \
                     and accepts_source_arity(caller, call):
                 # Some definitions point to the enclosing constructor. A class
-                # with explicit constructors has no implicit default overload,
+                # or enum with explicit constructors has no implicit overload,
                 # and Java forbids this(...) from selecting the caller itself.
                 resolved = sum(entry is not caller
                                and entry.get('constructor_owner_start') == caller_type
