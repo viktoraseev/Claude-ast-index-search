@@ -131,6 +131,7 @@ pub(super) struct JavaSource {
     reference_parameters: HashMap<(String, i64, usize), Vec<Option<JavaReceiver>>>,
     static_methods: HashSet<(String, i64, usize)>,
     default_methods: HashSet<usize>,
+    direct_interface_methods: HashSet<usize>,
     bodyless_methods: HashSet<usize>,
     constructor_declarations: HashSet<(String, i64, usize)>,
     canonical_types: HashMap<usize, Vec<String>>,
@@ -4751,6 +4752,11 @@ impl JavaSource {
                     }) {
                         result.default_methods.insert(name.start_byte());
                     }
+                    if node.kind() == "method_declaration"
+                        && node.parent().is_some_and(|parent| parent.kind() == "interface_body")
+                    {
+                        result.direct_interface_methods.insert(name.start_byte());
+                    }
                     let mut cursor = parameters.walk();
                     let invocation_parameters: Vec<Option<String>> = parameters
                         .named_children(&mut cursor)
@@ -5301,6 +5307,10 @@ impl JavaSource {
 
     pub fn bodyless_method(&self, site: Option<usize>) -> bool {
         site.is_some_and(|site| self.bodyless_methods.contains(&site))
+    }
+
+    pub fn direct_interface_method(&self, site: Option<usize>) -> bool {
+        site.is_some_and(|site| self.direct_interface_methods.contains(&site))
     }
 
     pub fn callback_parameter(

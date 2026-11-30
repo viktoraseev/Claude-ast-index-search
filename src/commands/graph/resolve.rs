@@ -3291,7 +3291,9 @@ impl Builder {
             .iter()
             .map(|&member| &self.syms[member as usize])
             .filter(|member| {
+                // The named container can also include methods in anonymous class bodies.
                 member.container == Some(*class)
+                    && java.direct_interface_method(member.java_site)
                     && !java.is_static_method(&member.name, member.line, member.java_site)
                     && (member.name == "apply" || java.bodyless_method(member.java_site))
             });
@@ -8088,7 +8090,9 @@ impl Builder {
         }
         let members = file.symbols.iter().copied().filter(|&member| {
             let symbol = &self.syms[member as usize];
-            symbol.kind == "function" && symbol.container == Some(*class)
+            symbol.kind == "function"
+                && symbol.container == Some(*class)
+                && java.direct_interface_method(symbol.java_site)
         });
         let parents = java.parent_types_at(interface.java_site)?;
         let declarations = java.parent_receivers(interface.java_site);

@@ -671,6 +671,41 @@ class Probe {
 }
 
 #[test]
+fn anonymous_apply_does_not_shadow_a_function_interfaces_inherited_method() {
+    check_direct_callers(
+        r#"interface Mapper<T, R> extends java.util.function.Function<T, R> {
+ default Mapper<T, R> copy() {
+  return new Mapper<T, R>() {
+   public R apply(T value) { return Mapper.this.apply(value); }
+  };
+ }
+}
+record Item(String description) {}
+record Selection<T>(T value) {}
+interface Choices<E> {
+ default <T> Selection<T> select(Mapper<? super E, T> fn) { return null; }
+}
+class Factory {
+ static <T> Product<T> make(Selection<T> value) { return null; }
+ static class Product<T> {
+  int finish() { return 1; }
+ }
+}
+class Probe {
+ int reference(Choices<Item> choices) {
+  return Factory.make(choices.select(Item::description)).finish();
+ }
+ int lambda(Choices<Item> choices) {
+  return Factory.make(choices.select(item -> item.description())).finish();
+ }
+}
+"#,
+        "finish",
+        &[("reference", 20), ("lambda", 23)],
+    );
+}
+
+#[test]
 fn an_unindexed_jdk_collection_does_not_introduce_a_project_superinterface() {
     check_direct_callers(
         r#"interface Path {}
