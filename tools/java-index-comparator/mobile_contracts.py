@@ -30,6 +30,7 @@ LEXICAL_EXTENSIONS = {'.kt', '.kts', '.swift', '.pm', '.pl', '.pod', '.t', '.xml
                       '.java', '.gradle', '.properties', '.toml'}
 JAVA_BUILD_DESCRIPTORS = {'pom.xml', 'build.gradle', 'build.gradle.kts',
                           'settings.gradle', 'settings.gradle.kts', 'ya.make'}
+IGNORE_RULE_FILES = {'.gitignore', '.ignore', '.arcignore'}
 
 
 def inventory_rows(root):
@@ -49,8 +50,10 @@ def inventory_rows(root):
             stat = path.lstat()
             kind = 'link-directory' if name in names else 'link-file' if path.is_symlink() else 'file'
             extension = path.suffix.lower()
+            scope_input = (extension in LEXICAL_EXTENSIONS or name in JAVA_BUILD_DESCRIPTORS
+                           or name in IGNORE_RULE_FILES or relative == '.git/info/exclude')
             fingerprint = (os.readlink(path) if path.is_symlink() else
-                           file_sha256(path) if extension in LEXICAL_EXTENSIONS or name in JAVA_BUILD_DESCRIPTORS else '')
+                           file_sha256(path) if scope_input else '')
             yield (relative, extension, kind,
                    stat.st_size, stat.st_mtime_ns, fingerprint)
 

@@ -205,19 +205,22 @@ class CompletionTests(unittest.TestCase):
         with patch.object(Path, 'read_bytes', changed):
             self.assertEqual(adapter_digest(), previous)
 
-    def test_same_size_and_mtime_descriptor_edit_invalidates_actual_final_gate(self):
-        path = self.root / 'pom.xml'
-        path.write_text('<project><artifactId>one</artifactId></project>\n')
-        self.mutate('UPDATE metadata SET value=? WHERE key=?',
-                    (inventory_snapshot(self.root), 'inventory_sha256'))
-        self.assertTrue(self.check()['verified'])
-        stamp = path.stat()
-        path.write_text('<project><artifactId>two</artifactId></project>\n')
-        os.utime(path, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
-        self.assertEqual(path.stat().st_size, stamp.st_size)
-        self.assertEqual(path.stat().st_mtime_ns, stamp.st_mtime_ns)
-        with self.assertRaises(StaleEvidence):
-            self.check()
+    def test_same_size_and_mtime_scope_edit_invalidates_actual_final_gate(self):
+        for name, content in (('pom.xml', '<project><artifactId>{}</artifactId></project>\n'),
+                              ('.arcignore', 'generated/{}/\n')):
+            with self.subTest(path=name):
+                path = self.root / name
+                path.write_text(content.format('one'))
+                self.mutate('UPDATE metadata SET value=? WHERE key=?',
+                            (inventory_snapshot(self.root), 'inventory_sha256'))
+                self.assertTrue(self.check()['verified'])
+                stamp = path.stat()
+                path.write_text(content.format('two'))
+                os.utime(path, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+                self.assertEqual(path.stat().st_size, stamp.st_size)
+                self.assertEqual(path.stat().st_mtime_ns, stamp.st_mtime_ns)
+                with self.assertRaises(StaleEvidence):
+                    self.check()
 
     def test_known_pending_subcontracts_cannot_disappear_from_final_proof(self):
         for feature in ('module-route:budgets', 'detect-stacks:composition-budgets',

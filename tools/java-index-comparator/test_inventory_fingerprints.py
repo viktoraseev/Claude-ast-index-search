@@ -25,15 +25,16 @@ class InventoryFingerprintTests(unittest.TestCase):
             modules.write_text('<project><modules/></project>')
             self.assertNotEqual(inventory_snapshot(root), before)
 
-    def test_descriptor_content_change_cannot_reuse_the_same_audit_epoch(self):
+    def test_scope_input_content_change_cannot_reuse_the_same_audit_epoch(self):
         artifacts = Path(__file__).resolve().parents[2] / '.artifacts' / 'tests'
         artifacts.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(dir=artifacts) as temporary:
             root = Path(temporary)
             for name in ('pom.xml', 'build.gradle', 'settings.gradle', 'ya.make',
                          'gradle.properties', 'libs.versions.toml', 'plugins/android.gradle',
-                         'build/Generated.java'):
-                with self.subTest(descriptor=name):
+                         'build/Generated.java', '.gitignore', '.git/info/exclude',
+                         '.arcignore', 'module/.ignore'):
+                with self.subTest(path=name):
                     path = root / name
                     path.parent.mkdir(parents=True, exist_ok=True)
                     path.write_bytes(b'public-synthetic-one\n')
