@@ -117,6 +117,20 @@ class AccessorPaginationTests(unittest.TestCase):
                 with self.assertRaises(contracts.UnsupportedHierarchy):
                     self.owners()
 
+    def test_truncated_projection_can_partition_its_inventoried_candidates(self):
+        with self.fixture.state:
+            self.fixture.state.executemany('INSERT INTO file_inventory VALUES (?,?,?,?,?,?)', [
+                (path, '.java', 'file', 0, 0, '') for path in ('Use.java', 'other/NoCall.java')])
+        self.fixture.client.call.side_effect = [
+            self.first_page([], truncated=True),
+            self.first_page([self.usage(4)]),
+        ]
+        rows = list(contracts.selected_references(
+            self.fixture, self.check, {}, self.anchor, {'record component'},
+            partition_paths=iter([('Use.java',)])))
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(self.fixture.client.call.call_args.args[1]['paths'], ['**/Use.java'])
+
     def test_independent_syntax_distinguishes_calls_from_field_values(self):
         self.fixture.structure.return_value += [
             {'kind': 'usage', 'name': 'value', 'line': 4, 'column': 12, 'usage_kind': 'value'},

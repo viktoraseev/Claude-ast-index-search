@@ -232,7 +232,7 @@ def accessor_response(fixture, check, anchor, page, probes=None):
     raise UnsupportedHierarchy('implicit accessor has no successful exact MCP usage anchor')
 
 
-def selected_references(fixture, check, request, anchor, resolved_kinds):
+def selected_references(fixture, check, request, anchor, resolved_kinds, *, partition_paths=None):
     """Exhaust the exact references for one positional declaration."""
     page = fixture.state.execute('SELECT coalesce(max(page)+1,0) FROM pages WHERE check_id=?',
                                  (check['id'],)).fetchone()[0]
@@ -302,7 +302,8 @@ def selected_references(fixture, check, request, anchor, resolved_kinds):
     except ReferenceCollectionCap:
         # A truncated cursor describes only the collected prefix. Use
         # the independent inventory to cover files absent from that prefix.
-        paths = fixture.state.execute("SELECT path FROM file_inventory WHERE extension='.java' ORDER BY path")
+        paths = partition_paths if partition_paths is not None else fixture.state.execute(
+            "SELECT path FROM file_inventory WHERE extension='.java' ORDER BY path")
         found = False
         while group := list(islice(paths, 128)):
             names = sorted({Path(row[0]).name for row in group})
@@ -956,7 +957,14 @@ def constructor_type_reference_owners(fixture, check, known, types=None):
         request = dict(project_path=str(fixture.root), file=path, line=line, column=column,
                        scope='project_files', includeGenerated=False, pageSize=500)
         anchor = {'path': path, 'line': line, 'name': name}
-        for ref in selected_references(fixture, check, request, anchor, {declaring_type['type_kind'].lower()}):
+        # Only files with independently inventoried occurrences of this name
+        # can contribute a creation or constructor reference to this projection.
+        candidate_paths = fixture.state.execute(
+            'SELECT DISTINCT path FROM call_hierarchy_usage_anchors WHERE name=? ORDER BY path',
+            (name,))
+        for ref in selected_references(fixture, check, request, anchor,
+                                       {declaring_type['type_kind'].lower()},
+                                       partition_paths=candidate_paths):
             source = relative(ref.get('file'), fixture.root)
             if not source.endswith('.java'):
                 continue
