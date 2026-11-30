@@ -1686,9 +1686,10 @@ class Item {
 class Probe {
  static <T> Box<T> box(T value) { return null; }
  Item make(Child child) { return new Item(box(child)); }
+ Item makeQualified() { return new Item(Probe.box(new Child())); }
 }
 "#;
-    check_direct_callers(source, "Item", &[("make", 10)]);
+    check_direct_callers(source, "Item", &[("make", 10), ("makeQualified", 11)]);
 }
 
 #[test]

@@ -3656,15 +3656,24 @@ impl Builder {
                             name,
                             line,
                             receiver,
+                            arguments,
                             ..
                         }) = input
                         else {
                             return standalone;
                         };
-                        let method = &self.syms[input_owner as usize];
-                        if method.name != *name {
+                        let candidates = self.java_invocation_targets(
+                            source,
+                            receiver.as_deref(),
+                            name,
+                            *line,
+                            *arguments,
+                            0,
+                        );
+                        let [method_id] = candidates.as_slice() else {
                             return standalone;
-                        }
+                        };
+                        let method = &self.syms[*method_id as usize];
                         let contextual = (|| {
                             let template = self.files[method.file as usize]
                                 .java
@@ -3675,7 +3684,7 @@ impl Builder {
                                     method.java_site,
                                 )?;
                             if !matches!(template, JavaReceiver::Parameterized { .. })
-                                || !self.java_has_method_variable(input_owner, template)
+                                || !self.java_has_method_variable(*method_id, template)
                             {
                                 return None;
                             }
@@ -3687,7 +3696,7 @@ impl Builder {
                             )?;
                             self.java_inferred_result_slots(
                                 source,
-                                input_owner,
+                                *method_id,
                                 *line,
                                 name,
                                 template,
