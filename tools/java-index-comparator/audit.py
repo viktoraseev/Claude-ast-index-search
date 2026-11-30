@@ -1344,7 +1344,8 @@ class Fixture:
             raise Unsupported(reason)
         expected = {}
         pattern = annotation_contracts.pattern(feature)
-        for row in annotation_contracts.applicable_paths(self.state, feature):
+        applicable = annotation_contracts.applicable_paths(self.state, feature) if status == 'implemented' else ()
+        for row in applicable:
             if row['size'] > annotation_contracts.MAX_SOURCE_BYTES:
                 raise Unsupported('annotation source exceeds bounded parser size')
             path = self.root / row['path']

@@ -34,6 +34,25 @@ def scope_extensions(state):
     return {'provides': ('.java',)} if java_scope(state) else EXTENSIONS
 
 
+def provider_anchors_absent(state, root):
+    # Accept a superset of the Rust/IDE regex word characters. Different
+    # Unicode definitions of \w must not hide a candidate from this proof.
+    candidate = re.compile(r'@(?:[A-Za-z0-9_$.]|[^\x00-\x7f])*(?:Provides|Binds)')
+    for row in applicable_paths(state, 'provides'):
+        if row['size'] > MAX_SOURCE_BYTES:
+            return False
+        with (root / row['path']).open('rb') as stream:
+            source = stream.read(MAX_SOURCE_BYTES + 1)
+        if len(source) > MAX_SOURCE_BYTES:
+            return False
+        try:
+            if candidate.search(source.decode('utf-8')):
+                return False
+        except UnicodeDecodeError:
+            return False
+    return True
+
+
 def applicability(state, feature, root=None):
     if java_scope(state) and feature != 'provides':
         return 'out-of-scope', 'explicit Java-only repair scope; not checked and not passing'
@@ -46,6 +65,9 @@ def applicability(state, feature, root=None):
                  'checked': 0, 'ignored': [], 'complete': False}
         if any(Path(row['path']).name in {'.ignore', '.arcignore'} and row['size']
                for row in state.execute('SELECT path,size FROM file_inventory')):
+            if java_scope(state) and provider_anchors_absent(state, root):
+                return 'inapplicable', ('independent full Java source inventory contains no provider anchors; '
+                                        'CLI Java empty-result and ordered-limit checks required')
             reason = 'non-Git ignore scope is unresolved for annotation searches'
         elif not (root / '.git').is_dir() or (root / '.git').is_symlink():
             reason = 'Git ignore scope cannot be verified inside the exact target root'

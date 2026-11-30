@@ -308,6 +308,24 @@ fun <T> Box<T>.needle() {}
         for feature in annotation_contracts.EXTENSIONS:
             self.assertEqual(annotation_contracts.applicability(self.state, feature, self.root)[0], 'pending')
 
+    def test_java_provider_absence_across_non_git_ignore_rules(self):
+        (self.root / '.git').rmdir()
+        (self.root / '.arcignore').write_text('Hidden.java\n')
+        source = self.root / 'Hidden.java'
+        source.write_text('@Deprecated class Hidden { String label = "Provides"; }\n')
+        (self.root / 'Other.kt').write_text('@Provides fun widget(): Widget = Widget()\n')
+        self.state.execute("INSERT INTO metadata VALUES ('audit_scope','java')")
+        mobile_contracts.inventory(self.state, self.root)
+        self.assertEqual(annotation_contracts.applicability(self.state, 'provides', self.root)[0],
+                         'inapplicable')
+        self.assertEqual(self.evaluate('provides', '')['verdict'], 'pass')
+        for text in ('class Hidden { @pkg.Provides Widget f() { return null; } }',
+                     'class Hidden { @a\u0301.Provides Widget f() { return null; } }'):
+            source.write_text(text)
+            mobile_contracts.inventory(self.state, self.root)
+            self.assertEqual(annotation_contracts.applicability(self.state, 'provides', self.root)[0],
+                             'pending')
+
     def test_kotlin_nested_comments_do_not_create_a_false_production_mismatch(self):
         (self.root / 'Example.kt').write_text('''/* outer comment /* nested comment */
 @Composable @Preview fun fake() {}
