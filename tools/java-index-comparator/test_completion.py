@@ -169,6 +169,12 @@ class CompletionTests(unittest.TestCase):
         with self.assertRaises(StaleEvidence):
             self.check()
 
+    def test_arc_inventory_requires_explicit_graph_evidence(self):
+        (self.root / 'ya.make').write_text('JAVA_LIBRARY()\nEND()\n')
+        inventory(self.state, self.root)
+        with self.assertRaisesRegex(ToolError, 'omits required CLI coverage'):
+            self.check()
+
     def test_intellij_sdk_change_invalidates_final_evidence(self):
         from idea_model import model_fingerprint
         model = self.root.parent / 'idea-model'

@@ -47,6 +47,7 @@ import lifecycle_contracts
 import root_contracts
 import cache_collision_contracts
 import module_contracts
+import arc_module_contracts
 import install_contracts
 import profile_contracts
 import delegate_contracts
@@ -1901,6 +1902,8 @@ class Fixture:
         if not self._inventory_ready:
             mobile_contracts.inventory(self.state, self.root)
             self._inventory_ready = True
+        if check['feature'] == arc_module_contracts.FEATURE:
+            return arc_module_contracts.verify(self)
         return module_contracts.verify(self, check['feature'])
 
     def profile_check(self, check: sqlite3.Row):
@@ -2573,7 +2576,7 @@ class Fixture:
                 handler = self.install_check
             if check['feature'] in delegate_contracts.FEATURES:
                 handler = self.delegate_check
-            if check['feature'] in module_contracts.FEATURES:
+            if check['feature'] in module_contracts.FEATURES or check['feature'] == arc_module_contracts.FEATURE:
                 handler = self.module_check
             if check['feature'] in profile_contracts.FEATURES:
                 handler = self.profile_check
@@ -3002,6 +3005,8 @@ def plan(state: sqlite3.Connection, source_files: list[dict[str, Any]], help_tex
         perl_contracts.plan_perl(state, root)
     annotation_contracts.plan_annotations(state, root)
     module_contracts.plan_modules(state, root)
+    if java_only and root is not None:
+        arc_module_contracts.plan(state)
     profile_contracts.plan_profiles(state, root)
     route_contracts.plan_routes(state, root)
     android_contracts.plan_android(state, root)

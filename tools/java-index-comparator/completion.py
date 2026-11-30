@@ -64,6 +64,9 @@ def verify(evidence: Path, root: Path, binary: Path) -> dict:
             raise ToolError('final evidence has empty or unresolved checks')
         coverage = {row['feature']: row['status'] for row in state.execute('SELECT feature,status FROM coverage')}
         required = required_features() | JAVA_EXCLUDED_FEATURES | {'search:rank-presets'}
+        import arc_module_contracts
+        if arc_module_contracts.applicable(state):
+            required.add(arc_module_contracts.FEATURE)
         if required - coverage.keys():
             raise ToolError('final evidence omits required CLI coverage contracts')
         if any(status not in {'implemented', 'inapplicable', 'out-of-scope'} for status in coverage.values()):

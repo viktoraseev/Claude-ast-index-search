@@ -13,6 +13,7 @@ from build_index import build_ast_index
 from common import connect
 import mobile_contracts
 import module_contracts
+import arc_module_contracts
 
 
 class ModuleContracts(unittest.TestCase):
@@ -50,6 +51,20 @@ class ModuleContracts(unittest.TestCase):
         result = self.state.execute('SELECT verdict,error FROM checks WHERE id=?', (check['id'],)).fetchone()
         self.assertEqual(result[0], verdict, tuple(result))
         return check
+
+    def test_literal_peerdir_compares_forward_and_reverse_cli_edges(self):
+        self.write('app/Probe.java', 'class Probe {}')
+        self.write('app/ya.make', 'JAVA_LIBRARY()\n# PEERDIR(fake)\nPEERDIR(\n lib # ) fake\n)\nEND()')
+        self.write('lib/ya.make', 'JAVA_LIBRARY()\nEND()')
+        self.write('fake/ya.make', 'JAVA_LIBRARY()\nEND()')
+        self.prepare()
+        arc_module_contracts.plan(self.state)
+        check = self.evaluate(arc_module_contracts.FEATURE)
+        expected = json.loads(self.state.execute(
+            'SELECT expected_json FROM checks WHERE id=?', (check['id'],)).fetchone()[0])
+        self.assertEqual(expected['edges'], [
+            ['dependents', 'lib', 'app', 'peerdir'], ['deps', 'app', 'lib', 'peerdir'],
+        ])
 
     def test_completed_edgeless_java_graph_is_not_unindexed(self):
         self.write('pom.xml', '''<project xmlns="http://maven.apache.org/POM/4.0.0">
