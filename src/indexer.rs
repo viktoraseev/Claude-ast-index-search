@@ -3979,11 +3979,12 @@ pub fn index_module_dependencies(
                                 }
                             }
                             "ya.make" => {
-                                for caps in peerdir_re.captures_iter(&content) {
+                                let uncommented = crate::parsers::strip_hash_comments(&content);
+                                for caps in peerdir_re.captures_iter(&uncommented) {
                                     let raw = caps.get(1).map(|m| m.as_str()).unwrap_or("");
                                     for token in raw.split_ascii_whitespace() {
                                         let dep_name = token.trim_end_matches(',').trim();
-                                        if dep_name.is_empty() || dep_name.starts_with('#') {
+                                        if dep_name.is_empty() {
                                             continue;
                                         }
                                         let dep_name = dep_name.replace('\\', "/");
@@ -6021,12 +6022,14 @@ no_ignore: true
         let root = dir.path();
         fs::create_dir_all(root.join("lib/a")).unwrap();
         fs::create_dir_all(root.join("lib/b")).unwrap();
+        fs::create_dir_all(root.join("lib/commented")).unwrap();
         fs::create_dir_all(root.join("app")).unwrap();
         fs::write(root.join("lib/a/ya.make"), "LIBRARY()\nEND()\n").unwrap();
         fs::write(root.join("lib/b/ya.make"), "LIBRARY()\nEND()\n").unwrap();
+        fs::write(root.join("lib/commented/ya.make"), "LIBRARY()\nEND()\n").unwrap();
         fs::write(
             root.join("app/ya.make"),
-            "PROGRAM()\nPEERDIR(\n    lib/a\n    lib/b\n)\nEND()\n",
+            "JAVA_PROGRAM()\n# PEERDIR(lib/commented)\nPEERDIR(\n    lib/a # ) lib/commented\n    lib/b\n)\nEND()\n",
         )
         .unwrap();
 
@@ -6036,6 +6039,7 @@ no_ignore: true
         let files = vec![
             root.join("lib/a/ya.make"),
             root.join("lib/b/ya.make"),
+            root.join("lib/commented/ya.make"),
             root.join("app/ya.make"),
         ];
         index_modules_from_files(&conn, root, &files).unwrap();
