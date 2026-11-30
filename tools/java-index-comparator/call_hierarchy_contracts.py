@@ -536,8 +536,8 @@ def uncovered_method_sites(fixture, name, known, candidates=None):
 def method_position_owners(fixture, check, known, candidates=None):
     """Bind individual call sites omitted from both incoming searches."""
     name = check['subject']
-    declarations = {tuple(row) for row in fixture.state.execute(
-        "SELECT path,line,column FROM call_hierarchy_anchors "
+    declarations = {(path, line, column): kind for path, line, column, kind in fixture.state.execute(
+        "SELECT path,line,column,kind FROM call_hierarchy_anchors "
         "WHERE name=? AND kind IN ('method','accessor')", (name,))}
     if not declarations:
         return set()
@@ -572,6 +572,10 @@ def method_position_owners(fixture, check, known, candidates=None):
             # when a same-named call uses a different receiver.
             unbound.add(caller)
         elif symbol == name and all(type(value) is int for value in target[1:]) and target in declarations:
+            # An implicit record accessor takes no arguments. IntelliJ can
+            # return its component for a generated builder setter of the same name.
+            if declarations[target] == 'accessor' and site.get('arguments', 0) != 0:
+                continue
             known.add(caller)
             if len(known) > MAX_CALLERS:
                 raise UnsupportedHierarchy('MCP caller union exceeds bounded contract')

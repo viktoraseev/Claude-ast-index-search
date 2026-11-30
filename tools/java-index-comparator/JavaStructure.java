@@ -287,6 +287,9 @@ public class JavaStructure {
                     if (syntax.equals("constructor_call") && parent.getLeaf() instanceof NewClassTree creation) {
                         extra += ",\"arguments\":" + creation.getArguments().size();
                     }
+                    if (syntax.equals("call") && parent.getLeaf() instanceof MethodInvocationTree call) {
+                        extra += ",\"arguments\":" + call.getArguments().size();
+                    }
                     Tree memberReference = tree instanceof MemberReferenceTree ? tree
                         : syntax.equals("constructor_reference") ? parent.getLeaf() : null;
                     if (memberReference != null) {
