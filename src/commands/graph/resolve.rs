@@ -3174,7 +3174,9 @@ impl Builder {
                     Some((owner, self.java_invocation_identity(owner, &ty, 0)?))
                 }
                 FunctionalResult::MethodReference { name, line } => {
-                    self.java_method_reference_result(source, name, *line, target, formal, &bindings)
+                    self.java_method_reference_result(
+                        source, name, *line, target, formal, &mut bindings,
+                    )
                 }
             })();
             if let Some((owner, identity)) = identity {
@@ -3271,7 +3273,7 @@ impl Builder {
         line: i64,
         factory: u32,
         callback: &JavaReceiver,
-        bindings: &JavaResultBindings,
+        bindings: &mut JavaResultBindings,
     ) -> Option<(u32, String)> {
         let owner = &self.syms[source as usize];
         let java = self.files[owner.file as usize].java.as_ref()?;
@@ -3303,14 +3305,9 @@ impl Builder {
         ) {
             return None;
         }
+        let mut inferred_receiver = None;
         for index in 0..inputs {
             let input = Self::java_functional_input(callback, index)?;
-            let (context, input) = if let JavaReceiver::Parameter(parameter) = input {
-                bindings.types.get(parameter)?.clone()
-            } else {
-                let value = self.java_substitute_result_slots(factory, input, &bindings.types, 0)?;
-                self.java_receiver_invocation_type(factory, &value)?
-            };
             let (parameter_owner, parameter) = if unbound && index == 0 {
                 let classes = self.java_receiver_classes(source, &reference.receiver, 0);
                 let [class] = classes.as_slice() else {
@@ -3325,29 +3322,56 @@ impl Builder {
                 }
                 (*target, parameters.get(index - usize::from(unbound))?.as_deref()?)
             };
+            let (context, input) = if let JavaReceiver::Parameter(variable) = input {
+                if let Some(bound) = bindings.types.get(variable) {
+                    bound.clone()
+                } else if unbound
+                    && index == 0
+                    && !bindings.explicit
+                    && self.java_has_method_variable(factory, input)
+                {
+                    // Type::instanceMethod exposes Type as its first callback
+                    // input even when no ordinary argument binds that slot.
+                    let ty = self.java_invocation_identity(parameter_owner, parameter, 0)?;
+                    if !self.java_result_bound_accepts(factory, variable, (parameter_owner, &ty)) {
+                        return None;
+                    }
+                    inferred_receiver = Some((variable.clone(), (parameter_owner, ty.clone())));
+                    (parameter_owner, ty)
+                } else {
+                    return None;
+                }
+            } else {
+                let value = self.java_substitute_result_slots(factory, input, &bindings.types, 0)?;
+                self.java_receiver_invocation_type(factory, &value)?
+            };
             if self.java_invocation_conversion_at(
                 (context, &input, None), (parameter_owner, parameter, None), true, 0,
             ) != Some(true) {
                 return None;
             }
         }
-        if let Some(result) = java.return_receiver(&symbol.name, symbol.line, symbol.java_site) {
-            if !matches!(result, JavaReceiver::Type(_)) {
-                if self.java_has_method_variable(*target, result) {
-                    return None;
+        let result = (|| {
+            if let Some(result) = java.return_receiver(&symbol.name, symbol.line, symbol.java_site) {
+                if !matches!(result, JavaReceiver::Type(_)) {
+                    if self.java_has_method_variable(*target, result) {
+                        return None;
+                    }
+                    let (owner, projected) =
+                        self.java_member_projection(source, &reference.receiver, *target, result, 0)?;
+                    let (owner, ty) = self.java_receiver_invocation_type(owner, &projected)?;
+                    return Some((owner, self.java_invocation_identity(owner, &ty, 0)?));
                 }
-                let (owner, projected) =
-                    self.java_member_projection(source, &reference.receiver, *target, result, 0)?;
-                let (owner, ty) = self.java_receiver_invocation_type(owner, &projected)?;
-                return Some((owner, self.java_invocation_identity(owner, &ty, 0)?));
             }
-        }
-        let ty = java.return_type(&symbol.name, symbol.line, symbol.java_site)?;
-        if ty == "void" {
-            return None;
-        }
-        let ty = Self::java_boxed_type(ty).unwrap_or(ty);
-        Some((*target, self.java_invocation_identity(*target, ty, 0)?))
+            let ty = java.return_type(&symbol.name, symbol.line, symbol.java_site)?;
+            if ty == "void" {
+                return None;
+            }
+            let ty = Self::java_boxed_type(ty).unwrap_or(ty);
+            Some((*target, self.java_invocation_identity(*target, ty, 0)?))
+        })()?;
+        bindings.types.extend(inferred_receiver);
+        Some(result)
     }
 
     /// Substitute class parameters only through that exact declaring receiver.
