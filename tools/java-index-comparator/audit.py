@@ -753,12 +753,12 @@ class Fixture:
             return [str(self.binary), *arguments], environment
         return [str(self.binary), *arguments], self.environment
 
-    def cli(self, *arguments: str) -> Any:
+    def cli(self, *arguments: str, timeout: int | None = None) -> Any:
         started = time.perf_counter()
         command, environment = self.native_command(*arguments)
         command[1:1] = ["--format", "json"]
         try:
-            value = run_command(command, self.root, environment)
+            value = run_command(command, self.root, environment, timeout)
         finally:
             self.metrics.record('cli.' + arguments[0], time.perf_counter() - started)
         try:
@@ -1905,10 +1905,12 @@ class Fixture:
             self._inventory_ready = True
         if check['feature'] == arc_module_contracts.FEATURE:
             return arc_module_contracts.verify(self)
-        if check['feature'] == arc_module_contracts.ROUTE_FEATURE:
+        if check['feature'] in {arc_module_contracts.ROUTE_FEATURE, arc_module_contracts.UNUSED_FEATURE}:
             if self._arc_module_graph is None:
                 self._arc_module_graph = arc_module_contracts.load_graph(self)
-            return arc_module_contracts.verify_routes(self, *self._arc_module_graph, check['subject'])
+            verify = (arc_module_contracts.verify_routes if check['feature'] == arc_module_contracts.ROUTE_FEATURE
+                      else arc_module_contracts.verify_unused)
+            return verify(self, *self._arc_module_graph, check['subject'])
         return module_contracts.verify(self, check['feature'])
 
     def profile_check(self, check: sqlite3.Row):
@@ -2582,7 +2584,7 @@ class Fixture:
             if check['feature'] in delegate_contracts.FEATURES:
                 handler = self.delegate_check
             if check['feature'] in module_contracts.FEATURES or check['feature'] in {
-                arc_module_contracts.FEATURE, arc_module_contracts.ROUTE_FEATURE,
+                arc_module_contracts.FEATURE, arc_module_contracts.ROUTE_FEATURE, arc_module_contracts.UNUSED_FEATURE,
             }:
                 handler = self.module_check
             if check['feature'] in profile_contracts.FEATURES:

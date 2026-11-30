@@ -84,6 +84,22 @@ class ModuleContracts(unittest.TestCase):
         self.assertEqual(self.state.execute(
             'SELECT count(*) FROM checks WHERE feature=? AND verdict=?',
             (arc_module_contracts.ROUTE_FEATURE, 'pass')).fetchone()[0], 3)
+        unused = self.state.execute('SELECT * FROM checks WHERE feature=? ORDER BY subject',
+                                    (arc_module_contracts.UNUSED_FEATURE,)).fetchall()
+        self.assertEqual([check['subject'] for check in unused], ['app', 'fake', 'lib'])
+        for check in unused:
+            self.fixture.evaluate(check)
+        self.assertEqual(self.state.execute(
+            'SELECT count(*) FROM checks WHERE feature=? AND verdict=?',
+            (arc_module_contracts.UNUSED_FEATURE, 'pass')).fetchone()[0], 3)
+
+        def incorrect_accounting(*args, **kwargs):
+            output = cli(*args, **kwargs)
+            output['summary']['used'] += 1
+            return output
+
+        with patch.object(self.fixture, 'cli', side_effect=incorrect_accounting):
+            self.evaluate(arc_module_contracts.UNUSED_FEATURE, 'fail')
 
     def test_completed_edgeless_java_graph_is_not_unindexed(self):
         self.write('pom.xml', '''<project xmlns="http://maven.apache.org/POM/4.0.0">

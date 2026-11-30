@@ -10,10 +10,12 @@ from common import ToolError, stable_id
 
 FEATURE = 'module:arc-explicit-graph'
 ROUTE_FEATURE = 'module-route:arc-explicit-graph'
+UNUSED_FEATURE = 'unused-deps:arc-strict-edges'
 SUBJECT = 'explicit-peerdir'
 REASON = ('independent ya.make inventory and literal PEERDIR declarations; '
           'CLI module listing and forward/reverse edges')
 ROUTE_REASON = 'independent simple paths over literal PEERDIR edges and CLI route limits'
+UNUSED_REASON = 'independent literal PEERDIR identities and strict-mode usage accounting'
 DESCRIPTORS = "path='ya.make' OR path LIKE '%/ya.make'"
 TOKEN = re.compile(r"""#[^\n]*|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[()]|[^()\s#'"]+""")
 
@@ -41,11 +43,12 @@ def plan(state, root):
             state.execute('INSERT OR IGNORE INTO checks(id,feature,subject) VALUES (?,?,?)',
                           (stable_id({'feature': FEATURE, 'subject': SUBJECT}), FEATURE, SUBJECT))
             if names:
-                state.execute('INSERT OR REPLACE INTO coverage VALUES (?,?,?)',
-                              (ROUTE_FEATURE, 'implemented', ROUTE_REASON))
-                state.executemany('INSERT OR IGNORE INTO checks(id,feature,subject) VALUES (?,?,?)',
-                                  ((stable_id({'feature': ROUTE_FEATURE, 'subject': name}),
-                                    ROUTE_FEATURE, name) for name in names))
+                for feature, reason in ((ROUTE_FEATURE, ROUTE_REASON), (UNUSED_FEATURE, UNUSED_REASON)):
+                    state.execute('INSERT OR REPLACE INTO coverage VALUES (?,?,?)',
+                                  (feature, 'implemented', reason))
+                    state.executemany('INSERT OR IGNORE INTO checks(id,feature,subject) VALUES (?,?,?)',
+                                      ((stable_id({'feature': feature, 'subject': name}),
+                                        feature, name) for name in names))
 
 
 def literal_peers(source):
@@ -160,6 +163,37 @@ def verify(fixture):
     return ({'source': REASON, 'edges': sorted(expected), 'selector_pages': len(expected_pages)},
             {'edges': sorted(actual), 'selector_failures': selector_failures},
             expected | expected_pages, actual | actual_pages)
+
+
+def verify_unused(fixture, modules, edges, origin):
+    from audit import Unsupported, complete_items
+
+    expected = {(target, modules[target], 'peerdir') for start, target in edges if start == origin}
+    output = fixture.cli('unused-deps', origin, '--strict', timeout=1800)
+    items = complete_items(output)
+    actual = {(item['name'], item['path'], item['kind']) for item in items}
+    if output.get('empty_reason') in {'no_index', 'not_indexed', 'missing_module'}:
+        raise Unsupported('strict unused-deps does not cover the selected ya.make module')
+    summary = dict(unused=0, exported=0, used=0, total=len(items),
+                   direct=0, transitive=0, xml=0, resources=0)
+    consistent = True
+    for item in items:
+        usage = item['usage']
+        direct = usage.get('direct')
+        if type(direct) is not int or direct < 0:
+            consistent = False
+            continue
+        category = 'direct' if direct else 'unused'
+        summary[category] += 1
+        consistent &= item['category'] == category and all(
+            usage.get(key) == 0 for key in ('transitive', 'xml', 'resources'))
+    summary['used'] = summary['direct']
+    expected.add(('strict-accounting', True))
+    actual.add(('strict-accounting', consistent and len(items) == len(actual)
+                and output.get('module') == origin and output.get('count') == len(items)
+                and output.get('empty_reason') == (None if items else 'no_dependencies')
+                and output.get('summary') == summary))
+    return {'source': UNUSED_REASON}, {'module': origin, 'items': len(items)}, expected, actual
 
 
 def verify_routes(fixture, modules, edges, origin):
