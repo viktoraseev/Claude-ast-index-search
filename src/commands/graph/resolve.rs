@@ -2060,7 +2060,10 @@ impl Builder {
             if input_container.is_some()
                 && self
                     .java_lang_type_at(parameter_owner, &parameter_raw, parameter_position)
-                    .is_some()
+                    .is_some_and(|parameter_jdk| {
+                        self.java_lang_type_at(input_owner, &input_raw, input_position)
+                            .as_deref() != Some(parameter_jdk.as_str())
+                    })
             {
                 return Some(false);
             }

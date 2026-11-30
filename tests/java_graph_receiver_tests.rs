@@ -1708,6 +1708,18 @@ class Probe {
 }
 
 #[test]
+fn raw_class_constructor_accepts_a_parameterized_class_argument() {
+    let source = r#"class Item {
+ Item(Class type, String label) {}
+}
+class Probe {
+ Item make(Class<?> type, String label) { return new Item(type, label); }
+}
+"#;
+    check_direct_callers(source, "Item", &[("make", 5)]);
+}
+
+#[test]
 fn imported_outer_type_qualifies_a_nested_static_call() {
     check_direct_callers_in_files(
         "package fixture;\nimport library.Outer;\nclass Probe {\n String use() { return Outer.Nested.leaf(); }\n}\n",
