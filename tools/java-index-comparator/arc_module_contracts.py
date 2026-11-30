@@ -14,7 +14,7 @@ UNUSED_FEATURE = 'unused-deps:arc-strict-edges'
 SUBJECT = 'explicit-peerdir'
 REASON = ('independent ya.make inventory and literal PEERDIR declarations; '
           'CLI module listing and forward/reverse edges')
-ROUTE_REASON = 'independent simple paths over literal PEERDIR edges and CLI route limits'
+ROUTE_REASON = 'independent simple paths over literal PEERDIR edges, shortest routes, kind filters and CLI limits'
 UNUSED_REASON = 'independent literal PEERDIR identities and strict-mode usage accounting'
 DESCRIPTORS = "path='ya.make' OR path LIKE '%/ya.make'"
 TOKEN = re.compile(r"""#[^\n]*|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[()]|[^()\s#'"]+""")
@@ -228,21 +228,31 @@ def verify_routes(fixture, modules, edges, origin):
     expected, actual = set(), set()
     for target, routes in sorted(by_target.items()):
         routes.sort(key=lambda route: (len(route), route))
+        empty_reason = ('self' if target == origin else 'unreachable') if not routes else None
+        shortest = [route for route in routes if len(route) == len(routes[0])]
+        filtered_reason = 'self' if target == origin else 'kind_filter' if routes else 'unreachable'
         full_cap = len(routes) + 1
-        for cap in (full_cap, 1) if len(routes) > 1 else (full_cap,):
-            bounded = cap != full_cap
-            result = fixture.cli('module-route', '--from', origin, '--to', target, '--all',
-                                 '--max-depth', str(len(modules)), '--max-paths', str(cap))
+        cases = [
+            ('all', ('--all', '--max-paths', str(full_cap)), routes, len(routes), False, empty_reason),
+            ('shortest', (), shortest, int(bool(shortest)), False, empty_reason),
+            ('api', ('--via-kind', 'api'), [], 0, False, filtered_reason),
+            ('implementation', ('--via-kind', 'implementation'), [], 0, False, filtered_reason),
+        ]
+        if len(routes) > 1:
+            cases.append(('limited', ('--all', '--max-paths', '1'), routes, 1, True, None))
+        for mode, flags, candidates, count, bounded, reason in cases:
+            result = fixture.cli('module-route', '--from', origin, '--to', target,
+                                 '--max-depth', str(len(modules)), *flags)
             actual_paths = result.get('paths')
             if not isinstance(actual_paths, list):
                 raise Unsupported('invalid literal PEERDIR route response')
-            key = target, cap
-            empty_reason = ('self' if target == origin else 'unreachable') if not routes else None
-            expected.add((*key, 'envelope', len(routes[:cap]), bounded,
-                          'max_paths' if bounded else None, empty_reason))
-            actual.add((*key, 'envelope', result.get('count'), result.get('truncated'),
+            key = target, mode
+            expected.add((*key, 'envelope', origin, target, count, bounded,
+                          'max_paths' if bounded else None, reason))
+            actual.add((*key, 'envelope', result.get('from'), result.get('to'),
+                        result.get('count'), result.get('truncated'),
                         result.get('truncation_reason'), result.get('empty_reason')))
-            expected.add((*key, 'length', len(routes[:cap])))
+            expected.add((*key, 'length', count))
             actual.add((*key, 'length', len(actual_paths)))
             for index, route in enumerate(actual_paths):
                 current = origin
@@ -255,7 +265,7 @@ def verify_routes(fixture, modules, edges, origin):
                 if current != target or route['length'] != len(seen):
                     raise Unsupported('invalid CLI literal PEERDIR path length or destination')
                 path = tuple(seen)
-                actual.add((*key, 'path', index, path in routes if bounded else path))
-            for index, route in enumerate(routes[:cap]):
-                expected.add((*key, 'path', index, True if bounded else route))
+                actual.add((*key, 'path', index, path if mode == 'all' else path in candidates))
+            for index, route in enumerate(candidates[:count]):
+                expected.add((*key, 'path', index, route if mode == 'all' else True))
     return {'source': ROUTE_REASON, 'simple_paths': route_count}, {'pairs': len(by_target)}, expected, actual

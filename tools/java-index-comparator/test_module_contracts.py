@@ -84,6 +84,17 @@ class ModuleContracts(unittest.TestCase):
         self.assertEqual(self.state.execute(
             'SELECT count(*) FROM checks WHERE feature=? AND verdict=?',
             (arc_module_contracts.ROUTE_FEATURE, 'pass')).fetchone()[0], 3)
+
+        def incorrect_kind_filter(*args):
+            output = cli(*args)
+            if args[0] == 'module-route' and args[-2:] == ('--via-kind', 'api') and output['empty_reason'] == 'kind_filter':
+                output['empty_reason'] = 'unreachable'
+            return output
+
+        with patch.object(self.fixture, 'cli', side_effect=incorrect_kind_filter):
+            self.fixture.evaluate(routes[0])
+        self.assertEqual(self.state.execute(
+            'SELECT verdict FROM checks WHERE id=?', (routes[0]['id'],)).fetchone()[0], 'fail')
         unused = self.state.execute('SELECT * FROM checks WHERE feature=? ORDER BY subject',
                                     (arc_module_contracts.UNUSED_FEATURE,)).fetchall()
         self.assertEqual([check['subject'] for check in unused], ['app', 'fake', 'lib'])
