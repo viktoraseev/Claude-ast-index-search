@@ -569,6 +569,14 @@ def method_position_owners(fixture, check, known):
             known.add(caller)
             if len(known) > MAX_CALLERS:
                 raise UnsupportedHierarchy('MCP caller union exceeds bounded contract')
+        elif target[0].endswith('.java') and (entries := fixture.structure(target[0])) and not any(
+            entry['kind'] in CALLABLE_KINDS and entry.get('name') == symbol
+            and (entry.get('line'), entry.get('column')) == target[1:]
+            for entry in entries
+        ):
+            # A position in the project can point at a usage or another
+            # non-callable location. It does not disprove the native edge.
+            unbound.add(caller)
     return unbound - known
 
 
@@ -1232,9 +1240,9 @@ def exercise(fixture, check):
     if (unresolved_super or unresolved_enum) and actual == expected:
         raise UnsupportedHierarchy('incomplete MCP constructor positional evidence')
     if actual > expected and actual - expected <= unbound_methods:
-        raise UnsupportedHierarchy('MCP method positions resolved only to their enclosing callers')
+        raise UnsupportedHierarchy('MCP method positions resolved only to enclosing callers or non-callable locations')
     if actual == expected and any(owner[2] == check['subject'] for owner in unbound_methods):
-        raise UnsupportedHierarchy('MCP enclosing declaration cannot establish recursive caller coverage')
+        raise UnsupportedHierarchy('MCP method definition evidence cannot establish recursive caller coverage')
     # Retain every existing mismatch and expected owner. Scope diagnostics do
     # not filter callers, waive failures, or manufacture replacement oracle truth.
     reference_count = fixture.state.execute("SELECT count(*) FROM pages WHERE check_id=? AND tool='ide_find_references'",

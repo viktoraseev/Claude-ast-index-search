@@ -404,7 +404,7 @@ class Other {
 
     def test_method_positions_confirm_exact_targets_and_identify_enclosing_fallback(self):
         (self.root / 'Probe.java').write_text('class Target {\n'
-            ' int leaf() { return 1; }\n'
+            ' int leaf() { return 1; } int different() { return 0; }\n'
             '}\n'
             'class Use {\n'
             ' int caller(Target value) { return value.leaf(); }\n'
@@ -414,7 +414,7 @@ class Other {
         entries = self.fixture.structure('Probe.java')
         declaration = next(entry for entry in entries if entry['kind'] == 'method' and entry['name'] == 'leaf')
         site = next(entry for entry in entries if entry.get('usage_kind') == 'call' and entry['name'] == 'leaf')
-        exact = True
+        target = dict(file='Probe.java', line=2, column=declaration['column'], symbolName='leaf')
 
         def response(tool, request):
             if tool == 'ide_call_hierarchy':
@@ -425,18 +425,22 @@ class Other {
                         'usages': [], 'totalIsExact': True}
             self.assertEqual(tool, 'ide_find_definition')
             self.assertEqual((request['line'], request['column']), (site['line'], site['column']))
-            if exact:
-                return {'file': 'Probe.java', 'line': 2, 'column': declaration['column'],
-                        'symbolName': 'leaf'}
-            return {'file': 'Probe.java', 'line': 5, 'column': 6, 'symbolName': 'caller'}
+            return target
 
         self.oracle.call.side_effect = response
         result = self.check_name('leaf')
         self.assertEqual(result['verdict'], 'pass', result['error'])
-        exact = False
+        target = dict(file='Probe.java', line=5, column=6, symbolName='caller')
         result = self.check_name('leaf')
         self.assertEqual(result['verdict'], 'unsupported')
         self.assertIn('enclosing callers', result['error'])
+        target = dict(file='Probe.java', line=site['line'], column=site['column'], symbolName='leaf')
+        result = self.check_name('leaf')
+        self.assertEqual(result['verdict'], 'unsupported')
+        self.assertIn('non-callable locations', result['error'])
+        different = next(entry for entry in entries if entry['kind'] == 'method' and entry['name'] == 'different')
+        target = dict(file='Probe.java', line=different['line'], column=different['column'], symbolName='different')
+        self.assertEqual(self.check_name('leaf')['verdict'], 'fail')
 
     def test_method_position_does_not_invent_recursion_from_enclosing_declaration(self):
         (self.root / 'Probe.java').write_text(
