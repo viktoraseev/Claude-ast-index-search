@@ -134,7 +134,32 @@ def verify(fixture):
                                              and item['path'] != modules[item['name']] for item in items):
                 raise Unsupported('invalid CLI dependency identities for literal ya.make graph')
             actual.update(keys)
-    return {'source': REASON, 'edges': sorted(expected)}, {'edges': sorted(actual)}, expected, actual
+    selectors = {'', '%', '_', 'missing%module'}
+    selectors.update(modules)
+    selectors.update(name.upper() for name in modules)
+    selector_failures = []
+    expected_pages, actual_pages = set(), set()
+    ordered = sorted(modules.items())
+    for query in sorted(selectors):
+        pattern = re.compile(re.escape(query).replace('%', '.*').replace('_', '.'),
+                             re.IGNORECASE | re.ASCII | re.DOTALL)
+        matches = [(name, path) for name, path in ordered if pattern.search(name)]
+        for limit in (0, 1, len(modules) + 1):
+            output = fixture.cli('module', query, '--limit', str(limit))
+            items = [(item['name'], item['path'] or '.') for item in output['items']]
+            pagination = dict(total=len(matches), returned=len(matches[:limit]),
+                              truncated=len(matches) > limit, limit=limit)
+            key = ('module', query, str(limit), 'ordered-page')
+            expected_pages.add(key)
+            if (items == matches[:limit] and output.get('pagination') == pagination
+                    and output.get('pattern') == query
+                    and output.get('empty_reason') == (None if matches else 'no_matches')):
+                actual_pages.add(key)
+            else:
+                selector_failures.append((query, limit))
+    return ({'source': REASON, 'edges': sorted(expected), 'selector_pages': len(expected_pages)},
+            {'edges': sorted(actual), 'selector_failures': selector_failures},
+            expected | expected_pages, actual | actual_pages)
 
 
 def verify_routes(fixture, modules, edges, origin):

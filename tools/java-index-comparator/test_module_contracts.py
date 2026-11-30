@@ -65,6 +65,17 @@ class ModuleContracts(unittest.TestCase):
         self.assertEqual(expected['edges'], [
             ['dependents', 'lib', 'app', 'peerdir'], ['deps', 'app', 'lib', 'peerdir'],
         ])
+        self.assertEqual(expected['selector_pages'], 30)
+        cli = self.fixture.cli
+
+        def incorrect_total(*args):
+            output = cli(*args)
+            if args == ('module', 'APP', '--limit', '0'):
+                output['pagination']['total'] = 0
+            return output
+
+        with patch.object(self.fixture, 'cli', side_effect=incorrect_total):
+            self.evaluate(arc_module_contracts.FEATURE, 'fail')
         routes = self.state.execute('SELECT * FROM checks WHERE feature=? ORDER BY subject',
                                     (arc_module_contracts.ROUTE_FEATURE,)).fetchall()
         self.assertEqual([route['subject'] for route in routes], ['app', 'fake', 'lib'])
