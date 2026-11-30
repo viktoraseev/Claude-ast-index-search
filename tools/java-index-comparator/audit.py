@@ -139,6 +139,7 @@ import java_classpath_contracts
 import graph_overload_contracts
 
 PARENT_POLICIES = (parent_acceptance, scope_acceptance, resource_acceptance, call_tree_acceptance, graph_acceptance, explore_acceptance, unused_acceptance)
+SMOKE_SAMPLE = "SELECT id FROM checks WHERE feature='class-qualified' ORDER BY subject LIMIT ?"
 
 
 SCHEMA = """
@@ -3254,18 +3255,21 @@ def scan_locked(arguments: argparse.Namespace) -> dict[str, Any]:
         call_tree_mcp_contracts.plan(state)
         call_tree_acceptance.plan(state, java_only=True)
         graph_acceptance.plan(state, java_only=True)
-        limit = arguments.case_limit
         smoke = getattr(arguments, 'mcp_smoke', False)
-        smoke_checks = []
+        limit = arguments.case_limit or (10 if smoke else None)
         processed = 0
         check_scope, scope_parameters = check_scope_filter(state)
         problem_query = f"SELECT count(*) FROM checks WHERE verdict='fail' AND {check_scope}"
-        problems = state.execute(problem_query, scope_parameters).fetchone()[0]
+        problem_parameters = scope_parameters
+        if smoke:
+            problem_query = f"SELECT count(*) FROM checks WHERE verdict='fail' AND id IN ({SMOKE_SAMPLE})"
+            problem_parameters = (limit,)
+        problems = state.execute(problem_query, problem_parameters).fetchone()[0]
         while problems < arguments.problem_limit and (limit is None or processed < limit):
             if smoke:
-                check = state.execute("""SELECT * FROM checks
-                    WHERE status='pending' AND feature='class-qualified'
-                    ORDER BY subject LIMIT 1""").fetchone()
+                check = state.execute(f"""SELECT * FROM checks
+                    WHERE id IN ({SMOKE_SAMPLE}) AND status='pending'
+                    ORDER BY subject LIMIT 1""", (limit,)).fetchone()
             else:
                 check = next_check(state)
             if check is None:
@@ -3274,10 +3278,8 @@ def scan_locked(arguments: argparse.Namespace) -> dict[str, Any]:
             processed += 1
             if processed % 128 == 0:
                 verify_adapter_snapshot(state, contract, adapter_digest())
-            problems = state.execute(problem_query, scope_parameters).fetchone()[0]
+            problems = state.execute(problem_query, problem_parameters).fetchone()[0]
             verdict = state.execute("SELECT verdict FROM checks WHERE id=?", (check["id"],)).fetchone()[0]
-            if smoke and len(smoke_checks) < 10:
-                smoke_checks.append({"feature": check["feature"], "verdict": verdict})
             if verdict == "error":
                 break
         verify_adapter_snapshot(state, contract, adapter_digest())
@@ -3308,7 +3310,15 @@ def scan_locked(arguments: argparse.Namespace) -> dict[str, Any]:
             "evidence": str(directory / "evidence.sqlite"),
         }
         if smoke:
-            summary["first_checks"] = smoke_checks
+            sample = state.execute(f"""SELECT feature,verdict FROM checks
+                WHERE id IN ({SMOKE_SAMPLE}) ORDER BY subject""", (limit,))
+            summary["first_checks"] = []
+            passed = 0
+            for row in sample:
+                if len(summary["first_checks"]) < 10:
+                    summary["first_checks"].append(dict(row))
+                passed += row["verdict"] == "pass"
+            summary["smoke_passed"] = passed == limit
         elif arguments.case_limit is not None and arguments.case_limit <= 10:
             rows = state.execute(f"SELECT id,feature,subject,verdict,error FROM checks WHERE status='complete' AND {check_scope} ORDER BY feature,subject LIMIT ?", (*scope_parameters, arguments.case_limit)).fetchall()
             summary["first_checks"] = [{"feature": row["feature"], "verdict": row["verdict"]} for row in rows]
@@ -3336,20 +3346,19 @@ def main() -> int:
                         help='Reuse complete MCP replies for exactly the same project and server snapshot')
     parser.add_argument("--case-limit", type=int)
     parser.add_argument("--mcp-smoke", action="store_true",
-                        help="Compare ten real Java class lookups with Index MCP")
+                        help="Compare the first ten Java class lookups with Index MCP and report sample status")
     parser.add_argument("--problem-limit", type=int, default=100,
                         help="Stop after this many mismatches. Unsupported checks remain in the evidence.")
     arguments = parser.parse_args()
     if arguments.text_evidence is not None and arguments.text_mode != 'batch':
         parser.error("--text-evidence requires batch text mode")
-    if arguments.mcp_smoke and arguments.case_limit is None:
-        arguments.case_limit = 10
     if arguments.case_limit is not None and arguments.case_limit < 1 or arguments.problem_limit < 1:
         parser.error("limits must be positive")
     try:
         summary = scan(arguments)
         print(json.dumps(summary, ensure_ascii=False, indent=2))
-        return 0 if summary["complete"] else 1
+        passed = summary["smoke_passed"] if arguments.mcp_smoke else summary["complete"]
+        return 0 if passed else 1
     except (ToolError, OSError, sqlite3.Error, subprocess.TimeoutExpired) as error:
         print(f"error: {error}", file=sys.stderr)
         return 2
