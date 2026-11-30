@@ -2061,6 +2061,13 @@ fn constructor_delegation_selects_exact_overload_edges() {
 class Derived extends Base {
  Derived() { super("value"); }
 }
+class Option<T> { static <T> Option<T> empty() { return null; } }
+interface Filter {}
+class OptionalFilter {
+ OptionalFilter(Filter filter) {}
+ OptionalFilter(Option<Filter> filter) {}
+ OptionalFilter() { this(Option.empty()); }
+}
 "#,
     )
     .unwrap();
@@ -2074,7 +2081,8 @@ class Derived extends Base {
             "SELECT source.line AS caller, target.line AS callee FROM symbol_edges e \
              JOIN symbols source ON source.id=e.source_id \
              JOIN symbols target ON target.id=e.target_id \
-             WHERE source.line IN (4, 7) AND target.name='Base' AND target.kind='function' \
+             WHERE ((source.line IN (4, 7) AND target.name='Base') \
+                    OR (source.line=14 AND target.name='OptionalFilter')) AND target.kind='function' \
              ORDER BY caller, callee",
         ],
     );
@@ -2084,6 +2092,7 @@ class Derived extends Base {
         serde_json::json!([
             {"caller": 4, "callee": 2},
             {"caller": 7, "callee": 3},
+            {"caller": 14, "callee": 13},
         ])
     );
 }

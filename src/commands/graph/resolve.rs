@@ -2605,12 +2605,12 @@ impl Builder {
     }
 
     // A zero-argument generic factory can leave its type arguments open
-    // while still declaring a reference result that cannot be unboxed.
-    fn java_argument_has_parameterized_factory_result(
+    // while still declaring a fixed nominal result type.
+    fn java_argument_factory_result_erasure(
         &self,
         source: u32,
         argument: &InvocationArgument,
-    ) -> bool {
+    ) -> Option<(u32, &str)> {
         let InvocationArgument::Value(JavaReceiver::Invocation {
             receiver,
             name,
@@ -2619,23 +2619,22 @@ impl Builder {
             ..
         }) = argument
         else {
-            return false;
+            return None;
         };
         let targets = self.java_invocation_targets(source, receiver.as_deref(), name, *line, 0, 0);
         let [target] = targets.as_slice() else {
-            return false;
+            return None;
         };
         let symbol = &self.syms[*target as usize];
-        self.files[symbol.file as usize]
+        let template = self.files[symbol.file as usize]
             .java
-            .as_ref()
-            .and_then(|java| {
-                java.method_result_template(&symbol.name, symbol.line, symbol.java_site)
-            })
-            .is_some_and(|template| {
-                matches!(template, JavaReceiver::Parameterized { .. })
-                    && self.java_has_method_variable(*target, template)
-            })
+            .as_ref()?
+            .method_result_template(&symbol.name, symbol.line, symbol.java_site)?;
+        let JavaReceiver::Parameterized { path, .. } = template else {
+            return None;
+        };
+        self.java_has_method_variable(*target, template)
+            .then_some((*target, path.as_str()))
     }
 
     fn java_scalar_witnesses(&self, target: u32, variable: &str) -> Vec<usize> {
@@ -3703,8 +3702,20 @@ impl Builder {
                         let Some((input_owner, input_type)) =
                             self.java_invocation_argument(source, input)
                         else {
-                            return (Self::java_primitive(parameter)
-                                && self.java_argument_has_parameterized_factory_result(source, input))
+                            let (factory, result) =
+                                self.java_argument_factory_result_erasure(source, input)?;
+                            if Self::java_primitive(parameter) {
+                                return Some(false);
+                            }
+                            let formal = parameter.split('<').next().unwrap_or(parameter);
+                            // Erasure can exclude unrelated formals, but it does
+                            // not prove that the type arguments are compatible.
+                            return (self.java_invocation_conversion_at(
+                                (factory, result, self.syms[factory as usize].java_site),
+                                (target, formal, symbol.java_site),
+                                false,
+                                0,
+                            ) == Some(false))
                             .then_some(false);
                         };
                         let standalone = self.java_invocation_conversion_at(
