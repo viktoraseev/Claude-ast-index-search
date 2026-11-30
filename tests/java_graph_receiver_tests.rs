@@ -724,10 +724,16 @@ class Probe {
  int use(Choices<Item> choices) {
   return Factory.make(choices.select(Item::toString)).finish();
  }
+ int platform(Choices<Item> choices) {
+  return Factory.make(choices.select(Object::toString)).finish();
+ }
+ int qualified(Choices<Item> choices) {
+  return Factory.make(choices.select(java.lang.Object::toString)).finish();
+ }
 }
 "#,
         "finish",
-        &[("use", 14)],
+        &[("use", 14), ("platform", 17), ("qualified", 20)],
     );
 }
 

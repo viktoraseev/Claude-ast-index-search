@@ -3341,7 +3341,7 @@ impl Builder {
             Ok(resolution) => resolution,
             Err(DropReason::ReceiverUnresolved) if name == "toString" && inputs == 1 => {
                 return self.java_inherited_to_string_reference(
-                    source, factory, reference, callback, bindings,
+                    source, factory, line, reference, callback, bindings,
                 );
             }
             Err(_) => return None,
@@ -3439,6 +3439,7 @@ impl Builder {
         &self,
         source: u32,
         factory: u32,
+        line: i64,
         reference: &ExpressionCall,
         callback: &JavaReceiver,
         bindings: &mut JavaResultBindings,
@@ -3447,19 +3448,20 @@ impl Builder {
         if reference.qualifier_type.as_deref() != Some(path.as_str()) {
             return None;
         }
-        let classes = self.java_receiver_classes(source, &reference.receiver, 0);
-        let [class] = classes.as_slice() else {
-            return None;
+        let classes = self.resolve_java_type_at(
+            source, self.namespace_of(source), &path, None, Some(line),
+        );
+        let receiver = match classes.as_slice() {
+            [] if self.java_lang_type(source, &path).as_deref() == Some("java::lang::Object") => {
+                "java::lang::Object"
+            }
+            [class] if self.syms[*class as usize].kind == "class"
+                && self.java_hierarchy_is_known(*class)
+                && self.java_value_members_matching(
+                    source, (source, &reference.receiver, 0), &classes, "toString", None, |_| true,
+                ).is_empty() => self.syms[*class as usize].qual.as_str(),
+            _ => return None,
         };
-        if self.syms[*class as usize].kind != "class"
-            || !self.java_hierarchy_is_known(*class)
-            || !self.java_value_members_matching(
-                source, (source, &reference.receiver, 0), &classes, "toString", None, |_| true,
-            ).is_empty()
-        {
-            return None;
-        }
-        let receiver = &self.syms[*class as usize].qual;
         let input = Self::java_functional_input(callback, 0)?;
         let (owner, ty) = if let JavaReceiver::Parameter(variable) = input {
             if let Some(bound) = bindings.types.get(variable) {
@@ -3468,7 +3470,7 @@ impl Builder {
                 && self.java_has_method_variable(factory, input)
                 && self.java_result_bound_accepts(factory, variable, (source, receiver))
             {
-                bindings.types.insert(variable.clone(), (source, receiver.clone()));
+                bindings.types.insert(variable.clone(), (source, receiver.to_owned()));
                 return Some((source, "java::lang::String".to_owned()));
             } else {
                 return None;
