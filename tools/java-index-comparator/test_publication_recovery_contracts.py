@@ -93,6 +93,34 @@ class PublicationRecovery(unittest.TestCase):
                     if actual[contracts.FEATURE][key] != want]
         self.assertEqual(failures, [], {'failed': len(failures), 'samples': len(cases)})
 
+    def test_interrupted_lane_resumes_after_the_last_completed_case(self):
+        cases = [case for case in contracts.samples()
+                 if case[0] and case[1:3] == ('all', 'positive') and case[4] == 'json']
+        self.assertEqual(len(cases), 2)
+        checkpoint = self.directory / 'lane.json'
+        production = contracts.Runner.command
+        attempts = 0
+        interrupt = True
+
+        def command(runner, *args, **kwargs):
+            nonlocal attempts
+            if 'AST_INDEX_TEST_PUBLICATION_FAULT_FILE' in kwargs.get('environment', {}):
+                attempts += 1
+                if interrupt and attempts == 2:
+                    raise InterruptedError('test interruption')
+            return production(runner, *args, **kwargs)
+
+        with patch.object(contracts, 'CHECKPOINT_INTERVAL', 1), patch.object(contracts.Runner, 'command', command):
+            with self.assertRaises(InterruptedError):
+                contracts._exercise(self.binary, self.directory, cases, checkpoint)
+            self.assertEqual(len(json.loads(checkpoint.read_text())['actual']), 3)
+            attempts, interrupt = 0, False
+            expected, actual = contracts._exercise(self.binary, self.directory, cases, checkpoint)
+            self.assertEqual(attempts, 1)
+            self.assertEqual(expected, actual)
+            self.assertEqual(contracts._exercise(self.binary, self.directory, cases, checkpoint), (expected, actual))
+            self.assertEqual(attempts, 1)
+
     def test_inventory_and_artifact_boundaries(self):
         inventory = contracts.mobile_contracts.inventory
         for extension in ('.java', '.kt', '.xml', '.gradle'):

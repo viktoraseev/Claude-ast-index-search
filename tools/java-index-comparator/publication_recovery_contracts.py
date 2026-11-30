@@ -1,5 +1,6 @@
 """Late Java generation handoff I/O: internal CLI/state, not MCP truth."""
 from concurrent.futures import ThreadPoolExecutor
+import fcntl
 import hashlib
 import json
 from pathlib import Path
@@ -7,13 +8,14 @@ import shutil
 import sqlite3
 import tempfile
 
-from common import ToolError, connect, file_sha256, stable_id
+from common import ToolError, adapter_digest, connect, file_sha256, stable_id
 import mobile_contracts
 from publication_error_contracts import PROFILES, FORMATS, POSITIONS, SOURCES, INVENTORY
 from root_contracts import Runner
 
 FEATURE = 'global:format:java-publication-recovery'
 FEATURES = {FEATURE}
+CHECKPOINT_INTERVAL = 16
 REASON = ('internal CLI and independent source/state: late preparing/commit marker '
           'write, file sync, install and directory sync; failed rollback and committed '
           'housekeeping, blocked readers and retry recovery across Java rebuild variants, '
@@ -105,9 +107,18 @@ def exercise(binary, base):
     # matrix while bounding concurrency and avoiding serial repetition of fsync.
     cases = list(samples())
     lanes = [cases[index::4] for index in range(4)]
+    base = artifact_boundary(base)
+    base.mkdir(parents=True, exist_ok=True)
+    epoch = stable_id({'binary': file_sha256(Path(binary)), 'adapter': adapter_digest(), 'lanes': lanes})
     expected, actual = {}, {}
-    with ThreadPoolExecutor(max_workers=4) as pool:
-        for wanted, observed in pool.map(lambda lane: _exercise(binary, base, lane), lanes):
+    checkpoints = [base / f'publication-recovery-checkpoint-{epoch}-{index}.json' for index in range(len(lanes))]
+    with (base / f'publication-recovery-{epoch}.lock').open('a') as lock, ThreadPoolExecutor(max_workers=4) as pool:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as error:
+            raise ToolError('publication recovery already has a running fixture') from error
+        for wanted, observed in pool.map(lambda lane, checkpoint: _exercise(binary, base, lane, checkpoint),
+                                         lanes, checkpoints):
             for key, want in wanted[FEATURE].items():
                 got = observed[FEATURE][key]
                 if key in expected and expected[key] != want:
@@ -118,12 +129,28 @@ def exercise(binary, base):
     return {FEATURE: expected}, {FEATURE: actual}
 
 
-def _exercise(binary, base, cases):
+def artifact_boundary(base):
     base = Path(base).resolve()
     boundary = (Path(__file__).resolve().parents[2] / '.artifacts').resolve()
     if not base.is_relative_to(boundary):
         raise ToolError('publication recovery fixtures must stay inside repository .artifacts')
+    return base
+
+
+def _exercise(binary, base, cases, checkpoint=None):
+    base = artifact_boundary(base)
     base.mkdir(parents=True, exist_ok=True)
+    expected, actual = {}, {}
+    if checkpoint is not None and checkpoint.is_file():
+        results = json.loads(checkpoint.read_text())
+        expected, actual = results['expected'], results['actual']
+        allowed = {'inventory', 'applicable-java', 'backup-preservation', 'source-preservation'} | {
+            f'{prior}:{profile}:{scenario}:{fmt}:{suffix}'
+            for prior, profile, scenario, _, fmt, suffix in cases}
+        if expected.keys() != actual.keys() or not expected.keys() <= allowed:
+            raise ToolError('publication recovery checkpoint has an invalid case inventory')
+        if expected.keys() == allowed:
+            return {FEATURE: expected}, {FEATURE: actual}
     directory = Path(tempfile.mkdtemp(prefix='publication-recovery-', dir=base)).resolve()
     runner = Runner(binary, directory)
     runner.root.mkdir()
@@ -135,14 +162,19 @@ def _exercise(binary, base, cases):
     database = directory / 'index.sqlite'
     control = directory / 'fault.json'
     runner.environment.update(AST_INDEX_ROOT=str(runner.root), AST_INDEX_DB_PATH=str(database))
-    expected, actual = {}, {}
-
     def record(key, want, got):
+        if key in expected:
+            if expected[key] != want:
+                raise ToolError('publication recovery checkpoint expectation changed')
+            return
         expected[key], actual[key] = want, got
-        if len(expected) % 16 == 0 or key == 'source-preservation':
-            pending = directory / 'results.next.json'
-            pending.write_text(json.dumps({'expected': expected, 'actual': actual}))
-            pending.replace(directory / 'results.json')
+        if len(expected) % CHECKPOINT_INTERVAL == 0 or key == 'source-preservation':
+            payload = json.dumps({'expected': expected, 'actual': actual})
+            for target in (directory / 'results.json', checkpoint):
+                if target is not None:
+                    pending = target.with_suffix('.next.json')
+                    pending.write_text(payload)
+                    pending.replace(target)
 
     state = connect(directory / 'inventory.sqlite')
     try:
@@ -215,6 +247,9 @@ def _exercise(binary, base, cases):
         return value.decode('utf-8')
 
     for prior, profile, scenario, phases, fmt, suffix in cases:
+        case_id = f'{prior}:{profile}:{scenario}:{fmt}:{suffix}'
+        if case_id in expected:
+            continue
         reset(prior)
         previous_state = logical_state()
         control.write_text(json.dumps({'database': str(database), 'phases': phases, 'reached': []}))
@@ -294,7 +329,7 @@ def _exercise(binary, base, cases):
         want = {'success-document': True, 'exit': 0 if scenario == 'positive' else 1, 'no-success': True,
                 'json-empty': True, 'faults-reached': True, 'diagnostic': True,
                 'reader-safe': True, 'retry-recovered': True, 'identities': new if committed else old, 'clean': True, 'generation-state-preserved': True}
-        record(f'{prior}:{profile}:{scenario}:{fmt}:{suffix}', want, got)
+        record(case_id, want, got)
     record('backup-preservation', True, backup_hash == file_sha256(backup))
     record('source-preservation', {**SOURCES, 'Probe.java': replacement},
            {name: (runner.root / name).read_text() for name in SOURCES})
