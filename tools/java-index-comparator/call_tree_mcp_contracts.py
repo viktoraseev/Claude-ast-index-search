@@ -121,12 +121,14 @@ def native_tree(fixture, check):
     directory = fixture.database.parent / 'call-tree-mcp-depth2'
     directory.mkdir(exist_ok=True)
     output = directory / (check['id'] + '.stdout.json')
+    command, environment = fixture.native_command('call-tree', check['subject'],
+        '--depth', '2', '--limit', str(MAX_ITEMS + 1), '--in-file', '.java')
+    command[1:1] = ['--format', 'json']
     started = time.perf_counter()
     try:
         with output.open('wb') as stdout, output.with_suffix('.stderr.log').open('wb') as stderr:
-            process = subprocess.run([str(fixture.binary), '--format', 'json', 'call-tree', check['subject'],
-                '--depth', '2', '--limit', str(MAX_ITEMS + 1), '--in-file', '.java'],
-                cwd=fixture.root, env=fixture.environment, stdout=stdout, stderr=stderr, timeout=120)
+            process = subprocess.run(command, cwd=fixture.root, env=environment,
+                                     stdout=stdout, stderr=stderr, timeout=120)
         if process.returncode:
             raise ToolError('native two-level call tree failed; inspect private command logs')
         with output.open('rb') as stream:

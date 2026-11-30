@@ -37,12 +37,13 @@ def native_dependents(fixture, check):
     directory.mkdir(exist_ok=True)
     case_id = stable_id({'feature': FEATURE, 'subject': check['subject']})
     output = directory / (case_id + '.stdout.json')
+    command, environment = fixture.native_command('graph', 'dependents', check['subject'],
+        '--kind', 'function', '--in-file', '.java', '--include-ambiguous', '--limit', str(MAX_CALLERS + 1))
+    command[1:1] = ['--format', 'json']
     started = time.perf_counter()
     try:
         with output.open('wb') as stdout, (directory / (case_id + '.stderr.log')).open('wb') as stderr:
-            result = subprocess.run([str(fixture.binary), '--format', 'json', 'graph', 'dependents',
-                check['subject'], '--kind', 'function', '--in-file', '.java', '--include-ambiguous',
-                '--limit', str(MAX_CALLERS + 1)], cwd=fixture.root, env=fixture.environment,
+            result = subprocess.run(command, cwd=fixture.root, env=environment,
                 stdout=stdout, stderr=stderr, timeout=120)
         if result.returncode:
             raise ToolError('native graph comparison failed; see private command logs')

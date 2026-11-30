@@ -71,6 +71,14 @@ class CallTreeMcpTests(unittest.TestCase):
         self.assertEqual((self.root / 'Probe.java').read_text(), self.source)
         self.assertEqual(self.fixture.client.call.call_count, 0)
 
+    def test_depth_two_uses_the_same_dependency_database_as_direct_callers(self):
+        self.fixture.dependency_graph = self.directory / 'dependencies.sqlite'
+        self.fixture.database.rename(self.fixture.dependency_graph)
+        self.fixture.cli('graph', 'build')
+        result = self.evaluate()
+        self.assertEqual(result['verdict'], 'pass', result['error'])
+        self.assertFalse(self.fixture.database.exists())
+
     def test_missing_repeated_native_owner_is_a_failure_not_set_equality(self):
         original = trees.native_tree
         def lost(fixture, check):

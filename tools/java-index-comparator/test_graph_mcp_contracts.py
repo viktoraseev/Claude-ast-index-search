@@ -75,6 +75,13 @@ class Probe {
         self.assertEqual(result['verdict'], 'fail', result['error'])
         self.assertEqual(json.loads(result['diff_json'])['unexpected'], [['Probe.java', 6, 'CONSTANT']])
 
+    def test_dependents_uses_the_database_selected_for_graph_build(self):
+        self.fixture.dependency_graph = self.directory / 'dependencies.sqlite'
+        self.fixture.database.rename(self.fixture.dependency_graph)
+        result = self.evaluate()
+        self.assertEqual(result['verdict'], 'pass', result['error'])
+        self.assertFalse(self.fixture.database.exists())
+
     def test_incomplete_oracle_and_native_failure_do_not_become_empty_passes(self):
         for status, verdict in [('pending', None), ('complete', 'unsupported'), ('complete', 'error')]:
             with self.subTest(status=status, verdict=verdict):
