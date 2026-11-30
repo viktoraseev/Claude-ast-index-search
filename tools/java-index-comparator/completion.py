@@ -27,6 +27,15 @@ def verify(evidence: Path, root: Path, binary: Path) -> dict:
     try:
         state.execute('BEGIN')
         metadata = dict(state.execute('SELECT key,value FROM metadata'))
+        if {'mcp_idea_model', 'mcp_idea_model_sha256'} & metadata.keys():
+            from idea_model import model_fingerprint
+            model = metadata.get('mcp_idea_model')
+            if not model or not Path(model).is_absolute():
+                raise StaleEvidence('final evidence has no absolute IntelliJ model path')
+            try:
+                fingerprints['mcp_idea_model_sha256'] = model_fingerprint(Path(model))
+            except (OSError, ToolError) as error:
+                raise StaleEvidence('final IntelliJ model cannot be fingerprinted') from error
         for key, value in fingerprints.items():
             if metadata.get(key) != value:
                 raise StaleEvidence('final audit fingerprint changed: ' + key)

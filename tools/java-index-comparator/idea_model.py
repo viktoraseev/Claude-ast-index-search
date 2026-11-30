@@ -8,6 +8,18 @@ from xml.etree import ElementTree
 from common import StreamableHttpMcpClient, ToolError, file_sha256, is_archive_member_path, stable_id
 
 
+def model_fingerprint(model):
+    idea = model / '.idea'
+    modules = idea / 'modules.xml'
+    if not modules.is_file():
+        raise ToolError('IntelliJ model is missing modules.xml')
+    files = [modules, *sorted(model.rglob('*.iml'))]
+    files.extend(path for name in ('misc.xml', 'compiler.xml')
+                 if (path := idea / name).is_file())
+    files.extend(sorted((idea / 'libraries').glob('*.xml')))
+    return stable_id({str(file.relative_to(model)): file_sha256(file) for file in files})
+
+
 class IdeaModelClient(StreamableHttpMcpClient):
     def __init__(self, url, timeout, *, model, root, metrics):
         super().__init__(url, timeout, metrics=metrics)
@@ -33,10 +45,7 @@ class IdeaModelClient(StreamableHttpMcpClient):
         self.fingerprint = self.model_fingerprint()
 
     def model_fingerprint(self):
-        files = [self.model / '.idea' / 'modules.xml', *sorted(self.model.rglob('*.iml'))]
-        return stable_id({
-            str(file.relative_to(self.model)): file_sha256(file) for file in files
-        })
+        return model_fingerprint(self.model)
 
     @lru_cache(maxsize=4096)
     def source_path(self, value):

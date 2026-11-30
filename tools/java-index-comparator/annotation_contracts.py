@@ -66,7 +66,7 @@ def applicability(state, feature, root=None):
         if any(Path(row['path']).name in {'.ignore', '.arcignore'} and row['size']
                for row in state.execute('SELECT path,size FROM file_inventory')):
             if java_scope(state) and provider_anchors_absent(state, root):
-                return 'inapplicable', ('independent full Java source inventory contains no provider anchors; '
+                return 'proven-empty', ('independent full Java source inventory contains no provider anchors; '
                                         'CLI Java empty-result and ordered-limit checks required')
             reason = 'non-Git ignore scope is unresolved for annotation searches'
         elif not (root / '.git').is_dir() or (root / '.git').is_symlink():
@@ -305,7 +305,8 @@ def plan_annotations(state, root):
     with state:
         for feature in EXTENSIONS:
             status, reason = applicability(state, feature, root)
-            state.execute('INSERT OR REPLACE INTO coverage VALUES (?,?,?)', (feature, status, reason))
+            coverage = 'implemented' if status == 'proven-empty' else status
+            state.execute('INSERT OR REPLACE INTO coverage VALUES (?,?,?)', (feature, coverage, reason))
             if status == 'out-of-scope':
                 continue
             if status == 'implemented':

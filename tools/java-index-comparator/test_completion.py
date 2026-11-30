@@ -169,6 +169,20 @@ class CompletionTests(unittest.TestCase):
         with self.assertRaises(StaleEvidence):
             self.check()
 
+    def test_intellij_sdk_change_invalidates_final_evidence(self):
+        from idea_model import model_fingerprint
+        model = self.root.parent / 'idea-model'
+        idea = model / '.idea'
+        idea.mkdir(parents=True)
+        (idea / 'modules.xml').write_text('<project/>')
+        (model / 'project.iml').write_text('<module/>')
+        self.mutate('INSERT INTO metadata VALUES (?,?)', ('mcp_idea_model', str(model)))
+        self.mutate('INSERT INTO metadata VALUES (?,?)', ('mcp_idea_model_sha256', model_fingerprint(model)))
+        self.assertTrue(self.check()['verified'])
+        (idea / 'misc.xml').write_text('<project><component name="ProjectRootManager"/></project>')
+        with self.assertRaisesRegex(StaleEvidence, 'mcp_idea_model_sha256'):
+            self.check()
+
     def test_android_contract_change_invalidates_the_actual_final_gate(self):
         self.assertTrue(self.check()['verified'])
         read = Path.read_bytes

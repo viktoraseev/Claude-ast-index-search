@@ -31,6 +31,23 @@ class IdeaModelClientTest(unittest.TestCase):
     def client(self):
         return IdeaModelClient('http://localhost', 1, model=self.model, root=self.root, metrics=None)
 
+    def test_fingerprint_includes_sdk_compiler_and_project_libraries(self):
+        self.add_module('module')
+        client = self.client()
+        idea = self.model / '.idea'
+        (idea / 'workspace.xml').write_text('<project/>')
+        self.assertEqual(client.model_fingerprint(), client.fingerprint)
+        for name in ('misc.xml', 'compiler.xml', 'libraries/project.xml'):
+            with self.subTest(file=name):
+                before = client.model_fingerprint()
+                path = idea / name
+                path.parent.mkdir(exist_ok=True)
+                path.write_text('<project/>')
+                after = client.model_fingerprint()
+                self.assertNotEqual(before, after)
+                path.write_text('<project version="4"/>')
+                self.assertNotEqual(after, client.model_fingerprint())
+
     def test_translates_request_and_nested_response(self):
         file = self.add_module('module')
         with patch.object(StreamableHttpMcpClient, 'call', return_value={

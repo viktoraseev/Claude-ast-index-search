@@ -317,7 +317,11 @@ fun <T> Box<T>.needle() {}
         self.state.execute("INSERT INTO metadata VALUES ('audit_scope','java')")
         mobile_contracts.inventory(self.state, self.root)
         self.assertEqual(annotation_contracts.applicability(self.state, 'provides', self.root)[0],
-                         'inapplicable')
+                         'proven-empty')
+        annotation_contracts.plan_annotations(self.state, self.root)
+        self.assertEqual(self.state.execute("SELECT status FROM coverage WHERE feature='provides'").fetchone()[0],
+                         'implemented')
+        self.assertEqual(self.state.execute("SELECT count(*) FROM checks WHERE feature='provides'").fetchone()[0], 5)
         self.assertEqual(self.evaluate('provides', '')['verdict'], 'pass')
         for text in ('class Hidden { @pkg.Provides Widget f() { return null; } }',
                      'class Hidden { @a\u0301.Provides Widget f() { return null; } }'):
