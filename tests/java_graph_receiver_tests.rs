@@ -3457,10 +3457,11 @@ class Probe {
  void direct(List<Item> items) { items.iterator().forEachRemaining(item -> item.leaf()); }
  void inherited(Items<Item> items) { items.forEachRemaining(item -> item.leaf()); }
  void wrong(Unrelated<Item> items) { items.forEachRemaining(item -> item.leaf()); }
+ void split(Spliterator<Item> items) { items.forEachRemaining(item -> item.leaf()); }
 }
 "#,
         "leaf",
-        &[("direct", 6), ("inherited", 7)],
+        &[("direct", 6), ("inherited", 7), ("split", 9)],
     );
 }
 

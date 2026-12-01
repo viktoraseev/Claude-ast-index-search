@@ -5407,6 +5407,7 @@ impl Builder {
                         | "java::lang::Iterable"
                         | "java::lang::Class"
                         | "java::util::Iterator"
+                        | "java::util::Spliterator"
                         | "java::util::Map"
                         | "java::util::Optional"
                         | "java::util::stream::Stream"
