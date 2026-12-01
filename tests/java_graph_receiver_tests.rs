@@ -3415,6 +3415,38 @@ fn generated_getter_type_arguments_keep_their_declaring_nested_scope() {
 }
 
 #[test]
+fn generic_callback_parameters_bind_to_sibling_invocation_arguments() {
+    check_direct_callers(
+        r#"import java.util.function.BiFunction;
+record Item(int leaf) {}
+class Binder<V> {
+ <K, R> R bind(K key, BiFunction<? super K, ? super V, ? extends R> callback) { return null; }
+}
+class Probe {
+ int read(Binder<String> binder, Item item) {
+  return binder.bind(item, (key, value) -> key.leaf());
+ }
+ int typed(Binder<Item> binder, String key) {
+  return binder.bind(key, (name, value) -> value.leaf());
+ }
+ private final Item saved = new Item(0);
+ int field(Binder<String> binder) {
+  return binder.bind(this.saved, (key, value) -> key.leaf());
+ }
+}
+record Page(Item saved) {
+ int component(Binder<String> binder) {
+  var result = binder.bind(saved, (key, value) -> key.leaf());
+  return result;
+ }
+}
+"#,
+        "leaf",
+        &[("read", 7), ("typed", 10), ("field", 14), ("component", 19)],
+    );
+}
+
+#[test]
 fn iterator_callbacks_keep_the_element_type_through_source_subtypes() {
     check_direct_callers(
         r#"import java.util.*;

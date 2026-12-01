@@ -2703,6 +2703,76 @@ impl Builder {
         }
     }
 
+    fn java_callback_sibling_input(
+        &self,
+        source: u32,
+        target: u32,
+        call_line: i64,
+        call_name: &str,
+        callback: usize,
+        parameter: &str,
+    ) -> Option<(u32, JavaReceiver)> {
+        let owner = &self.syms[source as usize];
+        let caller = self.files[owner.file as usize].java.as_ref()?;
+        let actuals = caller.invocation_arguments(
+            &owner.name, owner.line, owner.java_site, call_line, call_name,
+        )?;
+        let symbol = &self.syms[target as usize];
+        let java = self.files[symbol.file as usize].java.as_ref()?;
+        let (formals, variadic) =
+            java.invocation_signature_at(&symbol.name, symbol.line, symbol.java_callable_ordinal)?;
+        if variadic || formals.len() != actuals.len() {
+            return None;
+        }
+        let witnesses = caller.invocation_witnesses(
+            &owner.name, owner.line, owner.java_site, call_line, call_name,
+        )?;
+        if !witnesses.is_empty() {
+            let variables = java.method_type_parameters(&symbol.name, symbol.line, symbol.java_site);
+            if variables.len() != witnesses.len() {
+                return None;
+            }
+            let slot = variables.iter().position(|name| name == parameter)?;
+            let identity = self.java_invocation_identity(source, &witnesses[slot], 0)?;
+            return self.java_result_bound_accepts(target, parameter, (source, &identity))
+                .then(|| Self::java_receiver_from_signature(&identity, 0).map(|value| (source, value)))
+                .flatten();
+        }
+        let mut bindings = JavaResultBindings {
+            types: HashMap::new(),
+            explicit: false,
+        };
+        for (index, actual) in actuals.iter().enumerate() {
+            if index == callback {
+                continue;
+            }
+            let formal = java.reference_parameter(&symbol.name, symbol.line, symbol.java_site, index)?;
+            if !Self::java_type_variable_matches(formal, &|name| name == parameter) {
+                continue;
+            }
+            let actual = actual.as_ref()?;
+            // A sibling's declared type can constrain the callback without
+            // recursively trying to infer either callback body.
+            let declared = match actual {
+                InvocationArgument::Type(_) => true,
+                InvocationArgument::Field(JavaReceiver::Field { receiver, .. }) => matches!(
+                    receiver.as_ref(),
+                    JavaReceiver::This | JavaReceiver::Super | JavaReceiver::Type(_)
+                ),
+                _ => false,
+            };
+            if !declared {
+                return None;
+            }
+            let (owner, ty) = self.java_invocation_argument(source, actual)?;
+            let ty = Self::java_boxed_type(&ty).unwrap_or(&ty);
+            let identity = self.java_invocation_identity(owner, ty, 0)?;
+            self.java_match_result_slot(target, formal, (owner, &identity), &mut bindings, false, 0)?;
+        }
+        let (owner, spelling) = bindings.types.remove(parameter)?;
+        Some((owner, Self::java_receiver_from_signature(&spelling, 0)?))
+    }
+
     /// Bind invariant slots recursively. Unknown/raw inputs and conflicting
     /// witnesses cannot supply a result type merely from its declared bound.
     fn java_match_result_slot(
@@ -6572,6 +6642,7 @@ impl Builder {
                     return Some(result.clone());
                 }
                 let symbol = &self.syms[*target as usize];
+                let callback_parameter = *parameter;
                 if let JavaReceiver::Parameter(parameter) = &result.1 {
                     let java = self.files[symbol.file as usize].java.as_ref()?;
                     let method_parameter = java
@@ -6650,6 +6721,13 @@ impl Builder {
                         inferred = Some(*class);
                     }
                     if inferred.is_none() {
+                        if method_parameter {
+                            if let Some(value) = self.java_callback_sibling_input(
+                                source, *target, *line, name, callback_parameter, parameter,
+                            ) {
+                                return Some(value);
+                            }
+                        }
                         let bound = java
                             .type_bound(&symbol.name, symbol.line, symbol.java_site, parameter)
                             .or_else(|| {
