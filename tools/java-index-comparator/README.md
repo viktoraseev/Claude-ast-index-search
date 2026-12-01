@@ -128,6 +128,11 @@ PR is opened. A fix for a later folder makes earlier results obsolete and requir
 fresh verification. An already-running per-folder cycle is allowed to finish
 without launching a duplicate. `--target-output` reuses existing per-folder
 artifacts, and `--defer-pr` verifies the whole set without opening a PR.
+Use `--target-config` for folders that need their own IntelliJ model, Java
+dependency roots, or archives. The JSON file maps project roots to
+`mcp_idea_model`, `java_dependency_roots` (an array), `oracle_evidence`, and
+`text_evidence` options. Relative paths resolve from the configuration file's
+directory. Folders without an entry use the common CLI options.
 The entry point's `--help` lists invocation options. Coordinator artifacts belong
 inside this repository's `.artifacts/`, outside every read-only target folder.
 

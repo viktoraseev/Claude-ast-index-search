@@ -14,6 +14,36 @@ import cycle_projects as projects
 
 
 class ProjectCyclesTests(unittest.TestCase):
+    def test_project_configuration_routes_only_the_named_target_and_binds_its_proof(self):
+        root, output = self.targets[1]
+        model = root / 'model'
+        sources = root / 'dependency'
+        model.mkdir()
+        sources.mkdir()
+        archive = root / 'previous.sqlite'
+        archive.touch()
+        config = root / 'targets.json'
+        config.write_text(json.dumps({'.': {'mcp_idea_model': 'model',
+                                             'java_dependency_roots': ['dependency'],
+                                             'oracle_evidence': 'previous.sqlite',
+                                             'text_evidence': 'previous.sqlite'}}))
+        options = projects.target_options(config, [target[0] for target in self.targets])
+        arguments = argparse.Namespace(target_options=options, mcp_name='intellij-index', mcp_url=None,
+                                       timeout=120, text_mode='batch', agent_command='[]', agent_timeout=None)
+        command = projects.child_command(arguments, (root, output))
+        for flag, value in (('--mcp-idea-model', model), ('--java-dependency-root', sources),
+                            ('--oracle-evidence', archive), ('--text-evidence', archive)):
+            self.assertEqual(command[command.index(flag) + 1], str(value))
+            self.assertNotIn(flag, projects.child_command(arguments, self.targets[0]))
+        with contextlib.closing(connect(archive)) as database, database:
+            database.execute('CREATE TABLE metadata(key,value)')
+            database.execute('INSERT INTO metadata VALUES (?,?)', ('mcp_idea_model', str(model)))
+            database.execute('INSERT INTO metadata VALUES (?,?)',
+                             ('java_dependency_sources', json.dumps([[str(sources), 'hash']])))
+        self.assertTrue(projects.evidence_matches_target(archive, options[str(root)]))
+        self.assertFalse(projects.evidence_matches_target(archive, {**options[str(root)], 'mcp_idea_model': str(root)}))
+        self.assertFalse(projects.evidence_matches_target(archive, {**options[str(root)], 'java_dependency_roots': []}))
+
     def setUp(self):
         self.repository = Path(__file__).resolve().parents[2]
         base = self.repository / '.artifacts' / 'tests'
