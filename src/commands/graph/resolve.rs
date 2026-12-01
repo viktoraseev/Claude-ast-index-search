@@ -3522,6 +3522,10 @@ impl Builder {
             return None;
         }
         let mut inferred_receiver = None;
+        let mut method_bindings = JavaResultBindings {
+            types: HashMap::new(),
+            explicit: false,
+        };
         for index in 0..inputs {
             let projected;
             let (input_scope, input) = if library_arity.is_some() {
@@ -3535,14 +3539,14 @@ impl Builder {
                 let [class] = classes.as_slice() else {
                     return None;
                 };
-                (source, self.syms[*class as usize].qual.as_str())
+                (source, Some(self.syms[*class as usize].qual.as_str()))
             } else {
                 let (parameters, variadic) =
                     java.invocation_signature_at(&symbol.name, symbol.line, symbol.java_callable_ordinal)?;
                 if variadic {
                     return None;
                 }
-                (*target, parameters.get(index - usize::from(unbound))?.as_deref()?)
+                (*target, parameters.get(index - usize::from(unbound))?.as_deref())
             };
             let (context, input) = if let JavaReceiver::Parameter(variable) = input {
                 if let Some(bound) = bindings.types.get(variable) {
@@ -3554,7 +3558,7 @@ impl Builder {
                 {
                     // Type::instanceMethod exposes Type as its first callback
                     // input even when no ordinary argument binds that slot.
-                    let ty = self.java_invocation_identity(parameter_owner, parameter, 0)?;
+                    let ty = self.java_invocation_identity(parameter_owner, parameter?, 0)?;
                     if !self.java_result_bound_accepts(factory, variable, (parameter_owner, &ty)) {
                         return None;
                     }
@@ -3568,13 +3572,41 @@ impl Builder {
                     self.java_substitute_result_slots(input_scope, input, &bindings.types, 0)?;
                 self.java_receiver_invocation_type(input_scope, &value)?
             };
+            if !(unbound && index == 0) {
+                let argument = index - usize::from(unbound);
+                if let Some(template) = java.reference_parameter(
+                    &symbol.name, symbol.line, symbol.java_site, argument,
+                ).filter(|template| self.java_has_method_variable(*target, template)) {
+                    let ty = Self::java_boxed_type(&input).unwrap_or(&input);
+                    let identity = self.java_invocation_identity(context, ty, 0)?;
+                    self.java_match_result_slot(
+                        *target, template, (context, &identity), &mut method_bindings, false, 0,
+                    )?;
+                    continue;
+                }
+            }
             if self.java_invocation_conversion_at(
-                (context, &input, None), (parameter_owner, parameter, None), true, 0,
+                (context, &input, None), (parameter_owner, parameter?, None), true, 0,
             ) != Some(true) {
                 return None;
             }
         }
         let result = (|| {
+            if let Some(template) = java.method_result_template(
+                &symbol.name, symbol.line, symbol.java_site,
+            ).filter(|template| self.java_has_method_variable(*target, template)) {
+                self.java_infer_parameterized_bounds(*target, template, &mut method_bindings)?;
+                if Self::java_type_variable_matches(template, &|variable| {
+                    !method_bindings.types.contains_key(variable)
+                }) {
+                    return None;
+                }
+                let value = self.java_substitute_result_slots(
+                    *target, template, &method_bindings.types, 0,
+                )?;
+                let (owner, ty) = self.java_receiver_invocation_type(*target, &value)?;
+                return Some((owner, self.java_invocation_identity(owner, &ty, 0)?));
+            }
             if let Some(result) = java.return_receiver(&symbol.name, symbol.line, symbol.java_site) {
                 if !matches!(result, JavaReceiver::Type(_)) {
                     if self.java_has_method_variable(*target, result) {

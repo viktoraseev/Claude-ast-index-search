@@ -3597,6 +3597,28 @@ class Probe {
 }
 
 #[test]
+fn generic_method_references_bind_their_own_return_parameters() {
+    check_direct_callers(
+        r#"import java.util.function.Function;
+record Box<T>(T value) {}
+record Item(int leaf) {}
+interface Transform<A, B> { Box<Box<B>> apply(A value); }
+class Converter {
+ <T> Box<Box<T>> transform(T value) { return new Box<>(new Box<>(value)); }
+}
+class Probe {
+ static <A,B,R> R bind(A item, Transform<A,B> transform, Function<B,R> result) { return null; }
+ int read(Item item, Converter converter) {
+  return bind(item, converter::transform, value -> value.leaf());
+ }
+}
+"#,
+        "leaf",
+        &[("read", 10)],
+    );
+}
+
+#[test]
 fn iterator_callbacks_keep_the_element_type_through_source_subtypes() {
     check_direct_callers(
         r#"import java.util.*;
