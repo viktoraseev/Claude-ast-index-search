@@ -3502,6 +3502,26 @@ class Probe {
 }
 
 #[test]
+fn enclosing_constructor_types_a_lambda_in_a_generic_factory() {
+    check_direct_callers(
+        r#"import java.util.function.UnaryOperator;
+record Item(int leaf) {}
+class Box<T> {
+ static <T> Box<T> of(T value) { return null; }
+}
+class Wrapper { Wrapper(Box<UnaryOperator<Item>> callback) {} }
+record RecordWrapper(Box<UnaryOperator<Item>> callback) {}
+class Probe {
+ void read() { new Wrapper(Box.of(item -> { item.leaf(); return item; })); }
+ void record() { new RecordWrapper(Box.of(item -> { item.leaf(); return item; })); }
+}
+"#,
+        "leaf",
+        &[("read", 9), ("record", 10)],
+    );
+}
+
+#[test]
 fn scalar_generic_factory_uses_a_class_literal_argument() {
     check_direct_callers(
         r#"record Item(int leaf) {}

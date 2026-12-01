@@ -243,7 +243,7 @@ pub(super) enum JavaReceiver {
         input: usize,
         inputs: usize,
         class_literals: Vec<Option<String>>,
-        enclosing_argument: Option<(Box<JavaReceiver>, usize)>,
+        enclosing_argument: Option<(Box<JavaReceiver>, usize, bool)>,
         context: Option<Box<JavaReceiver>>,
         library_input: Option<Box<JavaReceiver>>,
     },
@@ -2092,7 +2092,7 @@ fn enclosing_call_argument(
     source: &str,
     scopes: &VariableScopes,
     depth: usize,
-) -> Option<(Box<JavaReceiver>, usize)> {
+) -> Option<(Box<JavaReceiver>, usize, bool)> {
     if invocation.child_by_field_name("type_arguments").is_some() {
         return None;
     }
@@ -2105,29 +2105,40 @@ fn enclosing_call_argument(
     if parent.kind() != "argument_list" {
         return None;
     }
-    let outer = parent
-        .parent()
-        .filter(|node| node.kind() == "method_invocation")?;
-    let name = outer.child_by_field_name("name")?;
+    let outer = parent.parent()?;
+    let constructor = outer.kind() == "object_creation_expression";
+    if !constructor && outer.kind() != "method_invocation" {
+        return None;
+    }
+    let name = outer.child_by_field_name(if constructor { "type" } else { "name" })?;
     let mut cursor = parent.walk();
     let values: Vec<_> = parent
         .named_children(&mut cursor)
         .filter(|node| !node.is_extra())
         .collect();
     let index = values.iter().position(|value| value.id() == argument.id())?;
-    let receiver = outer.child_by_field_name("object").map(|node| {
-        Box::new(expression_receiver(node, owner, source, scopes, depth + 1))
-    });
+    let (receiver, invocation_name) = if constructor {
+        let path = type_name(name, source)?;
+        let receiver = generic_receiver(name, owner, source)
+            .unwrap_or_else(|| JavaReceiver::Type(path.clone()));
+        (Some(Box::new(receiver)), path.rsplit("::").next()?.to_owned())
+    } else {
+        let receiver = outer.child_by_field_name("object").map(|node| {
+            Box::new(expression_receiver(node, owner, source, scopes, depth + 1))
+        });
+        (receiver, text(name, source).to_owned())
+    };
     Some((
         Box::new(JavaReceiver::Invocation {
             receiver,
-            name: text(name, source).to_owned(),
+            name: invocation_name,
             line: name.start_position().row as i64 + 1,
             position: Some(name.start_byte()),
             arguments: values.len(),
             first_argument: None,
         }),
         index,
+        constructor,
     ))
 }
 

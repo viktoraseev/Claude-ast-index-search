@@ -6261,6 +6261,7 @@ impl Builder {
         source: u32,
         invocation: &JavaReceiver,
         index: usize,
+        constructor: bool,
         depth: usize,
     ) -> Option<(u32, JavaReceiver)> {
         let JavaReceiver::Invocation {
@@ -6272,14 +6273,27 @@ impl Builder {
         } = invocation else {
             return None;
         };
-        let targets = self.java_invocation_targets(
-            source,
-            receiver.as_deref(),
-            name,
-            *line,
-            *arguments,
-            depth + 1,
-        );
+        let targets = if constructor {
+            let receiver = receiver.as_deref()?;
+            let classes = self.java_receiver_classes(source, receiver, depth + 1);
+            let [class] = classes.as_slice() else { return None; };
+            let targets = self.java_constructors(source, *class, Some(*arguments));
+            if targets.is_empty() {
+                let symbol = &self.syms[*class as usize];
+                let formal = self.files[symbol.file as usize]
+                    .java
+                    .as_ref()?
+                    .canonical_component_receiver(symbol.java_site, *arguments, index)?;
+                return self.java_class_projection(
+                    source, receiver, *class, *class, formal, depth + 1,
+                );
+            }
+            targets
+        } else {
+            self.java_invocation_targets(
+                source, receiver.as_deref(), name, *line, *arguments, depth + 1,
+            )
+        };
         let [target] = targets.as_slice() else {
             return None;
         };
@@ -6657,16 +6671,41 @@ impl Builder {
                                 symbol.java_site,
                                 *parameter,
                             )?;
-                        let inherited = self.java_forwarded_function_callback(target, callback);
+                        let contextual = (|| {
+                            let JavaReceiver::Parameter(parameter) = callback else { return None; };
+                            if candidate_count != 1 || !self.java_has_method_variable(target, callback) {
+                                return None;
+                            }
+                            let (invocation, index, constructor) = enclosing_argument.as_ref()?;
+                            let template = self.files[symbol.file as usize].java.as_ref()?
+                                .method_result_template(&symbol.name, symbol.line, symbol.java_site)?;
+                            if !matches!(template, JavaReceiver::Parameterized { .. }) {
+                                return None;
+                            }
+                            let (scope, expected) = self.java_enclosing_argument_type(
+                                source, invocation, *index, *constructor, depth + 1,
+                            )?;
+                            let (scope, expected) = self.java_receiver_invocation_type(scope, &expected)?;
+                            let identity = self.java_invocation_identity(scope, &expected, 0)?;
+                            let mut bindings = JavaResultBindings { types: HashMap::new(), explicit: true };
+                            self.java_match_result_slot(
+                                target, template, (scope, &identity), &mut bindings, true, 0,
+                            )?;
+                            let (scope, spelling) = bindings.types.remove(parameter)?;
+                            Some((scope, Self::java_receiver_from_signature(&spelling, 0)?))
+                        })();
+                        let (scope, callback) = contextual.as_ref()
+                            .map_or((target, callback), |(scope, value)| (*scope, value));
+                        let inherited = self.java_forwarded_function_callback(scope, callback);
                         let callback = inherited.as_ref().unwrap_or(callback);
-                        let binding = match self.java_functional_arity(target, callback) {
+                        let binding = match self.java_functional_arity(scope, callback) {
                             Some(arity) if arity == *inputs => (
-                                target,
+                                scope,
                                 Self::java_functional_input(callback, *input)?.clone(),
                             ),
                             Some(_) => return None,
                             None => self.java_source_callback_input(
-                                target,
+                                scope,
                                 callback,
                                 *input,
                                 *inputs,
@@ -6754,9 +6793,9 @@ impl Builder {
                             == Some(parameter.as_str())
                         && java.type_bounds(&symbol.name, symbol.line, symbol.java_site, parameter).is_empty()
                     {
-                        if let Some((invocation, index)) = enclosing_argument {
+                        if let Some((invocation, index, constructor)) = enclosing_argument {
                             if let Some(value) = self.java_enclosing_argument_type(
-                                source, invocation, *index, depth + 1,
+                                source, invocation, *index, *constructor, depth + 1,
                             ) {
                                 return Some(value);
                             }
