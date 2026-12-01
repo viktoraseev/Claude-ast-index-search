@@ -1469,6 +1469,23 @@ class Probe {
 }
 
 #[test]
+fn a_wildcard_cast_keeps_nominal_overload_evidence() {
+    check_direct_callers(
+        r#"record Item(int leaf) {}
+class Box<T> {}
+class Other {}
+class Probe {
+ Item pick(Box<?> value) { return null; }
+ String pick(Other value) { return null; }
+ <T> int read(Object value) { return pick((Box<? extends T>) value).leaf(); }
+}
+"#,
+        "leaf",
+        &[("read", 7)],
+    );
+}
+
+#[test]
 fn unbound_method_reference_infers_the_factory_receiver_type() {
     let source = r#"import java.util.function.Function;
 interface Fluent<R, I> {

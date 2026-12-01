@@ -2665,13 +2665,23 @@ impl Builder {
         )
     }
 
-    // A uniquely identified generic factory can leave its type arguments open
-    // while still declaring a fixed nominal result type.
-    fn java_argument_factory_result_erasure(
+    // Missing type arguments can leave a provable nominal result type.
+    fn java_argument_result_erasure(
         &self,
         source: u32,
         argument: &InvocationArgument,
-    ) -> Option<(u32, &str)> {
+    ) -> Option<(u32, String)> {
+        if let InvocationArgument::Value(receiver) | InvocationArgument::Field(receiver) = argument {
+            if let Some((owner, value)) = self.java_declared_receiver(source, receiver, 0) {
+                match value {
+                    JavaReceiver::Parameterized { path, .. } => return Some((owner, path)),
+                    JavaReceiver::BoundType { class, arguments: Some(_) } => {
+                        return Some((class, self.syms[class as usize].qual.clone()));
+                    }
+                    _ => {}
+                }
+            }
+        }
         let InvocationArgument::Value(JavaReceiver::Invocation {
             receiver,
             name,
@@ -2696,7 +2706,7 @@ impl Builder {
             return None;
         };
         self.java_has_method_variable(*target, template)
-            .then_some((*target, path.as_str()))
+            .then(|| (*target, path.clone()))
     }
 
     fn java_scalar_witnesses(&self, target: u32, variable: &str) -> Vec<usize> {
@@ -4059,8 +4069,7 @@ impl Builder {
                         let Some((input_owner, input_type)) =
                             self.java_invocation_argument(source, input)
                         else {
-                            let (factory, result) =
-                                self.java_argument_factory_result_erasure(source, input)?;
+                            let (owner, erasure) = self.java_argument_result_erasure(source, input)?;
                             if Self::java_primitive(parameter) {
                                 return Some(false);
                             }
@@ -4068,7 +4077,7 @@ impl Builder {
                             // Erasure can exclude unrelated formals, but it does
                             // not prove that the type arguments are compatible.
                             return (self.java_invocation_conversion_at(
-                                (factory, result, self.syms[factory as usize].java_site),
+                                (owner, &erasure, self.syms[owner as usize].java_site),
                                 (target, formal, symbol.java_site),
                                 false,
                                 0,
@@ -4148,11 +4157,10 @@ impl Builder {
                     java.reference_parameter(&symbol.name, symbol.line, symbol.java_site, index)?;
                 if let JavaReceiver::Parameterized { path, .. } = formal {
                     // Unbound class parameters can hide a formal's full type.
-                    // Its declared erasure still rules out unrelated factories.
-                    let (factory, result) =
-                        self.java_argument_factory_result_erasure(source, input.as_ref()?)?;
+                    // Its declared erasure still rules out unrelated arguments.
+                    let (owner, erasure) = self.java_argument_result_erasure(source, input.as_ref()?)?;
                     return (self.java_invocation_conversion_at(
-                        (factory, result, self.syms[factory as usize].java_site),
+                        (owner, &erasure, self.syms[owner as usize].java_site),
                         (target, path, symbol.java_site),
                         false,
                         0,
