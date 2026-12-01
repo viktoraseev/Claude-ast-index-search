@@ -1448,6 +1448,27 @@ class Probe {
 }
 
 #[test]
+fn comparator_chaining_preserves_the_explicit_factory_element_type() {
+    check_direct_callers(
+        r#"import java.util.Comparator;
+record Item(String primary, int leaf) {}
+class Probe {
+ Comparator<Item> declared(Comparator<Item> order) {
+   return order.thenComparing(item -> item.leaf());
+ }
+ Comparator<Item> chained() {
+   return Comparator.<Item, String>comparing(item -> item.primary(), Comparator.naturalOrder())
+     .reversed().thenComparing(Item::primary)
+     .thenComparing(item -> item.leaf(), Comparator.reverseOrder());
+ }
+}
+"#,
+        "leaf",
+        &[("declared", 4), ("chained", 7)],
+    );
+}
+
+#[test]
 fn unbound_method_reference_infers_the_factory_receiver_type() {
     let source = r#"import java.util.function.Function;
 interface Fluent<R, I> {

@@ -5728,7 +5728,7 @@ impl Builder {
                         "List" | "Collection" | "Set" | "Iterator" | "Spliterator" | "Map" | "Optional" => {
                             "java::util"
                         }
-                        "HashMap" | "LinkedHashMap" => "java::util",
+                        "HashMap" | "LinkedHashMap" | "Comparator" => "java::util",
                         "CompletableFuture" | "Future" | "ConcurrentHashMap" => "java::util::concurrent",
                         "AtomicReference" => "java::util::concurrent::atomic",
                         "Supplier" | "Function" | "Consumer" | "UnaryOperator" | "BiFunction"
@@ -5782,6 +5782,7 @@ impl Builder {
                         | "java::util::LinkedHashMap"
                         | "java::util::concurrent::ConcurrentHashMap"
                         | "java::util::Optional"
+                        | "java::util::Comparator"
                         | "java::util::stream::Stream"
                         | "java::util::concurrent::CompletableFuture"
                         | "java::util::concurrent::Future"
@@ -6121,9 +6122,23 @@ impl Builder {
 
     /// Comparator.comparing(Type::key) uses the unbound receiver as its
     /// element type when the selected key method and its bound are known.
-    fn java_comparing_element(&self, source: u32, position: usize) -> Option<JavaReceiver> {
+    fn java_comparing_element(
+        &self,
+        source: u32,
+        line: i64,
+        position: usize,
+        arguments: usize,
+    ) -> Option<JavaReceiver> {
         let caller = &self.syms[source as usize];
         let java = self.files[caller.file as usize].java.as_ref()?;
+        if let Some([element, _]) = java.invocation_witnesses(
+            &caller.name, caller.line, caller.java_site, line, "comparing",
+        ) {
+            return Self::java_receiver_from_signature(element, 0);
+        }
+        if arguments != 1 {
+            return None;
+        }
         let [Some(InvocationArgument::MethodReference(FunctionalResult::MethodReference {
             name,
             line,
@@ -7006,6 +7021,22 @@ impl Builder {
                     )
                 };
                 if candidates.is_empty() {
+                    if *parameter == 0
+                        && *input < *inputs
+                        && matches!(
+                            (name.as_str(), *arguments, *inputs),
+                            ("thenComparing", 1, 1 | 2)
+                                | ("thenComparing", 2, 1)
+                                | ("thenComparingInt" | "thenComparingLong" | "thenComparingDouble", 1, 1)
+                        )
+                    {
+                        if let Some(receiver) = receiver.as_deref().filter(|receiver| {
+                            self.java_collection_kind(source, receiver, depth + 1).as_deref()
+                                == Some("Comparator")
+                        }) {
+                            return self.java_argument_receiver(source, receiver, 0, depth + 1);
+                        }
+                    }
                     return self.java_value_receiver(source, library_input.as_deref()?, depth + 1);
                 }
                 let candidate_count = candidates.len();
@@ -7353,7 +7384,7 @@ impl Builder {
                     .as_deref()
                     .and_then(|receiver| self.java_declared_receiver(source, receiver, depth + 1));
                 if name == "comparing"
-                    && *arguments == 1
+                    && matches!(*arguments, 1 | 2)
                     && receiver.as_deref().is_some_and(|receiver| {
                         self.java_is_factory(source, receiver, "java::util::Comparator")
                     })
@@ -7362,7 +7393,9 @@ impl Builder {
                         source,
                         JavaReceiver::Parameterized {
                             path: "java::util::Comparator".to_owned(),
-                            arguments: vec![Some(self.java_comparing_element(source, (*position)?)?)],
+                            arguments: vec![Some(self.java_comparing_element(
+                                source, *line, (*position)?, *arguments,
+                            )?)],
                         },
                     ));
                 }
@@ -7466,6 +7499,15 @@ impl Builder {
                             "toList" if *arguments == 0 => Some("java::util::List"),
                             _ => None,
                         }
+                    } else if kind.as_deref() == Some("Comparator")
+                        && matches!(
+                            (name.as_str(), *arguments),
+                            ("reversed", 0)
+                                | ("thenComparing", 1 | 2)
+                                | ("thenComparingInt" | "thenComparingLong" | "thenComparingDouble", 1)
+                        )
+                    {
+                        Some("java::util::Comparator")
                     } else if name == "iterator"
                         && *arguments == 0
                         && matches!(kind.as_deref(), Some("List" | "Collection" | "Set"))
