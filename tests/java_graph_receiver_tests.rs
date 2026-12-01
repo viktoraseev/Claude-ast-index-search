@@ -1411,6 +1411,18 @@ fn java_call_tree_keeps_calls_at_the_end_of_a_long_fluent_chain() {
 }
 
 #[test]
+fn long_java_chains_keep_an_unqualified_producer_with_arguments() {
+    let chain = "\n   .step()".repeat(20);
+    let source = format!(
+        "record Item(int leaf) {{}}\n\
+         class Chain {{\n Chain step() {{ return this; }}\n Item item() {{ return null; }}\n}}\n\
+         class Probe {{\n Chain start(int id) {{ return null; }}\n\
+         int read() {{ return start(1){chain}.item().leaf(); }}\n}}\n"
+    );
+    check_direct_callers(&source, "leaf", &[("read", 8)]);
+}
+
+#[test]
 fn unbound_method_reference_infers_the_factory_receiver_type() {
     let source = r#"import java.util.function.Function;
 interface Fluent<R, I> {

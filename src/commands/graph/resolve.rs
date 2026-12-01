@@ -5996,7 +5996,9 @@ impl Builder {
         arguments: usize,
         depth: usize,
     ) -> Vec<u32> {
-        if depth >= 32 {
+        // A bare producer at the start of a fluent chain shares the receiver's
+        // resolution budget with the explicit invocations above it.
+        if depth >= JAVA_RECEIVER_RESOLUTION_DEPTH {
             return Vec::new();
         }
         if let Some(receiver) = receiver {
