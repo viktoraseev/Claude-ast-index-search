@@ -3644,6 +3644,25 @@ class Probe {
 }
 
 #[test]
+fn project_if_present_uses_its_declared_consumer_input() {
+    check_direct_callers(
+        r#"import java.util.function.Consumer;
+record Item(int leaf) {}
+class Choice<T> {
+ void ifPresent(Consumer<? super T> consumer) {}
+ void ifPresentOrElse(Consumer<? super T> consumer, Runnable empty) {}
+}
+class Probe {
+ void single(Choice<Item> choice) { choice.ifPresent(item -> item.leaf()); }
+ void paired(Choice<Item> choice) { choice.ifPresentOrElse(item -> item.leaf(), () -> {}); }
+}
+"#,
+        "leaf",
+        &[("single", 8), ("paired", 9)],
+    );
+}
+
+#[test]
 fn iterator_callbacks_keep_the_element_type_through_source_subtypes() {
     check_direct_callers(
         r#"import java.util.*;

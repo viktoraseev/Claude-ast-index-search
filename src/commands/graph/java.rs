@@ -2574,6 +2574,7 @@ fn expression_receiver(
                             if matches!(
                                 operation,
                                 "filter" | "map" | "flatMap" | "forEach" | "forEachRemaining"
+                                    | "ifPresent" | "ifPresentOrElse"
                             ) {
                                 if let Some(arguments) = invocation.child_by_field_name("arguments")
                                 {
