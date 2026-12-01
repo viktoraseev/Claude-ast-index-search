@@ -58,6 +58,7 @@ class ModuleContracts(unittest.TestCase):
         self.write('lib/ya.make', 'JAVA_LIBRARY()\nEND()')
         self.write('lib/Shared.java', 'package library; public class Shared {}')
         self.write('fake/ya.make', 'JAVA_LIBRARY()\nEND()')
+        self.write('unrelated/ya.make', 'JAVA_LIBRARY()\nEND()')
         self.prepare()
         plan(self.state, [{'path': 'app/Probe.java'}], '', root=self.root, java_only=True)
         check = self.evaluate(arc_module_contracts.FEATURE)
@@ -66,7 +67,7 @@ class ModuleContracts(unittest.TestCase):
         self.assertEqual(expected['edges'], [
             ['dependents', 'lib', 'app', 'peerdir'], ['deps', 'app', 'lib', 'peerdir'],
         ])
-        self.assertEqual(expected['selector_pages'], 30)
+        self.assertEqual(expected['selector_pages'], 36)
         for feature in sorted(module_contracts.ARC_PRIMARY_FEATURES):
             self.evaluate(feature)
             self.assertEqual(self.state.execute(
@@ -97,12 +98,12 @@ class ModuleContracts(unittest.TestCase):
             self.evaluate('deps', 'fail')
         routes = self.state.execute('SELECT * FROM checks WHERE feature=? ORDER BY subject',
                                     (arc_module_contracts.ROUTE_FEATURE,)).fetchall()
-        self.assertEqual([route['subject'] for route in routes], ['app', 'fake', 'lib'])
+        self.assertEqual([route['subject'] for route in routes], ['app', 'fake', 'lib', 'unrelated'])
         for route in routes:
             self.fixture.evaluate(route)
         self.assertEqual(self.state.execute(
             'SELECT count(*) FROM checks WHERE feature=? AND verdict=?',
-            (arc_module_contracts.ROUTE_FEATURE, 'pass')).fetchone()[0], 3)
+            (arc_module_contracts.ROUTE_FEATURE, 'pass')).fetchone()[0], 4)
 
         def incorrect_kind_filter(*args):
             output = cli(*args)
@@ -111,6 +112,17 @@ class ModuleContracts(unittest.TestCase):
             return output
 
         with patch.object(self.fixture, 'cli', side_effect=incorrect_kind_filter):
+            self.fixture.evaluate(routes[0])
+        self.assertEqual(self.state.execute(
+            'SELECT verdict FROM checks WHERE id=?', (routes[0]['id'],)).fetchone()[0], 'fail')
+
+        def drops_unreachable_reason(*args):
+            output = cli(*args)
+            if args[:5] == ('module-route', '--from', 'app', '--to', 'unrelated'):
+                output['empty_reason'] = 'self'
+            return output
+
+        with patch.object(self.fixture, 'cli', side_effect=drops_unreachable_reason):
             self.fixture.evaluate(routes[0])
         self.assertEqual(self.state.execute(
             'SELECT verdict FROM checks WHERE id=?', (routes[0]['id'],)).fetchone()[0], 'fail')
@@ -128,12 +140,12 @@ class ModuleContracts(unittest.TestCase):
             'SELECT verdict FROM checks WHERE id=?', (routes[0]['id'],)).fetchone()[0], 'fail')
         unused = self.state.execute('SELECT * FROM checks WHERE feature=? ORDER BY subject',
                                     (arc_module_contracts.UNUSED_FEATURE,)).fetchall()
-        self.assertEqual([check['subject'] for check in unused], ['app', 'fake', 'lib'])
+        self.assertEqual([check['subject'] for check in unused], ['app', 'fake', 'lib', 'unrelated'])
         for check in unused:
             self.fixture.evaluate(check)
         self.assertEqual(self.state.execute(
             'SELECT count(*) FROM checks WHERE feature=? AND verdict=?',
-            (arc_module_contracts.UNUSED_FEATURE, 'pass')).fetchone()[0], 3)
+            (arc_module_contracts.UNUSED_FEATURE, 'pass')).fetchone()[0], 4)
 
         def incorrect_accounting(*args, **kwargs):
             output = cli(*args, **kwargs)

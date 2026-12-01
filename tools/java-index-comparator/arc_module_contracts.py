@@ -15,7 +15,8 @@ UNUSED_FEATURE = 'unused-deps:arc-strict-edges'
 SUBJECT = 'explicit-peerdir'
 REASON = ('independent ya.make inventory and literal PEERDIR declarations; '
           'JSON and text CLI module listing and forward/reverse edges')
-ROUTE_REASON = 'independent simple paths over literal PEERDIR edges, shortest routes, kind filters and CLI limits'
+ROUTE_REASON = ('independent simple paths over literal PEERDIR edges, shortest routes, '
+                'all unreachable pairs, kind filters and CLI limits')
 UNUSED_REASON = 'independent literal PEERDIR identities and strict-mode usage accounting'
 DESCRIPTORS = "path='ya.make' OR path LIKE '%/ya.make'"
 TOKEN = re.compile(r"""#[^\n]*|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[()]|[^()\s#'"]+""")
@@ -304,9 +305,9 @@ def verify_routes(fixture, modules, edges, origin):
             route_count += 1
             if route_count > MAX_PATHS:
                 raise Unsupported('all literal PEERDIR routes from one module exceed the evidence cap')
-    if (unreachable := next((name for name in sorted(modules)
-                             if name != origin and name not in by_target), None)) is not None:
-        by_target[unreachable] = []
+    unreachable = sorted(set(modules) - by_target.keys() - {origin})
+    if unreachable:
+        by_target[unreachable[0]] = []
     by_target[origin] = [(origin,)] if (origin, origin) in edges else []
     route_count += len(by_target[origin])
     absent = '__audit_absent_arc_module__'
@@ -367,9 +368,14 @@ def verify_routes(fixture, modules, edges, origin):
                 actual.add((*key, 'path', index, path if ordered else path in candidates))
             for index, route in enumerate(candidates[:count]):
                 expected.add((*key, 'path', index, route if ordered else True))
-    result = fixture.cli('module-route', '--from', absent, '--to', origin)
-    expected.add(('missing-from', absent, origin, 0, False, None, 'missing_module_from', ()))
-    actual.add(('missing-from', result.get('from'), result.get('to'), result.get('count'),
-                result.get('truncated'), result.get('truncation_reason'), result.get('empty_reason'),
-                tuple(result['paths']) if result.get('paths') == [] else None))
-    return {'source': ROUTE_REASON, 'simple_paths': route_count}, {'pairs': len(by_target)}, expected, actual
+    absent_pairs = [(absent, origin, 'missing_module_from')]
+    absent_pairs.extend((origin, target, 'unreachable') for target in unreachable[1:])
+    for start, target, reason in absent_pairs:
+        result = fixture.cli('module-route', '--from', start, '--to', target,
+                             '--max-depth', str(len(modules)))
+        expected.add(('empty-route', start, target, 0, False, None, reason, True))
+        actual.add(('empty-route', result.get('from'), result.get('to'), result.get('count'),
+                    result.get('truncated'), result.get('truncation_reason'), result.get('empty_reason'),
+                    result.get('paths') == []))
+    return ({'source': ROUTE_REASON, 'simple_paths': route_count},
+            {'pairs': len(by_target) + len(absent_pairs)}, expected, actual)
