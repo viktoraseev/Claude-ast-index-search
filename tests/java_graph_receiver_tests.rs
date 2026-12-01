@@ -3256,6 +3256,23 @@ class Probe {
 }
 
 #[test]
+fn custom_flat_map_uses_its_declared_callback_parameter() {
+    check_direct_callers(
+        r#"import java.util.function.Function;
+record Item(int leaf) {}
+class Flow<T> {
+ void flatMap(Function<T, Integer> callback) {}
+}
+class Probe {
+ void read(Flow<Item> input) { input.flatMap(item -> item.leaf()); }
+}
+"#,
+        "leaf",
+        &[("read", 7)],
+    );
+}
+
+#[test]
 fn enclosing_field_lookup_checks_inherited_shadowing() {
     let source = r#"class Item { int leaf() { return 1; } }
 class Other { int shadowedLeaf() { return 2; } }
