@@ -653,7 +653,22 @@ public class JavaStructure {
                             }
                         }
                     }
-                    if (target == null) return;
+                    if (target == null) {
+                        var module = task.getElements().getModuleOf(owner);
+                        if (module != null && !module.isUnnamed()) {
+                            String moduleName = module.getQualifiedName().toString();
+                            try {
+                                if (moduleName.startsWith("java.")
+                                    && manager.getLocationForModule(StandardLocation.SYSTEM_MODULES, moduleName) != null)
+                                    matches.add("{\"line\":" + line + ",\"column\":" + column
+                                        + ",\"name\":" + quote(method.getSimpleName().toString())
+                                        + ",\"platform_module\":" + quote(moduleName) + "}");
+                            } catch (IOException error) {
+                                // An unavailable platform module does not establish a binding.
+                            }
+                        }
+                        return;
+                    }
                     var input = target.getCompilationUnit();
                     long start = positions.getStartPosition(input, target.getLeaf());
                     long end = positions.getEndPosition(input, target.getLeaf());

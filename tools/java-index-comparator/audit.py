@@ -685,15 +685,18 @@ class Fixture:
                                (file, stat.st_mtime_ns, stat.st_size, encode_structure(entries)))
         return entries
 
+    def java_dependency_source_roots(self):
+        row = self.state.execute("SELECT value FROM metadata WHERE key='java_dependency_sources'").fetchone()
+        return {Path(path).resolve() for path, _ in json.loads(row[0])} if row else set()
+
     def javac_source_methods(self, file: str, positions):
         path = self.root / relative_path(file, self.root)
         server = structure_server(self.database.parent)
         document = server.read(path, document=True)
         package = Path(*document['package'].split('.'))
         roots = [self.root]
-        dependencies = self.state.execute("SELECT value FROM metadata WHERE key='java_dependency_sources'").fetchone()
         models = self.state.execute("SELECT value FROM metadata WHERE key='java_model_source_roots'").fetchone()
-        selected = {Path(item).resolve() for item, _ in json.loads(dependencies[0])} if dependencies else set()
+        selected = self.java_dependency_source_roots()
         roots.extend(sorted(selected))
         if models:
             roots.extend(Path(item) for item in json.loads(models[0])

@@ -589,7 +589,8 @@ def method_position_owners(fixture, check, known, candidates=None):
             # non-callable location. It does not disprove the native edge.
             unbound.setdefault(path, {})[site['line'], site['column']] = caller
     attribute = getattr(fixture, 'javac_source_methods', None)
-    if attribute:
+    if attribute and unbound:
+        dependency_roots = fixture.java_dependency_source_roots()
         for path, positions in unbound.items():
             remaining = {position: caller for position, caller in positions.items() if caller not in known}
             if not remaining:
@@ -598,11 +599,18 @@ def method_position_owners(fixture, check, known, candidates=None):
                 position = binding['line'], binding['column']
                 if position not in remaining or binding['name'] != name:
                     continue
+                if 'platform_module' in binding:
+                    positions.pop(position, None)
+                    continue
                 uri = urlparse(binding['file'])
                 if uri.scheme != 'file' or uri.netloc:
                     continue
                 target = Path(unquote(uri.path)).resolve()
                 if not target.is_relative_to(fixture.root):
+                    if any(target.is_relative_to(root) for root in dependency_roots):
+                        # The compiler selected an attached declaration outside
+                        # the project scope of these Index MCP caller checks.
+                        positions.pop(position, None)
                     continue
                 relative = target.relative_to(fixture.root).as_posix()
                 first, last = tuple(binding['first']), tuple(binding['last'])

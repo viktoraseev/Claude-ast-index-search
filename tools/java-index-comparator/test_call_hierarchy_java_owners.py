@@ -588,8 +588,31 @@ class Client {
 
         self.oracle.call.side_effect = response
         result = self.check_name('strip')
+        self.assertEqual(result['verdict'], 'pass', result['error'])
+        with patch.object(contracts, 'native_callers', return_value={('Probe.java', 2, 'strip')}):
+            invented = self.check_name('strip')
+        self.assertEqual(invented['verdict'], 'fail', invented['error'])
+        with patch.object(self.fixture, 'javac_source_methods', return_value=[]):
+            result = self.check_name('strip')
         self.assertEqual(result['verdict'], 'unsupported')
         self.assertIn('recursive caller coverage', result['error'])
+
+        dependency = self.directory / 'dependency'
+        (dependency / 'library').mkdir(parents=True)
+        (dependency / 'library/Outside.java').write_text(
+            'package library; public class Outside { public String strip() { return ""; } }\n')
+        (self.root / 'Probe.java').write_text(
+            'import library.Outside; class Probe {\n String strip(Outside value) { return value.strip(); }\n}\n')
+        self.state.execute('INSERT INTO metadata VALUES (?,?)',
+                           ('java_dependency_sources', json.dumps([[str(dependency), 'fixture']])))
+        self.fixture.text_cli('rebuild', '--force')
+        self.plan()
+        with patch.object(contracts, 'native_callers', return_value=set()):
+            result = self.check_name('strip')
+        self.assertEqual(result['verdict'], 'pass', result['error'])
+        with patch.object(contracts, 'native_callers', return_value={('Probe.java', 2, 'strip')}):
+            invented = self.check_name('strip')
+        self.assertEqual(invented['verdict'], 'fail', invented['error'])
 
     def test_override_uses_positional_evidence_when_incoming_queries_omit_the_caller(self):
         (self.root / 'Probe.java').write_text(
