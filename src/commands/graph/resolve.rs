@@ -3979,14 +3979,15 @@ impl Builder {
                         }
                         continue;
                     }
-                    if *arity > 0
-                        && java
-                            .callback_parameter(&symbol.name, symbol.line, symbol.java_site, index)
-                            .is_some_and(|callback| {
-                                self.java_source_callback_template(target, callback, Some(0), Some(*arity), 0)
-                                    .is_some()
-                            })
+                    if let Some((_, _, inputs)) = java
+                        .callback_parameter(&symbol.name, symbol.line, symbol.java_site, index)
+                        .and_then(|callback| {
+                            self.java_source_callback_template(target, callback, Some(0), None, 0)
+                        })
                     {
+                        if inputs != *arity {
+                            return Some(false);
+                        }
                         continue;
                     }
                     if let JavaReceiver::Parameter(parameter) = template {
@@ -8987,14 +8988,20 @@ impl Builder {
                 return None;
             }
             let parent = JavaReceiver::Type(site.path.clone());
-            if self.java_is_factory(*class, &parent, "java::util::function::Function")
-                && inputs.is_none_or(|inputs| inputs == 1)
-                && !members.clone().any(|member| {
-                    let symbol = &self.syms[member as usize];
-                    !java.is_static_method(&symbol.name, symbol.line, symbol.java_site)
-                        && (symbol.name == "apply" || java.bodyless_method(symbol.java_site))
-                })
-            {
+            let function_arity = [
+                ("java::util::function::Function", 1),
+                ("java::util::function::BiFunction", 2),
+            ]
+            .into_iter()
+            .find_map(|(path, arity)| self.java_is_factory(*class, &parent, path).then_some(arity));
+            if let Some(arity) = function_arity.filter(|&arity| {
+                inputs.is_none_or(|inputs| inputs == arity)
+                    && !members.clone().any(|member| {
+                        let symbol = &self.syms[member as usize];
+                        !java.is_static_method(&symbol.name, symbol.line, symbol.java_site)
+                            && (symbol.name == "apply" || java.bodyless_method(symbol.java_site))
+                    })
+            }) {
                 let parameter = match input {
                     Some(input) => Self::java_functional_input(template, input)?,
                     None => {
@@ -9004,7 +9011,7 @@ impl Builder {
                         arguments.last()?.as_ref()?
                     }
                 };
-                return Some((*class, parameter, 1));
+                return Some((*class, parameter, arity));
             }
             let library_method =
                 if self.java_is_factory(*class, &parent, "java::util::function::Predicate") {

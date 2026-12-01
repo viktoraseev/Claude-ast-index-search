@@ -1423,6 +1423,31 @@ fn long_java_chains_keep_an_unqualified_producer_with_arguments() {
 }
 
 #[test]
+fn mismatched_inherited_sam_arity_keeps_the_parent_overload() {
+    check_direct_callers(
+        r#"import java.util.function.BiFunction;
+import java.util.function.Function;
+record Item(int leaf) {}
+class Result<T> { T get() { return null; } }
+interface PairFn<A, B, R> extends BiFunction<A, B, R> {}
+class Parent<T> {
+ <R> Result<R> map(Function<T, R> function) { return null; }
+}
+class Child<T> extends Parent<T> {
+ <R> Result<R> map(PairFn<T, T, R> function) { return null; }
+}
+class Probe {
+ int read(Child<String> values) {
+   return values.map(value -> new Item(1)).get().leaf();
+ }
+}
+"#,
+        "leaf",
+        &[("read", 13)],
+    );
+}
+
+#[test]
 fn unbound_method_reference_infers_the_factory_receiver_type() {
     let source = r#"import java.util.function.Function;
 interface Fluent<R, I> {
