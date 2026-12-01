@@ -489,6 +489,11 @@ public class JavaStructure {
     }
 
     public static void main(String[] args) throws Exception {
+        if (args.length == 6 && args[0].equals("--this-constructor")) {
+            System.out.println(thisConstructor(Path.of(args[1]), Long.parseLong(args[2]),
+                Long.parseLong(args[3]), args[4], args[5]));
+            return;
+        }
         if (args.length == 4 && args[0].equals("--jdk-invocation")) {
             try {
                 System.out.println(jdkInvocation(Path.of(args[1]), Long.parseLong(args[2]), Long.parseLong(args[3])));
@@ -504,6 +509,63 @@ public class JavaStructure {
                 System.out.flush();
             }
         }
+    }
+
+    /** Resolve explicit constructor delegation to a declaration in the same source file. */
+    static String thisConstructor(Path file, long line, long column, String sourcePath,
+                                  String classPath) throws IOException {
+        JavaCompiler compiler = ToolProvider.getSystemJavaCompiler();
+        DiagnosticCollector<JavaFileObject> diagnostics = new DiagnosticCollector<>();
+        try (StandardJavaFileManager manager = compiler.getStandardFileManager(diagnostics, null, null)) {
+            manager.setLocation(StandardLocation.CLASS_PATH, List.of());
+            manager.setLocation(StandardLocation.SOURCE_PATH, List.of());
+            List<String> options = new ArrayList<>(List.of("-proc:none", "--enable-preview",
+                "--source", Integer.toString(Runtime.version().feature())));
+            if (!sourcePath.isEmpty()) options.addAll(List.of("-sourcepath", sourcePath));
+            if (!classPath.isEmpty()) options.addAll(List.of("-classpath", classPath));
+            JavacTask task = (JavacTask) compiler.getTask(null, manager, diagnostics,
+                options, null, manager.getJavaFileObjects(file));
+            CompilationUnitTree unit = task.parse().iterator().next();
+            task.analyze();
+            if (diagnostics.getDiagnostics().stream().anyMatch(d -> d.getKind() == Diagnostic.Kind.ERROR))
+                return "null";
+            String source = unit.getSourceFile().getCharContent(true).toString();
+            Trees trees = Trees.instance(task);
+            SourcePositions positions = trees.getSourcePositions();
+            List<String> matches = new ArrayList<>();
+            new TreePathScanner<Void, Void>() {
+                @Override public Void visitMethodInvocation(MethodInvocationTree call, Void unused) {
+                    if (!(call.getMethodSelect() instanceof IdentifierTree select)
+                        || !select.getName().contentEquals("this")) return super.visitMethodInvocation(call, unused);
+                    long caret = positions.getStartPosition(unit, select);
+                    if (caret >= 0 && unit.getLineMap().getLineNumber(caret) == line
+                        && sourceColumn(source, caret) == column) {
+                        var element = trees.getElement(getCurrentPath());
+                        var target = element == null ? null : trees.getPath(element);
+                        if (target != null && target.getCompilationUnit() == unit
+                            && target.getLeaf() instanceof MethodTree constructor
+                            && constructor.getReturnType() == null) {
+                            long start = positions.getStartPosition(unit, constructor);
+                            long end = positions.getEndPosition(unit, constructor);
+                            if (start >= 0 && end > start) {
+                                var locations = unit.getLineMap();
+                                matches.add("{\"start\":" + start + ",\"end\":" + end
+                                    + ",\"first\":[" + locations.getLineNumber(start) + ","
+                                    + sourceColumn(source, start) + "],\"last\":["
+                                    + locations.getLineNumber(end - 1) + ","
+                                    + sourceColumn(source, end - 1) + "]}");
+                            }
+                        }
+                    }
+                    return super.visitMethodInvocation(call, unused);
+                }
+            }.scan(unit, null);
+            return matches.size() == 1 ? matches.get(0) : "null";
+        }
+    }
+
+    static long sourceColumn(String source, long position) {
+        return position - source.lastIndexOf('\n', (int) position - 1);
     }
 
     /** Positional proof from the platform classpath, without loading project dependencies. */

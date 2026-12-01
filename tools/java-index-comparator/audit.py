@@ -685,6 +685,26 @@ class Fixture:
                                (file, stat.st_mtime_ns, stat.st_size, encode_structure(entries)))
         return entries
 
+    def javac_this_constructor(self, file: str, line: int, column: int):
+        path = self.root / relative_path(file, self.root)
+        roots = [self.root]
+        for entry in self.structure(file):
+            qualified = entry.get('qualified_name')
+            if entry['kind'] not in {'class', 'enum', 'interface'} or not qualified:
+                continue
+            package = tuple(qualified.split('.')[:-1])
+            if not package or path.parts[-len(package)-1:-1] != package:
+                continue
+            source_root = path.parents[len(package)]
+            if source_root.is_relative_to(self.root) and source_root != self.root:
+                roots.append(source_root)
+            break
+        row = self.state.execute(
+            "SELECT value FROM metadata WHERE key='java_dependency_sources'").fetchone()
+        if row:
+            roots.extend(Path(root) for root, _ in json.loads(row[0]))
+        return structure_server(self.database.parent).this_constructor(path, line, column, roots)
+
     def native_navigation_items(self, items: list[dict[str, Any]]) -> list[dict[str, Any]]:
         excluded = Counter()
         for file in {relative_path(item.get("path", item.get("file")), self.root) for item in items}:

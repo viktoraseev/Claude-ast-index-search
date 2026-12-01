@@ -125,7 +125,7 @@ class JavaCallerOwnerTests(unittest.TestCase):
         with patch.object(contracts, 'native_callers', return_value=set()):
             self.assertEqual(self.check_name('Probe')['verdict'], 'fail')
         target_line = 3
-        self.assertEqual(self.check_name('Probe')['verdict'], 'unsupported')
+        self.assertEqual(self.check_name('Probe')['verdict'], 'pass')
 
     def test_this_definition_must_bind_a_compatible_overload_in_its_own_type(self):
         (self.root / 'Probe.java').write_text('''class Outer {
@@ -200,6 +200,57 @@ class Other {
         self.assertEqual(owners, {('Probe.java', 3, 'Item')})
         self.assertLessEqual(owners, contracts.native_callers(self.fixture, check))
 
+    def test_enclosing_class_constructor_binding_can_report_incompatible_caller(self):
+        (self.root / 'Probe.java').write_text('''class Item {
+ Item(String value) { this(value.length(), false); }
+ Item(int size, boolean flag) {}
+}
+''')
+        self.fixture.text_cli('rebuild', '--force')
+        self.fixture.cli('graph', 'build')
+        self.plan()
+        check = self.state.execute('SELECT * FROM checks WHERE feature=? AND subject=?',
+                                   (contracts.FEATURE, 'Item')).fetchone()
+        caller = next(entry for entry in self.fixture.structure('Probe.java')
+                      if entry['kind'] == 'constructor' and entry['line'] == 2)
+        self.oracle.call.side_effect = None
+        self.oracle.call.return_value = {'file': 'Probe.java', 'line': caller['line'],
+                                         'column': caller['column'], 'symbolName': 'Item'}
+        owners = set()
+        self.assertEqual(contracts.constructor_delegation_owners(self.fixture, check, owners), 1)
+        self.assertEqual(owners, {('Probe.java', 2, 'Item')})
+        self.assertLessEqual(owners, contracts.native_callers(self.fixture, check))
+
+    def test_enclosing_constructor_binding_uses_javac_for_equal_arity(self):
+        (self.root / 'Probe.java').write_text('''class Item {
+\tItem() { this("value", false); }
+\tItem(String value, boolean flag) {}
+\tItem(int value, boolean flag) {}
+}
+''')
+        self.fixture.text_cli('rebuild', '--force')
+        self.fixture.cli('graph', 'build')
+        self.plan()
+        check = self.state.execute('SELECT * FROM checks WHERE feature=? AND subject=?',
+                                   (contracts.FEATURE, 'Item')).fetchone()
+        caller = next(entry for entry in self.fixture.structure('Probe.java')
+                      if entry['kind'] == 'constructor' and entry['line'] == 2)
+        self.oracle.call.side_effect = None
+        self.oracle.call.return_value = {'file': 'Probe.java', 'line': caller['line'],
+                                         'column': caller['column'], 'symbolName': 'Item'}
+        owners = set()
+        with patch.object(self.fixture, 'javac_this_constructor', return_value=None):
+            with self.assertRaisesRegex(contracts.UnsupportedHierarchy, 'distinct source overload'):
+                contracts.constructor_delegation_owners(self.fixture, check, owners)
+        self.assertFalse(owners)
+        self.assertEqual(contracts.constructor_delegation_owners(self.fixture, check, owners), 1)
+        self.assertEqual(owners, {('Probe.java', 2, 'Item')})
+        proof = json.loads(self.state.execute(
+            'SELECT proof_json FROM call_hierarchy_constructor_proofs WHERE check_id=?',
+            (check['id'],)).fetchone()[0])
+        self.assertEqual([(line, arity) for line, _, arity in proof['constructors']], [(3, 2)])
+        self.assertEqual(owners, contracts.native_callers(self.fixture, check))
+
     def test_enclosing_record_constructor_binding_recognizes_implicit_canonical_target(self):
         (self.root / 'Probe.java').write_text('''record Item(String value) {
  Item(int value) { this(Integer.toString(value)); }
@@ -228,10 +279,10 @@ class Other {
         self.assertEqual(json.loads(result['expected_json'])['items'], [])
 
     def test_enclosing_constructor_binding_requires_one_distinct_compatible_overload(self):
-        for extra in ('', ' Item(long value) {}\n'):
+        for extra in ('', ' Item(Integer value) {}\n'):
             with self.subTest(ambiguous=bool(extra)):
                 (self.root / 'Probe.java').write_text('''class Item {
- Item(int value) { this("value"); }
+ Item(int value) { this(null); }
  Item(String value) {}
 %s}
 ''' % extra)

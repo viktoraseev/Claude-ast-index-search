@@ -840,14 +840,22 @@ def constructor_delegation_owners(fixture, check, known):
                         and type(caller_type) is int and selected.get('constructor_owner_start') == caller_type
                         and accepts_source_arity(selected, call))
             if selected is caller and caller.get('constructor_owner_kind') in {'CLASS', 'ENUM'} \
-                    and type(caller_type) is int and type(call.get('arguments')) is int \
-                    and accepts_source_arity(caller, call):
+                    and type(caller_type) is int and type(call.get('arguments')) is int:
                 # Some definitions point to the enclosing constructor. A class
                 # or enum with explicit constructors has no implicit overload,
                 # and Java forbids this(...) from selecting the caller itself.
-                resolved = sum(entry is not caller
-                               and entry.get('constructor_owner_start') == caller_type
-                               and accepts_source_arity(entry, call) for entry in constructors) == 1
+                alternatives = [entry for entry in constructors if entry is not caller
+                                and entry.get('constructor_owner_start') == caller_type
+                                and accepts_source_arity(entry, call)]
+                if len(alternatives) > 1 and (resolve := getattr(fixture, 'javac_this_constructor', None)):
+                    binding = resolve(path, *caret)
+                    if binding:
+                        first, last = tuple(binding['first']), tuple(binding['last'])
+                        alternatives = [entry for entry in alternatives
+                                        if first <= (entry['line'], entry['column']) <= last]
+                if len(alternatives) == 1:
+                    selected = alternatives[0]
+                    resolved = True
             if record_target != 'explicit' and not resolved:
                 raise UnsupportedHierarchy('MCP constructor delegation did not bind a distinct source overload')
             candidates = [selected] if resolved and selected is not caller else [
