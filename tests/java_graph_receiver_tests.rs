@@ -3537,6 +3537,10 @@ class Probe {
  int field(Binder<String> binder) {
   return binder.bind(this.saved, (key, value) -> key.leaf());
  }
+ Item load() { return saved; }
+ int invocation(Binder<String> binder) {
+  return binder.bind(load(), (key, value) -> key.leaf());
+ }
 }
 record Page(Item saved) {
  int component(Binder<String> binder) {
@@ -3546,7 +3550,7 @@ record Page(Item saved) {
 }
 "#,
         "leaf",
-        &[("read", 7), ("typed", 10), ("field", 14), ("component", 19)],
+        &[("read", 7), ("typed", 10), ("field", 14), ("invocation", 18), ("component", 23)],
     );
 }
 

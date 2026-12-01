@@ -47,6 +47,7 @@ thread_local! {
     // otherwise expand exponentially even with a recursion depth bound.
     static JAVA_VALUE_CACHE: RefCell<JavaValueCache> = RefCell::new(HashMap::new());
     static JAVA_ACTIVE_INVOCATIONS: RefCell<JavaInvocationSites> = RefCell::new(HashSet::new());
+    static JAVA_ACTIVE_CALLBACKS: RefCell<JavaInvocationSites> = RefCell::new(HashSet::new());
 }
 
 fn strip_source_extension(path: &str) -> &str {
@@ -2772,10 +2773,11 @@ impl Builder {
                 continue;
             }
             let actual = actual.as_ref()?;
-            // A sibling's declared type can constrain the callback without
-            // recursively trying to infer either callback body.
+            // A sibling invocation may supply a type. Exclude callback bodies
+            // as direct witnesses and guard against revisiting the same site.
             let declared = match actual {
                 InvocationArgument::Type(_) => true,
+                InvocationArgument::Value(JavaReceiver::Invocation { .. }) => true,
                 InvocationArgument::Field(JavaReceiver::Field { receiver, .. }) => matches!(
                     receiver.as_ref(),
                     JavaReceiver::This | JavaReceiver::Super | JavaReceiver::Type(_)
@@ -2785,7 +2787,13 @@ impl Builder {
             if !declared {
                 return None;
             }
-            let (owner, ty) = self.java_invocation_argument(source, actual)?;
+            let site = (source, call_line, None, call_name.to_owned());
+            if !JAVA_ACTIVE_CALLBACKS.with(|active| active.borrow_mut().insert(site.clone())) {
+                return None;
+            }
+            let actual_type = self.java_invocation_argument(source, actual);
+            JAVA_ACTIVE_CALLBACKS.with(|active| active.borrow_mut().remove(&site));
+            let (owner, ty) = actual_type?;
             let ty = Self::java_boxed_type(&ty).unwrap_or(&ty);
             let identity = self.java_invocation_identity(owner, ty, 0)?;
             self.java_match_result_slot(target, formal, (owner, &identity), &mut bindings, false, 0)?;
