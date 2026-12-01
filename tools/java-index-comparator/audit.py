@@ -591,6 +591,7 @@ class Fixture:
         self._inventory_ready = False
         self._arc_module_graph = None
         self._arc_module_results = None
+        self._arc_java_sources = None
         self._java_dependency_results = None
         self._java_on_demand_results = None
         self._android_dependency_results = None

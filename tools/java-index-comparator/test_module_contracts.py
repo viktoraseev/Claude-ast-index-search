@@ -53,9 +53,10 @@ class ModuleContracts(unittest.TestCase):
         return check
 
     def test_literal_peerdir_compares_forward_and_reverse_cli_edges(self):
-        self.write('app/Probe.java', 'class Probe {}')
+        self.write('app/Probe.java', 'import library.Shared; class Probe {}')
         self.write('app/ya.make', 'JAVA_LIBRARY()\n# PEERDIR(fake)\nPEERDIR(\n lib # ) fake\n)\nEND()')
         self.write('lib/ya.make', 'JAVA_LIBRARY()\nEND()')
+        self.write('lib/Shared.java', 'package library; public class Shared {}')
         self.write('fake/ya.make', 'JAVA_LIBRARY()\nEND()')
         self.prepare()
         plan(self.state, [{'path': 'app/Probe.java'}], '', root=self.root, java_only=True)
@@ -129,6 +130,20 @@ class ModuleContracts(unittest.TestCase):
 
         with patch.object(self.fixture, 'cli', side_effect=incorrect_accounting):
             self.evaluate(arc_module_contracts.UNUSED_FEATURE, 'fail')
+
+        def drops_import_but_keeps_accounting(*args, **kwargs):
+            output = cli(*args, **kwargs)
+            item, = output['items']
+            self.assertEqual(item['usage']['direct'], 1)
+            item['usage']['direct'] = 0
+            item['category'] = 'unused'
+            output['summary'].update(direct=0, used=0, unused=1)
+            return output
+
+        with patch.object(self.fixture, 'cli', side_effect=drops_import_but_keeps_accounting):
+            self.fixture.evaluate(unused[0])
+        self.assertEqual(self.state.execute(
+            'SELECT verdict FROM checks WHERE id=?', (unused[0]['id'],)).fetchone()[0], 'fail')
 
     def test_completed_edgeless_java_graph_is_not_unindexed(self):
         self.write('pom.xml', '''<project xmlns="http://maven.apache.org/POM/4.0.0">

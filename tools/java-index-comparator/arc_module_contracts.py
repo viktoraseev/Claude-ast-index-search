@@ -1,6 +1,7 @@
 """Compare the CLI's explicit PEERDIR projection of local ya.make files."""
 
 from pathlib import Path
+from collections import defaultdict
 import hashlib
 import re
 import shutil
@@ -231,7 +232,53 @@ def verify_unused(fixture, modules, edges, origin):
                 and output.get('module') == origin and output.get('count') == len(items)
                 and output.get('empty_reason') == (None if items else 'no_dependencies')
                 and output.get('summary') == summary))
+    bounds = java_import_bounds(fixture, modules, {target for start, target in edges if start == origin}, origin)
+    usages = {item['name']: item['usage'].get('direct') for item in items}
+    for target, bound in bounds.items():
+        expected.add(('java-import-lower-bound', target, bound))
+        observed = usages.get(target)
+        actual.add(('java-import-lower-bound', target, min(observed, bound) if type(observed) is int else None))
     return {'source': UNUSED_REASON}, {'module': origin, 'items': len(items)}, expected, actual
+
+
+def java_import_bounds(fixture, modules, targets, origin):
+    """Prove positive usage for unique public types reached by single-type imports."""
+    from java_structure import structure_server
+
+    if not targets:
+        return {}
+    if fixture._arc_java_sources is None:
+        files = defaultdict(list)
+        declarations = {}
+        owners = {Path(path): name for name, path in modules.items()}
+        for count, (file,) in enumerate(fixture.state.execute(
+                "SELECT path FROM file_inventory WHERE extension='.java' AND kind='file' ORDER BY path")):
+            if count >= 100000:
+                raise ToolError('Java file ownership exceeds the Arc import evidence cap')
+            path = Path(file)
+            owner = next((owners[parent] for parent in path.parents if parent in owners), None)
+            if owner is not None:
+                files[owner].append(file)
+            for entry in fixture.structure(file):
+                qualified = entry.get('qualified_name')
+                if not entry.get('top_level') or not qualified:
+                    continue
+                if len(declarations) >= 100000 and qualified not in declarations:
+                    raise ToolError('Java type ownership exceeds the Arc import evidence cap')
+                declarations[qualified] = None if qualified in declarations else (
+                    owner, entry['name'], entry.get('public_api') is True)
+        fixture._arc_java_sources = files, declarations
+    files, declarations = fixture._arc_java_sources
+    names = defaultdict(set)
+    server = structure_server(fixture.database.parent)
+    for file in files.get(origin, ()):
+        document = server.read(fixture.root / file, document=True)
+        for imported in set(document['imports']) - set(document['static_imports']):
+            if declaration := declarations.get(imported):
+                target, name, public = declaration
+                if public and target in targets:
+                    names[target].add(name)
+    return {target: len(imports) for target, imports in names.items()}
 
 
 def verify_routes(fixture, modules, edges, origin):
