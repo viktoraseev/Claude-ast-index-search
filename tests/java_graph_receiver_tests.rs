@@ -3707,6 +3707,26 @@ class Probe {
 }
 
 #[test]
+fn generic_varargs_results_infer_from_an_array_argument() {
+    check_direct_callers(
+        r#"import java.util.function.Predicate;
+enum Item { ONE; boolean leaf() { return true; } }
+class Search<T> {
+ static <E> Search<E> of(E... values) { return null; }
+ static <E> Search<E> of(E value) { return null; }
+ static <E> Search<E> of(java.util.Collection<E> values) { return null; }
+ void filter(Predicate<? super T> predicate) {}
+}
+class Probe {
+ void read() { Search.of(Item.values()).filter(item -> item.leaf()); }
+}
+"#,
+        "leaf",
+        &[("read", 10)],
+    );
+}
+
+#[test]
 fn iterator_callbacks_keep_the_element_type_through_source_subtypes() {
     check_direct_callers(
         r#"import java.util.*;

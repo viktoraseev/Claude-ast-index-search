@@ -2519,10 +2519,19 @@ impl Builder {
         source: u32,
         receiver: &JavaReceiver,
     ) -> Option<(u32, String)> {
+        self.java_receiver_invocation_type_with_arrays(source, receiver, false)
+    }
+
+    fn java_receiver_invocation_type_with_arrays(
+        &self,
+        source: u32,
+        receiver: &JavaReceiver,
+        include_arrays: bool,
+    ) -> Option<(u32, String)> {
         let (owner, value) = self.java_declared_receiver(source, receiver, 0)?;
-        // Keep erased Object, primitive and array expression results outside
-        // this nominal receiver contract; their previous uncertainty is retained.
-        if matches!(&value, JavaReceiver::Array(_) | JavaReceiver::ArrayOf(_))
+        // Most callers use nominal types only. Fixed-arity varargs
+        // inference also needs the type of an array expression.
+        if !include_arrays && matches!(&value, JavaReceiver::Array(_) | JavaReceiver::ArrayOf(_))
             || matches!(&value, JavaReceiver::Type(path) if Self::java_primitive(path)
                 || self.java_lang_type(owner, path).as_deref() == Some("java::lang::Object"))
         {
@@ -2605,6 +2614,20 @@ impl Builder {
             | InvocationArgument::MethodReference(_)
             | InvocationArgument::Intersection(_) => None,
         }
+    }
+
+    fn java_array_invocation_component(
+        &self,
+        source: u32,
+        input: &InvocationArgument,
+    ) -> Option<(u32, String)> {
+        let (context, ty) = match input {
+            InvocationArgument::Value(receiver) | InvocationArgument::Field(receiver) => {
+                self.java_receiver_invocation_type_with_arrays(source, receiver, true)
+            }
+            _ => self.java_invocation_argument(source, input),
+        }?;
+        Some((context, ty.strip_suffix("[]")?.to_owned()))
     }
 
     fn java_invocation_formals(
@@ -3231,7 +3254,7 @@ impl Builder {
             call_java.invocation_witnesses(&owner.name, owner.line, owner.java_site, line, name)?;
         let inputs =
             call_java.invocation_arguments(&owner.name, owner.line, owner.java_site, line, name)?;
-        if variadic || formals.len() != inputs.len() {
+        if formals.len() != inputs.len() {
             return None;
         }
         let mut bindings = JavaResultBindings {
@@ -3308,6 +3331,19 @@ impl Builder {
             let formal =
                 java.reference_parameter(&symbol.name, symbol.line, symbol.java_site, index)?;
             let input = input.as_ref()?;
+            if variadic && index + 1 == formals.len() {
+                // A reference array can supply the trailing varargs array directly.
+                // Its component type is the witness for the declared element type.
+                let (context, element) = self.java_array_invocation_component(source, input)?;
+                if matches!(formal, JavaReceiver::Parameter(_)) && Self::java_primitive(&element) {
+                    return None;
+                }
+                let identity = self.java_invocation_identity(context, &element, 0)?;
+                self.java_match_result_slot(
+                    target, formal, (context, &identity), &mut bindings, false, 0,
+                )?;
+                continue;
+            }
             if let InvocationArgument::MethodReference(reference) = input {
                 let callback =
                     java.callback_parameter(&symbol.name, symbol.line, symbol.java_site, index)?;
@@ -3850,12 +3886,28 @@ impl Builder {
         };
         let mut certain = true;
         for (index, (input, parameter)) in arguments.iter().zip(parameters.iter()).enumerate() {
+            let reference = java.reference_parameter(&symbol.name, symbol.line, symbol.java_site, index);
+            if !(variadic && phase < 2 && index + 1 == signature.len())
+                && match reference {
+                    Some(JavaReceiver::Parameterized { .. }) => true,
+                    Some(JavaReceiver::Type(path)) => {
+                        self.java_known_container(target, path).is_some()
+                    }
+                    _ => false,
+                }
+                && match input {
+                    Some(InvocationArgument::Type(ty)) => ty.ends_with("[]"),
+                    Some(InvocationArgument::Value(receiver) | InvocationArgument::Field(receiver)) => {
+                        self.java_array_element_receiver(source, receiver, 0).is_some()
+                    }
+                    _ => false,
+                }
+            {
+                return Some(false);
+            }
             if parameter.is_none()
                 && (!variadic || phase < 2)
-                && matches!(
-                    java.reference_parameter(&symbol.name, symbol.line, symbol.java_site, index),
-                    Some(JavaReceiver::ArrayOf(_))
-                )
+                && matches!(reference, Some(JavaReceiver::ArrayOf(_)))
                 && input.as_ref().and_then(|input| self.java_invocation_argument(source, input))
                     .is_some_and(|(_, ty)| ty != "null" && ty != "?" && !ty.ends_with("[]"))
             {
@@ -3872,8 +3924,7 @@ impl Builder {
                 }
             }
             if !variadic && signature.len() == 1 && parameter.is_none() {
-                let template = java.reference_parameter(&symbol.name, symbol.line, symbol.java_site, index);
-                let conversion = template
+                let conversion = reference
                     .filter(|template| {
                         matches!(template, JavaReceiver::Parameterized { .. })
                             && self.java_has_method_variable(target, template)
@@ -4196,6 +4247,9 @@ impl Builder {
         if targets.len() < 2 {
             return;
         }
+        if let [Some(input)] = arguments {
+            self.java_prefer_unbounded_array_overload(source, name, line, input, targets);
+        }
         let Some(phase) = (0..3).find(|&phase| {
             targets.iter().any(|&target| {
                 self.java_invocation_applicability(source, target, name, line, arguments, phase)
@@ -4297,6 +4351,67 @@ impl Builder {
         };
         let candidates = targets.clone();
         targets.retain(|&target| !candidates.iter().any(|&other| more_specific(other, target)));
+    }
+
+    /// With a reference array, an unbounded T[] formal is more specific
+    /// than an unbounded T formal in the same fixed-arity overload set.
+    fn java_prefer_unbounded_array_overload(
+        &self,
+        source: u32,
+        name: &str,
+        line: i64,
+        input: &InvocationArgument,
+        targets: &mut Vec<u32>,
+    ) {
+        let shape = |candidate: u32| {
+            let symbol = &self.syms[candidate as usize];
+            let java = self.files[symbol.file as usize].java.as_ref()?;
+            let key = (&symbol.name, symbol.line, symbol.java_site);
+            let (formals, variadic) =
+                java.invocation_signature_at(key.0, key.1, symbol.java_callable_ordinal)?;
+            let [variable] = java.method_type_parameters(key.0, key.1, key.2) else {
+                return None;
+            };
+            if formals.len() != 1 || java.type_bound(key.0, key.1, key.2, variable).is_some() {
+                return None;
+            }
+            let array = match java.reference_parameter(key.0, key.1, key.2, 0)? {
+                JavaReceiver::Parameter(parameter) if parameter == variable => variadic,
+                JavaReceiver::ArrayOf(element)
+                    if !variadic && matches!(element.as_ref(), JavaReceiver::Parameter(parameter) if parameter == variable) =>
+                {
+                    true
+                }
+                _ => return None,
+            };
+            Some((self.class_scope(candidate)?, array))
+        };
+        let array_owners: Vec<_> = targets.iter().filter_map(|&candidate| {
+            let (owner, array) = shape(candidate)?;
+            array.then_some(owner)
+        }).collect();
+        if array_owners.is_empty()
+            || !targets.iter().any(|&candidate| {
+                shape(candidate).is_some_and(|(owner, array)| !array && array_owners.contains(&owner))
+            })
+        {
+            return;
+        }
+        let caller = &self.syms[source as usize];
+        let Some(witnesses) = self.files[caller.file as usize].java.as_ref().and_then(|java| {
+            java.invocation_witnesses(&caller.name, caller.line, caller.java_site, line, name)
+        }) else {
+            return;
+        };
+        if !witnesses.is_empty()
+            || !self.java_array_invocation_component(source, input)
+                .is_some_and(|(_, element)| !Self::java_primitive(&element))
+        {
+            return;
+        }
+        targets.retain(|&candidate| {
+            !shape(candidate).is_some_and(|(owner, array)| !array && array_owners.contains(&owner))
+        });
     }
 
     /// Recognize a source SAM whose parent forwards every generic slot unchanged.
