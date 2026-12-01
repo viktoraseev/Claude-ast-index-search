@@ -4992,6 +4992,7 @@ impl Builder {
             | JavaReceiver::LexicalName { .. }
             | JavaReceiver::CollectedMap { .. }
             | JavaReceiver::StreamFactory { .. }
+            | JavaReceiver::Conditional { .. }
             | JavaReceiver::MethodProjection { .. } => Vec::new(),
             JavaReceiver::Array(_) | JavaReceiver::ArrayOf(_) => Vec::new(),
             JavaReceiver::Field { receiver, name } => {
@@ -6132,6 +6133,20 @@ impl Builder {
         depth: usize,
     ) -> Option<(u32, JavaReceiver)> {
         match value {
+            JavaReceiver::Conditional {
+                consequence,
+                alternative,
+            } => {
+                let bind = |branch| {
+                    let (owner, receiver) = self.java_declared_receiver(source, branch, depth + 1)?;
+                    Some((owner, self.java_qualified_receiver(owner, &receiver, depth + 1)))
+                };
+                let consequence = bind(consequence)?;
+                let alternative = bind(alternative)?;
+                // Preserve exact shared types. Distinct branches can require
+                // Java's least-upper-bound or a contextual target type.
+                Self::java_same_projection(&consequence, &alternative).then_some(consequence)
+            }
             JavaReceiver::EnclosingThis {
                 qualifier,
                 declaration,
@@ -7203,13 +7218,30 @@ impl Builder {
                             .type_bound(&owner.name, owner.line, owner.java_site, parameter)
                             .map(|path| (*target, JavaReceiver::Type(path.to_owned())));
                     }
+                    let owner = &self.syms[source as usize];
+                    let call_java = self.files[owner.file as usize].java.as_ref()?;
+                    if position
+                        .and_then(|position| call_java.invocation_arguments_at(position))
+                        .is_some_and(|inputs| inputs.iter().flatten().any(|input| {
+                            matches!(input, InvocationArgument::Lambda { .. }
+                                | InvocationArgument::MethodReference(_))
+                        }))
+                    {
+                        let template = JavaReceiver::Parameter(parameter.to_owned());
+                        if let Some(result) = self.java_inferred_result_slots(
+                            source, *target, *line, name, &template, None, receiver.as_deref(),
+                        ) {
+                            return Some((
+                                source,
+                                self.java_bind_result_identity(*target, source, result, 0),
+                            ));
+                        }
+                    }
                     // A scalar method variable is inferred at the invocation,
                     // rather than erased to its declaration bound. Conflicting
                     // witnesses expose only a verified declaration bound;
                     // this does not infer a more specific common superclass
                     // or a target-dependent type.
-                    let owner = &self.syms[source as usize];
-                    let call_java = self.files[owner.file as usize].java.as_ref()?;
                     if let (Some((formals, false)), Some(inputs)) = (
                         java.invocation_signature_at(
                             &symbol.name,

@@ -3273,6 +3273,29 @@ class Probe {
 }
 
 #[test]
+fn conditional_factory_results_keep_the_same_generic_callback_type() {
+    check_direct_callers(
+        r#"import java.util.function.Function;
+record Item(int leaf) {}
+class Flow<T> {
+ static <T> Flow<T> of(T value) { return new Flow<>(); }
+ static <T> Flow<T> empty() { return new Flow<>(); }
+ <R> R project(Function<T, R> callback) { return null; }
+ void filter(java.util.function.Predicate<? super T> predicate) {}
+}
+class Probe {
+ void read(Flow<Object> input) {
+  input.project(raw -> raw instanceof Item item ? Flow.of(item) : Flow.<Item>empty())
+      .filter(value -> value.leaf() > 0);
+ }
+}
+"#,
+        "leaf",
+        &[("read", 10)],
+    );
+}
+
+#[test]
 fn enclosing_field_lookup_checks_inherited_shadowing() {
     let source = r#"class Item { int leaf() { return 1; } }
 class Other { int shadowedLeaf() { return 2; } }

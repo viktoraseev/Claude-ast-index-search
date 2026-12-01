@@ -197,6 +197,10 @@ pub(super) enum JavaReceiver {
         declaration: usize,
     },
     Super,
+    Conditional {
+        consequence: Box<JavaReceiver>,
+        alternative: Box<JavaReceiver>,
+    },
     Invocation {
         receiver: Option<Box<JavaReceiver>>,
         name: String,
@@ -1770,7 +1774,7 @@ fn invocation_argument_types(
                         invocation_argument_type(body, owner, source, scopes, 0)
                             .map(FunctionalResult::Typed)
                             .or_else(|| {
-                                (body.kind() == "method_invocation").then(|| {
+                                matches!(body.kind(), "method_invocation" | "ternary_expression").then(|| {
                                     FunctionalResult::Expression(expression_receiver(
                                         body, owner, source, scopes, 0,
                                     ))
@@ -2740,6 +2744,22 @@ fn expression_receiver(
             .named_child(0)
             .map(|child| expression_receiver(child, owner, source, scopes, depth + 1))
             .unwrap_or(JavaReceiver::Unknown),
+        "ternary_expression" => {
+            let (Some(consequence), Some(alternative)) = (
+                node.child_by_field_name("consequence"),
+                node.child_by_field_name("alternative"),
+            ) else {
+                return JavaReceiver::Unknown;
+            };
+            JavaReceiver::Conditional {
+                consequence: Box::new(expression_receiver(
+                    consequence, owner, source, scopes, depth + 1,
+                )),
+                alternative: Box::new(expression_receiver(
+                    alternative, owner, source, scopes, depth + 1,
+                )),
+            }
+        }
         "method_invocation" => {
             let (Some(name), Some(arguments)) =
                 (node.child_by_field_name("name"), argument_count(node))
