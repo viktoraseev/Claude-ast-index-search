@@ -29,7 +29,7 @@ import tomllib
 from typing import Any
 
 from common import (
-    StreamableHttpMcpClient, ToolError, McpRemoteError, canonical_json, connect,
+    StreamableHttpMcpClient, ToolError, McpRemoteError, McpRequestTimeout, canonical_json, connect,
     discover_mcp_url, java_identifier_candidates, now_ms, source_snapshot, stable_id,
     java_code_without_literals, adapter_digest,
     file_sha256, is_archive_member_path, java_files, oracle_response_id, reject_invalid_adapter_snapshot,
@@ -247,7 +247,7 @@ class InvocationOracle:
                 return cached
         try:
             response = self._network_call(tool, arguments)
-        except McpRemoteError as error:
+        except (McpRemoteError, McpRequestTimeout) as error:
             self._capture_failure(tool, arguments, error)
             raise
         return self._capture_reply(tool, arguments, response, key)

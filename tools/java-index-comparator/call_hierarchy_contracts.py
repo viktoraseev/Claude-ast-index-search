@@ -12,7 +12,7 @@ import re
 import subprocess
 import time
 
-from common import McpRemoteError, ToolError, canonical_json, file_sha256, is_archive_member_path, stable_id
+from common import McpRemoteError, McpRequestTimeout, ToolError, canonical_json, file_sha256, is_archive_member_path, stable_id
 from java_structure import structure_server
 
 FEATURE = 'call-tree:mcp-direct-callers'
@@ -281,7 +281,7 @@ def selected_references(fixture, check, request, anchor, resolved_kinds, *, part
     def partition(names):
         try:
             usages = reference_pages({**request, 'paths': ['**/' + name for name in names]})
-        except ReferenceCollectionCap:
+        except (ReferenceCollectionCap, McpRequestTimeout):
             if len(names) == 1:
                 raise
             middle = len(names) // 2
@@ -299,7 +299,7 @@ def selected_references(fixture, check, request, anchor, resolved_kinds, *, part
 
     try:
         yield from reference_pages(request)
-    except ReferenceCollectionCap:
+    except (ReferenceCollectionCap, McpRequestTimeout):
         # A truncated cursor describes only the collected prefix. Use
         # the independent inventory to cover files absent from that prefix.
         paths = partition_paths if partition_paths is not None else fixture.state.execute(

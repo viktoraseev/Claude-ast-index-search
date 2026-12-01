@@ -5,10 +5,11 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock
 
-from audit import SCHEMA
+from audit import InvocationOracle, SCHEMA
 import call_hierarchy_contracts as contracts
-from common import connect
+from common import McpRequestTimeout, connect
 from oracle_store import Metrics, OracleStore
+from replay import StoredOracle
 
 
 class AccessorPaginationTests(unittest.TestCase):
@@ -116,6 +117,27 @@ class AccessorPaginationTests(unittest.TestCase):
                 self.fixture.client.call.side_effect = [truncated, partition]
                 with self.assertRaises(contracts.UnsupportedHierarchy):
                     self.owners()
+
+    def test_reference_timeout_partitions_inventory_and_preserves_replay(self):
+        state = self.fixture.state
+        state.execute('INSERT INTO file_inventory VALUES (?,?,?,?,?,?)',
+                      ('Use.java', '.java', 'file', 0, 0, ''))
+        transport = self.fixture.client
+        transport.call.side_effect = [
+            McpRequestTimeout('MCP request timed out'), self.first_page([self.usage(4)]),
+        ]
+        self.fixture.client = InvocationOracle(transport, state)
+        self.assertEqual(self.owners(), {('Use.java', 3, 'first')})
+        request, partition = [call.args[1] for call in transport.call.call_args_list]
+        self.assertNotIn('paths', request)
+        self.assertEqual(partition['paths'], ['**/Use.java'])
+        self.assertEqual(state.execute('SELECT count(*) FROM oracle_failures WHERE kind=?',
+                                       ('timeout',)).fetchone()[0], 1)
+        archived = StoredOracle(state, self.check['id'])
+        with self.assertRaises(McpRequestTimeout):
+            archived.call('ide_find_references', request)
+        self.assertEqual(archived.call('ide_find_references', partition), self.first_page([self.usage(4)]))
+        archived.assert_consumed()
 
     def test_truncated_projection_can_partition_its_inventoried_candidates(self):
         with self.fixture.state:

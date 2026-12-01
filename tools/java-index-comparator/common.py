@@ -25,6 +25,11 @@ class ToolError(RuntimeError):
     pass
 
 
+class McpRequestTimeout(ToolError):
+    kind = 'timeout'
+    response = {}
+
+
 class McpRemoteError(ToolError):
     """Redacted public message; remote diagnostics belong only in artifacts."""
     def __init__(self, message: str, kind: str, response: Any):
@@ -337,6 +342,8 @@ class StreamableHttpMcpClient:
                     self.metrics.record('mcp.http', decode_started - started, size)
                     self.metrics.record('mcp.envelope_decode', time.perf_counter() - decode_started)
         except (HTTPError, URLError, TimeoutError) as error:
+            if isinstance(error, TimeoutError) or isinstance(getattr(error, 'reason', None), TimeoutError):
+                raise McpRequestTimeout(f"MCP HTTP request failed for {method}: TimeoutError") from None
             status = getattr(error, 'code', None)
             detail = f', status={status}' if type(status) is int else ''
             raise ToolError(f"MCP HTTP request failed for {method}: {type(error).__name__}{detail}") from None
