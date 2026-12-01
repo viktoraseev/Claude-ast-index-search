@@ -6288,6 +6288,38 @@ impl Builder {
             .unwrap_or_default()
     }
 
+    fn java_imported_enum_receiver(&self, source: u32, name: &str) -> Option<u32> {
+        let file = self.syms[source as usize].file;
+        let java = self.files[file as usize].java.as_ref()?;
+        let mut owners = java.static_imports.iter().filter_map(|path| {
+            let (owner, member) = path.rsplit_once("::")?;
+            (member == name).then_some(owner)
+        });
+        let imported = owners.next()?;
+        if owners.any(|owner| owner != imported) {
+            return None;
+        }
+        let classes = self.resolve_java_type(source, self.namespace_of(source), imported, None);
+        let [class] = classes.as_slice() else {
+            return None;
+        };
+        if self.syms[*class as usize].kind != "enum" {
+            return None;
+        }
+        let receiver = JavaReceiver::BoundType { class: *class, arguments: None };
+        let fields = self.java_field_targets(source, &receiver, name, 0);
+        let [field] = fields.as_slice() else {
+            return None;
+        };
+        let symbol = &self.syms[*field as usize];
+        let java = self.files[symbol.file as usize].java.as_ref()?;
+        let ty = java.member_receiver(&symbol.name, symbol.line, symbol.java_site)?;
+        (symbol.kind == "constant"
+            && self.class_scope(*field) == Some(*class)
+            && self.java_receiver_classes(*field, ty, 0).as_slice() == [*class])
+            .then_some(*class)
+    }
+
     fn java_argument_classes(
         &self,
         source: u32,
@@ -7187,6 +7219,16 @@ impl Builder {
                 Some(result.clone())
             }
             JavaReceiver::LexicalName { name, boundary } => {
+                if let Some(class) = self.java_imported_enum_receiver(source, name) {
+                    if self.java_field_targets(
+                        source,
+                        &JavaReceiver::Type(boundary.clone()),
+                        name,
+                        depth + 1,
+                    ).is_empty() {
+                        return Some((class, JavaReceiver::BoundType { class, arguments: None }));
+                    }
+                }
                 let receiver = JavaReceiver::CapturedField {
                     value: Box::new(JavaReceiver::Type(name.clone())),
                     name: name.clone(),

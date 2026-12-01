@@ -3727,6 +3727,37 @@ class Probe {
 }
 
 #[test]
+fn explicitly_imported_enum_constant_receivers_create_graph_edges() {
+    let artifacts = Path::new(env!("CARGO_MANIFEST_DIR")).join(".artifacts/tests");
+    fs::create_dir_all(&artifacts).unwrap();
+    let project = tempfile::tempdir_in(&artifacts).unwrap();
+    let cache = tempfile::tempdir_in(&artifacts).unwrap();
+    fs::write(
+        project.path().join("Mode.java"),
+        "package fixture; public enum Mode { ENABLED; public int leaf() { return 1; } }",
+    )
+    .unwrap();
+    fs::write(
+        project.path().join("Probe.java"),
+        "package consumer; import static fixture.Mode.ENABLED; class Probe { int read() { return ENABLED.leaf(); } }",
+    )
+    .unwrap();
+    run(project.path(), cache.path(), &["rebuild", "--force"]);
+    run(project.path(), cache.path(), &["graph", "build"]);
+    let output = run(
+        project.path(),
+        cache.path(),
+        &["--format", "json", "graph", "dependencies", "Probe.read"],
+    );
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let edges = report["items"].as_array().unwrap();
+    assert_eq!(edges.len(), 1);
+    assert_eq!(edges[0]["other"]["name"], "leaf");
+    assert_eq!(edges[0]["other"]["path"], "Mode.java");
+    assert_eq!(edges[0]["confidence"], "scoped");
+}
+
+#[test]
 fn iterator_callbacks_keep_the_element_type_through_source_subtypes() {
     check_direct_callers(
         r#"import java.util.*;
