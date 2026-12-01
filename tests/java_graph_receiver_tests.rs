@@ -3663,6 +3663,25 @@ class Probe {
 }
 
 #[test]
+fn diamond_receivers_infer_class_arguments_from_constructors() {
+    check_direct_callers(
+        r#"import java.util.function.Function;
+record Item(int leaf) {}
+record Holder<T>(T value) {}
+class Choice<T> {
+ Choice(Holder<T> value) {}
+ void select(Function<T, Integer> callback) {}
+}
+class Probe {
+ void read(Holder<Item> value) { new Choice<>(value).select(item -> item.leaf()); }
+}
+"#,
+        "leaf",
+        &[("read", 9)],
+    );
+}
+
+#[test]
 fn iterator_callbacks_keep_the_element_type_through_source_subtypes() {
     check_direct_callers(
         r#"import java.util.*;

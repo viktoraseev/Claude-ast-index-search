@@ -5202,6 +5202,56 @@ impl Builder {
             .collect()
     }
 
+    /// Recover class type arguments from a selected constructor's argument types.
+    fn java_diamond_arguments(
+        &self, source: u32, class: u32, position: usize, line: i64,
+    ) -> Option<Vec<Option<JavaReceiver>>> {
+        let declaration = &self.syms[class as usize];
+        let java = self.files[declaration.file as usize].java.as_ref()?;
+        let parameters = java.method_type_parameters(
+            &declaration.name, declaration.line, declaration.java_site,
+        );
+        if parameters.is_empty() {
+            return None;
+        }
+        let caller = self.files[self.syms[source as usize].file as usize].java.as_ref()?;
+        let inputs = caller.invocation_arguments_at(position)?;
+        let mut constructors = self.java_constructors(source, class, Some(inputs.len()));
+        constructors.retain(|&target| (0..3).any(|phase| {
+            self.java_invocation_applicability(source, target, &declaration.name, line, inputs, phase)
+                != Some(false)
+        }));
+        self.java_narrow_targets_for_arguments(source, &declaration.name, line, &mut constructors, inputs);
+        let [constructor] = constructors.as_slice() else {
+            return None;
+        };
+        let symbol = &self.syms[*constructor as usize];
+        if !java.method_type_parameters(&symbol.name, symbol.line, symbol.java_site).is_empty() {
+            return None;
+        }
+        let (_, false) = java.invocation_signature_at(
+            &symbol.name, symbol.line, symbol.java_callable_ordinal,
+        )? else {
+            return None;
+        };
+        let mut bindings = JavaResultBindings { types: HashMap::new(), explicit: false };
+        for (index, input) in inputs.iter().enumerate() {
+            let formal = java.reference_parameter(&symbol.name, symbol.line, symbol.java_site, index)?;
+            if !Self::java_type_variable_matches(formal, &|_| true) {
+                continue;
+            }
+            let (owner, ty) = self.java_invocation_argument(source, input.as_ref()?)?;
+            let ty = Self::java_boxed_type(&ty).unwrap_or(&ty);
+            let identity = self.java_invocation_identity(owner, ty, 0)?;
+            self.java_match_result_slot(class, formal, (owner, &identity), &mut bindings, false, 0)?;
+        }
+        parameters.iter().map(|name| {
+            let (owner, identity) = bindings.types.get(name)?;
+            let value = Self::java_receiver_from_signature(identity, 0)?;
+            Some(Some(self.java_bind_result_identity(*owner, source, value, 0)))
+        }).collect()
+    }
+
     /// Prove an explicit record overload when the old literal-only guard
     /// cannot classify an argument, retaining the implicit canonical competitor.
     fn java_record_overload_proven(&self, source: u32, target: u32, name: &str, line: i64) -> bool {
@@ -5284,6 +5334,7 @@ impl Builder {
             | JavaReceiver::FunctionalInput { .. }
             | JavaReceiver::Callback { .. }
             | JavaReceiver::CapturedField { .. }
+            | JavaReceiver::Diamond { .. }
             | JavaReceiver::LexicalName { .. }
             | JavaReceiver::CollectedMap { .. }
             | JavaReceiver::StreamFactory { .. }
@@ -6465,6 +6516,22 @@ impl Builder {
         depth: usize,
     ) -> Option<(u32, JavaReceiver)> {
         match value {
+            JavaReceiver::Diamond { path, position, line } => {
+                let classes = self.java_invocation_classes(source, path, Some(*position));
+                let [class] = classes.as_slice() else {
+                    return Some((source, JavaReceiver::Parameterized {
+                        path: path.clone(),
+                        arguments: Vec::new(),
+                    }));
+                };
+                let site = (source, *line, Some(*position), path.clone());
+                if !JAVA_ACTIVE_INVOCATIONS.with(|active| active.borrow_mut().insert(site.clone())) {
+                    return None;
+                }
+                let arguments = self.java_diamond_arguments(source, *class, *position, *line);
+                JAVA_ACTIVE_INVOCATIONS.with(|active| active.borrow_mut().remove(&site));
+                Some((source, JavaReceiver::BoundType { class: *class, arguments }))
+            }
             JavaReceiver::Conditional {
                 consequence,
                 alternative,

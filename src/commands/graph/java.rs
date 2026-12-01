@@ -180,6 +180,11 @@ pub(super) enum JavaReceiver {
         path: String,
         arguments: Vec<Option<JavaReceiver>>,
     },
+    Diamond {
+        path: String,
+        position: usize,
+        line: i64,
+    },
     UpperBound(Box<JavaReceiver>),
     Array(Option<String>),
     /// Each dimension preserves its element's generic and lexical identity.
@@ -2778,7 +2783,20 @@ fn expression_receiver(
         "object_creation_expression" | "cast_expression" => node
             .child_by_field_name("type")
             .map(|ty| {
-                generic_receiver(ty, owner, source).unwrap_or_else(|| typed(type_name(ty, source)))
+                let declared = generic_receiver(ty, owner, source)
+                    .unwrap_or_else(|| typed(type_name(ty, source)));
+                match declared {
+                    JavaReceiver::Parameterized { path, arguments }
+                        if arguments.is_empty() && node.kind() == "object_creation_expression" =>
+                    {
+                        JavaReceiver::Diamond {
+                            path,
+                            position: ty.start_byte(),
+                            line: ty.start_position().row as i64 + 1,
+                        }
+                    }
+                    _ => declared,
+                }
             })
             .unwrap_or(JavaReceiver::Unknown),
         "parenthesized_expression" => node
@@ -5058,6 +5076,14 @@ impl JavaSource {
                             variants.push(variant);
                         }
                         let argument_types = argument_types.map(Arc::from);
+                        if creation && ty.kind() == "generic_type"
+                            && ty.named_child(ty.named_child_count().saturating_sub(1) as u32)
+                                .is_some_and(|args| args.kind() == "type_arguments" && args.named_child_count() == 0)
+                        {
+                            if let Some(types) = &argument_types {
+                                result.invocation_sites.insert(ty.start_byte(), Arc::clone(types));
+                            }
+                        }
                         let call = Some(call);
                         result
                             .invocation_types
