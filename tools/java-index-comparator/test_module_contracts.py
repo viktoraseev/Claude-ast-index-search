@@ -66,6 +66,12 @@ class ModuleContracts(unittest.TestCase):
             ['dependents', 'lib', 'app', 'peerdir'], ['deps', 'app', 'lib', 'peerdir'],
         ])
         self.assertEqual(expected['selector_pages'], 30)
+        for feature in sorted(module_contracts.ARC_PRIMARY_FEATURES):
+            self.evaluate(feature)
+            self.assertEqual(self.state.execute(
+                'SELECT status FROM coverage WHERE feature=?', (feature,)).fetchone()[0], 'implemented')
+        self.assertEqual(self.state.execute(
+            "SELECT status FROM coverage WHERE feature='module-route'").fetchone()[0], 'pending')
         cli = self.fixture.cli
 
         def incorrect_total(*args):
@@ -75,7 +81,8 @@ class ModuleContracts(unittest.TestCase):
             return output
 
         with patch.object(self.fixture, 'cli', side_effect=incorrect_total):
-            self.evaluate(arc_module_contracts.FEATURE, 'fail')
+            self.fixture._arc_module_results = None
+            self.evaluate('module', 'fail')
         text_cli = self.fixture.text_cli
 
         def incorrect_rendered_edge(*args):
@@ -85,7 +92,8 @@ class ModuleContracts(unittest.TestCase):
             return output
 
         with patch.object(self.fixture, 'text_cli', side_effect=incorrect_rendered_edge):
-            self.evaluate(arc_module_contracts.FEATURE, 'fail')
+            self.fixture._arc_module_results = None
+            self.evaluate('deps', 'fail')
         routes = self.state.execute('SELECT * FROM checks WHERE feature=? ORDER BY subject',
                                     (arc_module_contracts.ROUTE_FEATURE,)).fetchall()
         self.assertEqual([route['subject'] for route in routes], ['app', 'fake', 'lib'])

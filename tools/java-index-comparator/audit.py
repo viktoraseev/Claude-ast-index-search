@@ -590,6 +590,7 @@ class Fixture:
         self._injection_ready = False
         self._inventory_ready = False
         self._arc_module_graph = None
+        self._arc_module_results = None
         self._java_dependency_results = None
         self._java_on_demand_results = None
         self._android_dependency_results = None
@@ -2005,8 +2006,14 @@ class Fixture:
         if not self._inventory_ready:
             mobile_contracts.inventory(self.state, self.root)
             self._inventory_ready = True
-        if check['feature'] == arc_module_contracts.FEATURE:
-            return arc_module_contracts.verify(self)
+        feature = check['feature']
+        if feature == arc_module_contracts.FEATURE or (
+                feature in module_contracts.ARC_PRIMARY_FEATURES and module_contracts.arc_primary_scope(self.state)):
+            if self._arc_module_results is None:
+                self._arc_module_results = arc_module_contracts.verify(self)
+            if feature == arc_module_contracts.FEATURE:
+                return self._arc_module_results
+            return arc_module_contracts.project_primary(self._arc_module_results, feature)
         if check['feature'] in {arc_module_contracts.ROUTE_FEATURE, arc_module_contracts.UNUSED_FEATURE}:
             if self._arc_module_graph is None:
                 self._arc_module_graph = arc_module_contracts.load_graph(self)

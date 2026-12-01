@@ -129,13 +129,22 @@ def verify(fixture):
     actual = set()
     expected_text = {(command, source, name, modules[name], kind)
                      for command, source, name, kind in expected}
-    actual_text = set()
-    for name in sorted(modules):
+    actual_text, expected_envelopes, actual_envelopes = set(), set(), set()
+    absent = '__audit_absent_arc_module__'
+    while absent in modules:
+        absent += '_'
+    for name in [absent, *sorted(modules)]:
         for command in ('deps', 'dependents'):
             output = fixture.cli(command, name)
             items = complete_items(output, 'items')
-            if output.get('empty_reason') in {'no_index', 'not_indexed', 'missing_module'}:
+            if output.get('empty_reason') in {'no_index', 'not_indexed'}:
                 raise Unsupported('CLI dependency graph does not cover the selected ya.make module')
+            count = sum(key[:2] == (command, name) for key in expected)
+            reason = None if count else ('missing_module' if name == absent else
+                                        'no_dependencies' if command == 'deps' else 'no_dependents')
+            expected_envelopes.add((command, name, 'envelope', 2, name, count, reason))
+            actual_envelopes.add((command, name, 'envelope', output.get('schema_version'),
+                                  output.get('module'), output.get('count'), output.get('empty_reason')))
             keys = {(command, name, item['name'], item['kind']) for item in items}
             if len(keys) != len(items) or any(item['path'] and item['name'] in modules
                                              and item['path'] != modules[item['name']] for item in items):
@@ -177,8 +186,21 @@ def verify(fixture):
     return ({'source': REASON, 'edges': sorted(expected), 'text_edges': len(expected_text),
              'selector_pages': len(expected_pages)},
             {'edges': sorted(actual), 'text_edges': len(actual_text), 'selector_failures': selector_failures},
-            expected | expected_text | expected_pages | {('text', *key) for key in expected_pages},
-            actual | actual_text | actual_pages | actual_text_pages)
+            expected | expected_text | expected_envelopes | expected_pages | {('text', *key) for key in expected_pages},
+            actual | actual_text | actual_envelopes | actual_pages | actual_text_pages)
+
+
+def project_primary(result, feature):
+    """Reuse the executed literal graph matrix for one public command."""
+    _, _, expected, actual = result
+
+    def select(keys):
+        return {key for key in keys if (key[1] if key[0] == 'text' else key[0]) == feature}
+
+    expected, actual = select(expected), select(actual)
+    if not expected:
+        raise ToolError('Arc command has no executed matrix rows')
+    return {'source': REASON, 'command': feature, 'rows': len(expected)}, {'rows': len(actual)}, expected, actual
 
 
 def verify_unused(fixture, modules, edges, origin):
