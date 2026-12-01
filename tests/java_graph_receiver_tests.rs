@@ -3758,6 +3758,26 @@ fn explicitly_imported_enum_constant_receivers_create_graph_edges() {
 }
 
 #[test]
+fn enhanced_for_infers_elements_through_iterable_parents() {
+    check_direct_callers(
+        r#"import java.util.Iterator;
+record Item(int leaf) {}
+class Batch<T> implements Iterable<T> {
+ public Iterator<T> iterator() { return null; }
+}
+class Probe {
+ int read(Batch<Item> values) {
+   for (var item : values) return item.leaf();
+   return 0;
+ }
+}
+"#,
+        "leaf",
+        &[("read", 7)],
+    );
+}
+
+#[test]
 fn iterator_callbacks_keep_the_element_type_through_source_subtypes() {
     check_direct_callers(
         r#"import java.util.*;

@@ -7304,7 +7304,10 @@ impl Builder {
                     }
                 }
                 let Some(kind) = self.java_collection_kind(source, receiver, depth + 1) else {
-                    return if matches!(operation.as_str(), "forEach" | "forEachRemaining") {
+                    return if matches!(
+                        operation.as_str(),
+                        "forEach" | "forEachRemaining" | "iterable-element"
+                    ) {
                         self.java_inherited_collection_element(source, receiver, operation, depth + 1)
                     } else {
                         None
