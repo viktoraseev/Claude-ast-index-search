@@ -4278,7 +4278,8 @@ impl JavaSource {
                         "enum_declaration" => Some("enum"),
                         "method_declaration"
                         | "constructor_declaration"
-                        | "compact_constructor_declaration" => Some("function"),
+                        | "compact_constructor_declaration"
+                        | "annotation_type_element_declaration" => Some("function"),
                         "enum_constant" => Some("constant"),
                         "variable_declarator"
                             if declaration.parent().is_some_and(|p| {
@@ -4718,7 +4719,7 @@ impl JavaSource {
             }
             if matches!(
                 node.kind(),
-                "method_declaration" | "constructor_declaration"
+                "method_declaration" | "constructor_declaration" | "annotation_type_element_declaration"
             ) {
                 if let Some(name) = node.child_by_field_name("name") {
                     if node.child_by_field_name("type_parameters").is_some() {
@@ -4794,6 +4795,13 @@ impl JavaSource {
                         ))
                         .and_modify(|previous| *previous = None)
                         .or_insert(declared);
+                    if node.kind() == "annotation_type_element_declaration" {
+                        let key = (text(name, source).to_owned(), name.start_position().row as i64 + 1);
+                        result.invocation_signatures.entry(key.clone()).or_default()
+                            .push((Vec::new(), false));
+                        result.parameters.entry(key).and_modify(|previous| *previous = None)
+                            .or_insert(Some((0, false)));
+                    }
                 }
                 if let (Some(name), Some(parameters)) = (
                     node.child_by_field_name("name"),

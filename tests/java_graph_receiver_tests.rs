@@ -1486,6 +1486,21 @@ class Probe {
 }
 
 #[test]
+fn annotation_elements_resolve_as_zero_argument_methods() {
+    check_direct_callers(
+        r#"@interface Check { String value() default ""; }
+@interface Config { Check check(); }
+class Probe {
+ String direct(Check check) { return check.value(); }
+ String chained(Config config) { return config.check().value(); }
+}
+"#,
+        "value",
+        &[("direct", 4), ("chained", 5)],
+    );
+}
+
+#[test]
 fn unbound_method_reference_infers_the_factory_receiver_type() {
     let source = r#"import java.util.function.Function;
 interface Fluent<R, I> {
