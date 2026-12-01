@@ -4719,7 +4719,10 @@ impl JavaSource {
                     }
                     if let Some(receiver) = node
                         .child_by_field_name("type")
-                        .and_then(|ty| declared_receiver(ty, node, source, false))
+                        .and_then(|ty| {
+                            // Parameterized results keep their slots for receiver substitution.
+                            declared_receiver(ty, node, source, ty.kind() == "generic_type")
+                        })
                     {
                         result.return_receivers.insert(
                             (

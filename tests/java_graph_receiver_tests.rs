@@ -3343,6 +3343,28 @@ class Probe {
 }
 
 #[test]
+fn parameterized_method_results_preserve_bounded_class_slots() {
+    check_direct_callers(
+        r#"class Base {}
+record Leaf(int value) {}
+class Item extends Base { Leaf leaf() { return null; } }
+class Flow<T> {
+ <R> Flow<R> map(java.util.function.Function<? super T, R> callback) { return null; }
+ boolean contains(java.util.function.Predicate<? super T> test) { return false; }
+}
+class Producer<T extends Base> { Flow<T> load(long id) { return null; } }
+class Probe {
+ boolean read(Producer<Item> producer, long id) {
+  return producer.load(id).map(Item::leaf).contains(leaf -> leaf.value() > 0);
+ }
+}
+"#,
+        "value",
+        &[("read", 10)],
+    );
+}
+
+#[test]
 fn enclosing_field_lookup_checks_inherited_shadowing() {
     let source = r#"class Item { int leaf() { return 1; } }
 class Other { int shadowedLeaf() { return 2; } }
