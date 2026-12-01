@@ -3605,16 +3605,21 @@ record Item(int leaf) {}
 interface Transform<A, B> { Box<Box<B>> apply(A value); }
 class Converter {
  <T> Box<Box<T>> transform(T value) { return new Box<>(new Box<>(value)); }
+ <T> Box<Box<T>> transformBox(Box<T> value) { return new Box<>(value); }
 }
 class Probe {
  static <A,B,R> R bind(A item, Transform<A,B> transform, Function<B,R> result) { return null; }
+ static <A,B,R> R nested(Box<A> item, Transform<Box<A>,B> transform, Function<B,R> result) { return null; }
  int read(Item item, Converter converter) {
   return bind(item, converter::transform, value -> value.leaf());
+ }
+ int boxed(Box<Item> item, Converter converter) {
+  return nested(item, converter::transformBox, value -> value.leaf());
  }
 }
 "#,
         "leaf",
-        &[("read", 10)],
+        &[("read", 12), ("boxed", 15)],
     );
 }
 

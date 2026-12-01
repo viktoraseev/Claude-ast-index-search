@@ -3079,6 +3079,17 @@ impl Builder {
                     })
                     .collect::<Option<_>>()?,
             }),
+            JavaReceiver::BoundType { class, arguments } => {
+                let arguments = match arguments {
+                    Some(arguments) => Some(arguments.iter().map(|argument| {
+                        self.java_substitute_result_slots(
+                            target, argument.as_ref()?, bindings, depth + 1,
+                        ).map(Some)
+                    }).collect::<Option<_>>()?),
+                    None => None,
+                };
+                Some(JavaReceiver::BoundType { class: *class, arguments })
+            }
             JavaReceiver::Type(path) => Some(JavaReceiver::Type(
                 self.java_invocation_identity(target, path, 0)?,
             )),
