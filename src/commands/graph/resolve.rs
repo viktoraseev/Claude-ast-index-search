@@ -3522,18 +3522,46 @@ impl Builder {
             }
             Err(_) => return None,
         };
-        let [target] = resolution.targets.as_slice() else {
-            return None;
+        let callback_input = |index| {
+            if library_arity.is_some() {
+                Some((factory, Self::java_functional_input(callback, index)?.clone()))
+            } else {
+                self.java_source_callback_input(factory, callback, index, inputs, 0)
+            }
         };
-        if !resolution.confidence.is_resolved() {
-            return None;
-        }
-        let symbol = &self.syms[*target as usize];
-        let java = self.files[symbol.file as usize].java.as_ref()?;
-        let unbound = !java.is_static_method(&symbol.name, symbol.line, symbol.java_site)
-            && self.java_qualifier_path(source, &reference.receiver, 0).is_some_and(|path| {
+        let qualifier_is_type =
+            self.java_qualifier_path(source, &reference.receiver, 0).is_some_and(|path| {
                 reference.qualifier_type.as_deref() == Some(path.as_str())
             });
+        let mut targets = resolution.targets;
+        if targets.len() > 1 && !qualifier_is_type {
+            let arguments = (0..inputs)
+                .map(|index| {
+                    let (owner, template) = callback_input(index)?;
+                    let value =
+                        self.java_substitute_result_slots(owner, &template, &bindings.types, 0)?;
+                    let (owner, spelling) = self.java_receiver_invocation_type(owner, &value)?;
+                    let identity = self.java_invocation_identity(owner, &spelling, 0)?;
+                    Some(Some(InvocationArgument::Type(identity)))
+                })
+                .collect::<Option<Vec<_>>>()?;
+            targets.retain(|&target| {
+                (0..3).any(|phase| {
+                    self.java_invocation_applicability(source, target, name, line, &arguments, phase)
+                        != Some(false)
+                })
+            });
+            self.java_narrow_targets_for_arguments(source, name, line, &mut targets, &arguments);
+        } else if !resolution.confidence.is_resolved() {
+            return None;
+        }
+        let [target] = targets.as_slice() else {
+            return None;
+        };
+        let symbol = &self.syms[*target as usize];
+        let java = self.files[symbol.file as usize].java.as_ref()?;
+        let unbound = qualifier_is_type
+            && !java.is_static_method(&symbol.name, symbol.line, symbol.java_site);
         if !java.accepts_arguments_at(
             &symbol.name, symbol.line, symbol.java_callable_ordinal,
             inputs.checked_sub(usize::from(unbound))?,
@@ -3546,13 +3574,8 @@ impl Builder {
             explicit: false,
         };
         for index in 0..inputs {
-            let projected;
-            let (input_scope, input) = if library_arity.is_some() {
-                (factory, Self::java_functional_input(callback, index)?)
-            } else {
-                projected = self.java_source_callback_input(factory, callback, index, inputs, 0)?;
-                (projected.0, &projected.1)
-            };
+            let (input_scope, input) = callback_input(index)?;
+            let input = &input;
             let (parameter_owner, parameter) = if unbound && index == 0 {
                 let classes = self.java_receiver_classes(source, &reference.receiver, 0);
                 let [class] = classes.as_slice() else {

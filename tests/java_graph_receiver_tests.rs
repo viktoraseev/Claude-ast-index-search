@@ -3606,6 +3606,7 @@ interface Transform<A, B> { Box<Box<B>> apply(A value); }
 class Converter {
  <T> Box<Box<T>> transform(T value) { return new Box<>(new Box<>(value)); }
  <T> Box<Box<T>> transformBox(Box<T> value) { return new Box<>(value); }
+ Box<Box<String>> transformBox(int value) { return null; }
 }
 class Probe {
  static <A,B,R> R bind(A item, Transform<A,B> transform, Function<B,R> result) { return null; }
@@ -3619,7 +3620,7 @@ class Probe {
 }
 "#,
         "leaf",
-        &[("read", 12), ("boxed", 15)],
+        &[("read", 13), ("boxed", 16)],
     );
 }
 
