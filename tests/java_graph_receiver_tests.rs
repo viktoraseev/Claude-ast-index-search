@@ -3415,6 +3415,24 @@ fn generated_getter_type_arguments_keep_their_declaring_nested_scope() {
 }
 
 #[test]
+fn iterator_callbacks_keep_the_element_type_through_source_subtypes() {
+    check_direct_callers(
+        r#"import java.util.*;
+record Item(int leaf) {}
+interface Items<T> extends Iterator<T> {}
+class Unrelated<T> {}
+class Probe {
+ void direct(List<Item> items) { items.iterator().forEachRemaining(item -> item.leaf()); }
+ void inherited(Items<Item> items) { items.forEachRemaining(item -> item.leaf()); }
+ void wrong(Unrelated<Item> items) { items.forEachRemaining(item -> item.leaf()); }
+}
+"#,
+        "leaf",
+        &[("direct", 6), ("inherited", 7)],
+    );
+}
+
+#[test]
 fn map_for_each_keeps_key_and_value_callback_types_distinct() {
     check_direct_callers(
         r#"import java.util.Map;

@@ -5067,7 +5067,9 @@ impl Builder {
                 {
                     return self.java_array_element_classes(source, receiver, depth + 1);
                 }
-                if (matches!(operation.as_str(), "forEach" | "iterable-element")
+                if (operation == "forEachRemaining"
+                    && matches!(kind.as_deref(), Some("Iterator" | "Spliterator")))
+                    || (matches!(operation.as_str(), "forEach" | "iterable-element")
                     && matches!(
                         kind.as_deref(),
                         Some("List" | "Set" | "Collection" | "Iterable" | "Stream")
@@ -5288,7 +5290,7 @@ impl Builder {
                     import.clone()
                 } else {
                     let package = match path.as_str() {
-                        "List" | "Collection" | "Set" | "Iterator" | "Map" | "Optional" => {
+                        "List" | "Collection" | "Set" | "Iterator" | "Spliterator" | "Map" | "Optional" => {
                             "java::util"
                         }
                         "CompletableFuture" | "Future" => "java::util::concurrent",
@@ -5426,10 +5428,10 @@ impl Builder {
         let [class] = classes.as_slice() else {
             return None;
         };
-        let kinds: &[&str] = if operation == "get" {
-            &["List"]
-        } else {
-            &["List", "Set", "Collection", "Iterable"]
+        let kinds: &[&str] = match operation {
+            "get" => &["List"],
+            "forEachRemaining" => &["Iterator", "Spliterator"],
+            _ => &["List", "Set", "Collection", "Iterable"],
         };
         // An authored member may have a different signature or result type.
         if !self
@@ -5473,7 +5475,8 @@ impl Builder {
                     !file.root_path.is_empty()
                         && matches!(
                             symbol.qual.as_str(),
-                            "java::util::List" | "java::util::Set" | "java::util::Collection" | "java::lang::Iterable"
+                            "java::util::List" | "java::util::Set" | "java::util::Collection"
+                                | "java::lang::Iterable" | "java::util::Iterator" | "java::util::Spliterator"
                         )
                         && symbol.qual.rsplit("::").next().is_some_and(|kind| kinds.contains(&kind))
                         && Path::new(&file.path).ends_with(format!("{}.java", symbol.qual.replace("::", "/")))
@@ -6741,8 +6744,8 @@ impl Builder {
                     }
                 }
                 let Some(kind) = self.java_collection_kind(source, receiver, depth + 1) else {
-                    return if operation == "forEach" {
-                        self.java_inherited_collection_element(source, receiver, "forEach", depth + 1)
+                    return if matches!(operation.as_str(), "forEach" | "forEachRemaining") {
+                        self.java_inherited_collection_element(source, receiver, operation, depth + 1)
                     } else {
                         None
                     };
@@ -6752,6 +6755,7 @@ impl Builder {
                     "future-element" => kind == "CompletableFuture",
                     "optional-element" => kind == "Optional",
                     "stream-element" => matches!(kind.as_str(), "Stream" | "Optional"),
+                    "forEachRemaining" => matches!(kind.as_str(), "Iterator" | "Spliterator"),
                     "forEach" | "iterable-element" => matches!(
                         kind.as_str(),
                         "List" | "Collection" | "Set" | "Iterable" | "Stream"

@@ -2407,6 +2407,7 @@ fn expression_receiver(
                             if !matches!(
                                 text(method, source),
                                 "forEach"
+                                    | "forEachRemaining"
                                     | "map"
                                     | "filter"
                                     | "flatMap"
@@ -2540,6 +2541,8 @@ fn expression_receiver(
                                             | "handleAsync"
                                     ) {
                                         "future-element"
+                                    } else if operation == "forEachRemaining" {
+                                        operation
                                     } else if operation != "forEach" || stream {
                                         "stream-element"
                                     } else {
@@ -2547,7 +2550,10 @@ fn expression_receiver(
                                     }
                                     .to_owned(),
                             };
-                            if matches!(operation, "filter" | "map" | "flatMap" | "forEach") {
+                            if matches!(
+                                operation,
+                                "filter" | "map" | "flatMap" | "forEach" | "forEachRemaining"
+                            ) {
                                 if let Some(arguments) = invocation.child_by_field_name("arguments")
                                 {
                                     let values: Vec<_> = arguments
