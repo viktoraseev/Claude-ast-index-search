@@ -227,6 +227,7 @@ class Other {
 \tItem(String value, boolean flag) {}
 \tItem(int value, boolean flag) {}
 }
+class Unrelated { MissingDependency value; }
 ''')
         self.fixture.text_cli('rebuild', '--force')
         self.fixture.cli('graph', 'build')

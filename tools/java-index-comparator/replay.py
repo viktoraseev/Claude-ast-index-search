@@ -586,7 +586,8 @@ def replay(evidence: Path, root: Path, binary: Path, output: Path, limit: int = 
                     "java_dependency_sources": canonical_json(dependency_snapshots),
                 }.items())
                 state.executemany("INSERT OR REPLACE INTO metadata VALUES (?,?)", (
-                    (key, metadata[key]) for key in ('mcp_idea_model', 'mcp_idea_model_sha256', 'mcp_server')
+                    (key, metadata[key]) for key in ('mcp_idea_model', 'mcp_idea_model_sha256',
+                                                     'mcp_server', 'java_model_source_roots')
                     if key in metadata
                 ))
                 state.executemany("INSERT OR REPLACE INTO coverage VALUES (?,?,?)",

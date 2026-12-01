@@ -26,6 +26,7 @@ class IdeaModelClient(StreamableHttpMcpClient):
         self.model = model
         self.root = root
         self.roots = {root}
+        self.java_source_roots = set()
         files = sorted(model.rglob('*.iml'))
         modules = model / '.idea' / 'modules.xml'
         if not modules.is_file() or not files:
@@ -40,6 +41,8 @@ class IdeaModelClient(StreamableHttpMcpClient):
                                 .replace('$PROJECT_DIR$', str(model))).resolve()
                     if path.is_relative_to(root):
                         self.roots.add(path)
+                        if node.tag == 'sourceFolder' and not node.get('packagePrefix'):
+                            self.java_source_roots.add(path)
         except ElementTree.ParseError as error:
             raise ToolError('invalid IntelliJ module XML') from error
         self.fingerprint = self.model_fingerprint()

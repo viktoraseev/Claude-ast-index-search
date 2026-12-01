@@ -703,7 +703,29 @@ class Fixture:
             "SELECT value FROM metadata WHERE key='java_dependency_sources'").fetchone()
         if row:
             roots.extend(Path(root) for root, _ in json.loads(row[0]))
-        return structure_server(self.database.parent).this_constructor(path, line, column, roots)
+        row = self.state.execute(
+            "SELECT value FROM metadata WHERE key='java_model_source_roots'").fetchone()
+        server = structure_server(self.database.parent)
+        if row:
+            model_roots = [candidate for item in json.loads(row[0])
+                           if (candidate := Path(item).resolve()).is_relative_to(self.root)]
+            available = list(dict.fromkeys([*roots, *model_roots]))
+            document = server.read(path, document=True)
+            for name in document['imports']:
+                parts = name.split('.')
+                if parts[-1] == '*':
+                    roots.extend(base for base in available if base.joinpath(*parts[:-1]).is_dir())
+                    parts.pop()
+                while len(parts) > 1:
+                    suffix = Path(*parts).with_suffix('.java')
+                    matches = [base for base in available if (base / suffix).is_file()]
+                    if len(matches) > 1:
+                        return None
+                    if matches:
+                        roots.extend(matches)
+                        break
+                    parts.pop()
+        return server.this_constructor(path, line, column, list(dict.fromkeys(roots)))
 
     def native_navigation_items(self, items: list[dict[str, Any]]) -> list[dict[str, Any]]:
         excluded = Counter()
@@ -3238,6 +3260,7 @@ def scan_locked(arguments: argparse.Namespace) -> dict[str, Any]:
             metadata['java_dependency_sources'] = canonical_json(dependencies)
         if model_client is not None:
             metadata.update(mcp_idea_model=str(model), mcp_idea_model_sha256=model_client.fingerprint)
+            metadata['java_model_source_roots'] = canonical_json(sorted(map(str, model_client.java_source_roots)))
         with state:
             state.executemany("INSERT OR REPLACE INTO metadata VALUES (?,?)", metadata.items())
             state.execute("""UPDATE checks SET status='pending',verdict=NULL,error=NULL,completed_at=NULL

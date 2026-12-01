@@ -519,7 +519,7 @@ public class JavaStructure {
         try (StandardJavaFileManager manager = compiler.getStandardFileManager(diagnostics, null, null)) {
             manager.setLocation(StandardLocation.CLASS_PATH, List.of());
             manager.setLocation(StandardLocation.SOURCE_PATH, List.of());
-            List<String> options = new ArrayList<>(List.of("-proc:none", "--enable-preview",
+            List<String> options = new ArrayList<>(List.of("-proc:none", "-Xmaxerrs", "10000", "--enable-preview",
                 "--source", Integer.toString(Runtime.version().feature())));
             if (!sourcePath.isEmpty()) options.addAll(List.of("-sourcepath", sourcePath));
             if (!classPath.isEmpty()) options.addAll(List.of("-classpath", classPath));
@@ -527,7 +527,8 @@ public class JavaStructure {
                 options, null, manager.getJavaFileObjects(file));
             CompilationUnitTree unit = task.parse().iterator().next();
             task.analyze();
-            if (diagnostics.getDiagnostics().stream().anyMatch(d -> d.getKind() == Diagnostic.Kind.ERROR))
+            var errors = diagnostics.getDiagnostics().stream().filter(d -> d.getKind() == Diagnostic.Kind.ERROR).toList();
+            if (errors.size() >= 10000 || errors.stream().anyMatch(d -> d.getSource() == null || d.getPosition() < 0))
                 return "null";
             String source = unit.getSourceFile().getCharContent(true).toString();
             Trees trees = Trees.instance(task);
@@ -547,7 +548,18 @@ public class JavaStructure {
                             && constructor.getReturnType() == null) {
                             long start = positions.getStartPosition(unit, constructor);
                             long end = positions.getEndPosition(unit, constructor);
-                            if (start >= 0 && end > start) {
+                            Tree owner = target.getParentPath().getLeaf();
+                            long ownerStart = positions.getStartPosition(unit, owner);
+                            long ownerEnd = positions.getEndPosition(unit, owner);
+                            boolean ownerError = errors.stream().anyMatch(d ->
+                                d.getSource().toUri().equals(unit.getSourceFile().toUri())
+                                && d.getPosition() >= ownerStart && d.getPosition() < ownerEnd);
+                            boolean unknownArgument = call.getArguments().stream().anyMatch(argument -> {
+                                var type = trees.getTypeMirror(new TreePath(getCurrentPath(), argument));
+                                return type == null || type.getKind() == javax.lang.model.type.TypeKind.ERROR;
+                            });
+                            if (start >= 0 && end > start && ownerStart >= 0 && ownerEnd > end
+                                && !ownerError && !unknownArgument) {
                                 var locations = unit.getLineMap();
                                 matches.add("{\"start\":" + start + ",\"end\":" + end
                                     + ",\"first\":[" + locations.getLineNumber(start) + ","
