@@ -3234,6 +3234,28 @@ class Probe {
 }
 
 #[test]
+fn generic_factory_argument_disambiguates_var_initializer_result() {
+    check_direct_callers(
+        r#"record Item(int leaf) {}
+record Envelope(Item item) {}
+record Box<T>(T value) { static <T> Box<T> of(T value) { return new Box<>(value); } }
+class Probe {
+ Envelope create(Box<Integer> value) { return new Envelope(new Item(value.value())); }
+ String create(int value) { return ""; }
+ long create(long value) { return 0L; }
+ int combine(int a, int b) { return a + b; }
+ int read() {
+  var result = create(Box.of(combine(1, 2)));
+  return result.item().leaf();
+ }
+}
+"#,
+        "leaf",
+        &[("read", 9)],
+    );
+}
+
+#[test]
 fn enclosing_field_lookup_checks_inherited_shadowing() {
     let source = r#"class Item { int leaf() { return 1; } }
 class Other { int shadowedLeaf() { return 2; } }

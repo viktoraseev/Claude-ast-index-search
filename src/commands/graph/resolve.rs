@@ -2614,7 +2614,7 @@ impl Builder {
         )
     }
 
-    // A zero-argument generic factory can leave its type arguments open
+    // A uniquely identified generic factory can leave its type arguments open
     // while still declaring a fixed nominal result type.
     fn java_argument_factory_result_erasure(
         &self,
@@ -2625,13 +2625,14 @@ impl Builder {
             receiver,
             name,
             line,
-            arguments: 0,
+            arguments,
             ..
         }) = argument
         else {
             return None;
         };
-        let targets = self.java_invocation_targets(source, receiver.as_deref(), name, *line, 0, 0);
+        let targets =
+            self.java_invocation_targets(source, receiver.as_deref(), name, *line, *arguments, 0);
         let [target] = targets.as_slice() else {
             return None;
         };
