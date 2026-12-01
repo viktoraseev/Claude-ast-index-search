@@ -2733,12 +2733,27 @@ impl Builder {
         call_name: &str,
         callback: usize,
         parameter: &str,
+        receiver: Option<&JavaReceiver>,
     ) -> Option<(u32, JavaReceiver)> {
         let owner = &self.syms[source as usize];
         let caller = self.files[owner.file as usize].java.as_ref()?;
         let actuals = caller.invocation_arguments(
             &owner.name, owner.line, owner.java_site, call_line, call_name,
         )?;
+        if actuals.iter().flatten().any(|arg| matches!(arg, InvocationArgument::MethodReference(_))) {
+            let site = (source, call_line, None, call_name.to_owned());
+            if !JAVA_ACTIVE_CALLBACKS.with(|active| active.borrow_mut().insert(site.clone())) {
+                return None;
+            }
+            let result = self.java_inferred_result_slots(
+                source, target, call_line, call_name,
+                &JavaReceiver::Parameter(parameter.to_owned()), None, receiver,
+            );
+            JAVA_ACTIVE_CALLBACKS.with(|active| active.borrow_mut().remove(&site));
+            if let Some(value) = result {
+                return Some((source, self.java_bind_result_identity(target, source, value, 0)));
+            }
+        }
         let symbol = &self.syms[target as usize];
         let java = self.files[symbol.file as usize].java.as_ref()?;
         let (formals, variadic) =
@@ -6892,6 +6907,7 @@ impl Builder {
                         if method_parameter {
                             if let Some(value) = self.java_callback_sibling_input(
                                 source, *target, *line, name, callback_parameter, parameter,
+                                receiver.as_deref(),
                             ) {
                                 return Some(value);
                             }

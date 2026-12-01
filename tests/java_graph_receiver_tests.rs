@@ -3555,6 +3555,28 @@ record Page(Item saved) {
 }
 
 #[test]
+fn generic_callback_parameters_follow_sibling_method_references() {
+    check_direct_callers(
+        r#"import java.util.function.Function;
+record First() { Second convert() { return new Second(); } }
+record Second() { Third finish() { return new Third(1); } }
+record Third(int leaf) {}
+class Probe {
+ static <A,B,C,R> R bind(A value, Function<A,B> first, Function<B,C> second, Function<C,R> result) {
+  return result.apply(second.apply(first.apply(value)));
+ }
+ First load() { return new First(); }
+ int read() {
+  return bind(load(), First::convert, Second::finish, value -> value.leaf());
+ }
+}
+"#,
+        "leaf",
+        &[("read", 10)],
+    );
+}
+
+#[test]
 fn iterator_callbacks_keep_the_element_type_through_source_subtypes() {
     check_direct_callers(
         r#"import java.util.*;
