@@ -73,6 +73,26 @@ class WatchVcsErrorTests(unittest.TestCase):
                 self.assertEqual(expected['source'], contracts.REASON)
                 self.assertTrue(contracts.acceptance_keys(feature) <= expected['samples'].keys())
             self.assertEqual(exercise.call_count, len(contracts.FEATURES))
+
+    def test_watch_mutation_retries_publication_contention(self):
+        database = self.directory / 'mutation.sqlite'
+        runner = Runner(self.binary, self.directory)
+        runner.environment['AST_INDEX_DB_PATH'] = str(database)
+        stderr = self.directory / '000.stderr.log'
+        for diagnostic, retry in (
+            (f'Error: index generation is being published or recovered; retry shortly '
+             f'({database.with_suffix(".publish.lock")})', True),
+            ('Error: permission denied', False),
+        ):
+            with self.subTest(diagnostic=diagnostic):
+                stderr.write_text(diagnostic + '\n')
+                with patch.object(runner, 'command', side_effect=[(1, ''), (0, '')]) as command:
+                    if retry:
+                        contracts.mutate_while_watching(runner, 'clear')
+                    else:
+                        with self.assertRaises(ToolError):
+                            contracts.mutate_while_watching(runner, 'clear')
+                    self.assertEqual(command.call_count, 2 if retry else 1)
         self.assertEqual((self.root / 'Sentinel.java').read_text(), 'class Sentinel {}\n')
         self.assertFalse(self.fixture.database.exists())
         self.assertEqual(self.fixture.client.call.call_count, 0)
