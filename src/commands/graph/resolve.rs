@@ -2054,6 +2054,24 @@ impl Builder {
         if parameter_array.is_some() {
             return Some(false);
         }
+        let input_raw = input.split('<').next().unwrap_or(input);
+        let parameter_raw = parameter.split('<').next().unwrap_or(parameter);
+        // Iterator declares no superinterfaces. Its exact nominal type
+        // cannot widen to another declaration except Object.
+        if input_raw.rsplit("::").next() == Some("Iterator")
+            && Self::java_signature_variable(parameter_raw).is_none()
+            && self
+                .java_invocation_identity_at(input_owner, input_raw, 0, input_position)
+                .as_deref()
+                == Some("java::util::Iterator")
+            && self
+                .java_invocation_identity_at(parameter_owner, parameter_raw, 0, parameter_position)
+                .is_some_and(|identity| {
+                    !matches!(identity.as_str(), "java::util::Iterator" | "java::lang::Object")
+                })
+        {
+            return Some(false);
+        }
         if input.contains('<') || parameter.contains('<') {
             if input.contains('<') && Self::java_primitive(parameter) {
                 return Some(false);
@@ -3735,6 +3753,17 @@ impl Builder {
         };
         let mut certain = true;
         for (index, (input, parameter)) in arguments.iter().zip(parameters.iter()).enumerate() {
+            if parameter.is_none()
+                && (!variadic || phase < 2)
+                && matches!(
+                    java.reference_parameter(&symbol.name, symbol.line, symbol.java_site, index),
+                    Some(JavaReceiver::ArrayOf(_))
+                )
+                && input.as_ref().and_then(|input| self.java_invocation_argument(source, input))
+                    .is_some_and(|(_, ty)| ty != "null" && ty != "?" && !ty.ends_with("[]"))
+            {
+                return Some(false);
+            }
             if phase < 2 && variadic && index + 1 == signature.len() {
                 if let Some((_, ty)) = input
                     .as_ref()

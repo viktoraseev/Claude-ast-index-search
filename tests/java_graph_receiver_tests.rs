@@ -3365,6 +3365,31 @@ class Probe {
 }
 
 #[test]
+fn iterator_factory_overloads_keep_the_callback_element() {
+    check_direct_callers(
+        r#"import java.util.Collection;
+import java.util.Enumeration;
+import java.util.Iterator;
+import java.util.Optional;
+record Item(int leaf) {}
+class Flow<T> {
+ static <T> Flow<T> from(Iterator<T> values) { return null; }
+ static <T> Flow<T> from(Enumeration<T> values) { return null; }
+ static <T> Flow<T> from(Collection<T> values) { return null; }
+ static <T> Flow<T> from(Optional<T> values) { return null; }
+ static <T> Flow<T> from(T[] values) { return null; }
+ void filter(java.util.function.Predicate<? super T> test) {}
+}
+class Probe {
+ void read(Iterator<Item> input) { Flow.from(input).filter(item -> item.leaf() > 0); }
+}
+"#,
+        "leaf",
+        &[("read", 15)],
+    );
+}
+
+#[test]
 fn enclosing_field_lookup_checks_inherited_shadowing() {
     let source = r#"class Item { int leaf() { return 1; } }
 class Other { int shadowedLeaf() { return 2; } }
