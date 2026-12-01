@@ -220,6 +220,7 @@ def next_check(state: sqlite3.Connection):
 class InvocationOracle:
     READ_ONLY = {"ide_find_class", "ide_find_symbol", "ide_find_file", "ide_find_definition", "ide_find_references",
                  "ide_find_implementations", "ide_type_hierarchy", "ide_search_text", "ide_call_hierarchy"}
+    INDEX_RETRY_DELAYS = (1, 2, 4, 8, 16, 30)
 
     def __init__(self, client: Any, state: sqlite3.Connection, *, metrics=None,
                  max_entries=256, max_bytes=16 * 1024 * 1024):
@@ -245,12 +246,20 @@ class InvocationOracle:
                 self.metrics.record('oracle.disk_decode', time.perf_counter() - started)
                 self.memory.put(key, cached)
                 return cached
-        try:
-            response = self._network_call(tool, arguments)
-        except (McpRemoteError, McpRequestTimeout) as error:
-            self._capture_failure(tool, arguments, error)
-            raise
+        response = self._request_with_index_wait(tool, arguments, self.INDEX_RETRY_DELAYS if reusable else ())
         return self._capture_reply(tool, arguments, response, key)
+
+    def _request_with_index_wait(self, tool, arguments, delays):
+        delays = iter(delays)
+        while True:
+            try:
+                return self._network_call(tool, arguments)
+            except (McpRemoteError, McpRequestTimeout) as error:
+                self._capture_failure(tool, arguments, error)
+                delay = next(delays, None) if isinstance(error, McpRemoteError) and error.index_not_ready() else None
+                if delay is None:
+                    raise
+                time.sleep(delay)
 
     def _capture_failure(self, tool, arguments, error):
         # This runs on the SQLite-owning thread, never on a network worker.
@@ -334,10 +343,17 @@ class InvocationOracle:
                         pending_keys.remove(key)
                         try:
                             network_reply = future.result()
-                        except McpRemoteError as error:
+                        except (McpRemoteError, McpRequestTimeout) as error:
                             self._capture_failure(tool, arguments, error)
-                            first_error = first_error or error
-                            continue
+                            if first_error is not None or not isinstance(error, McpRemoteError) or not error.index_not_ready():
+                                first_error = first_error or error
+                                continue
+                            time.sleep(self.INDEX_RETRY_DELAYS[0])
+                            try:
+                                network_reply = self._request_with_index_wait(tool, arguments, self.INDEX_RETRY_DELAYS[1:])
+                            except (ToolError, OSError, subprocess.TimeoutExpired) as retry_error:
+                                first_error = retry_error
+                                continue
                         except (ToolError, OSError, subprocess.TimeoutExpired) as error:
                             first_error = first_error or error
                             continue
