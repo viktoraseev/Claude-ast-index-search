@@ -3166,7 +3166,7 @@ impl Builder {
             if let InvocationArgument::MethodReference(reference) = input {
                 let callback =
                     java.callback_parameter(&symbol.name, symbol.line, symbol.java_site, index)?;
-                callbacks.push((callback, Some(reference)));
+                callbacks.push((callback, Some(reference), None));
                 continue;
             }
             if let InvocationArgument::Lambda { arity, result } = input {
@@ -3181,7 +3181,7 @@ impl Builder {
                         self.java_source_callback_input(target, signature, 0, *arity, 0)?;
                     }
                 }
-                callbacks.push((callback, result.as_ref()));
+                callbacks.push((callback, result.as_ref(), Some(*arity)));
                 continue;
             }
             let (context, ty) = self.java_invocation_argument(source, input)?;
@@ -3190,7 +3190,7 @@ impl Builder {
                 target, formal, (context, &identity), &mut bindings, false, 0,
             )?;
         }
-        for &(formal, result) in &callbacks {
+        for &(formal, result, arity) in &callbacks {
             let Some(result) = result else {
                 continue;
             };
@@ -3200,15 +3200,42 @@ impl Builder {
                 continue;
             };
             let name = path.rsplit("::").next()?;
-            if !matches!(
+            let slot = if matches!(
                 name,
                 "Function" | "BiFunction" | "UnaryOperator" | "BinaryOperator" | "Supplier"
-            ) || self.java_functional_arity(target, formal).is_none()
+            ) && self.java_functional_arity(target, formal).is_some()
             {
-                continue;
-            }
-            let Some(Some(slot)) = arguments.last() else {
-                continue;
+                let Some(Some(slot)) = arguments.last() else {
+                    continue;
+                };
+                slot
+            } else {
+                let Some(arity) = arity else {
+                    continue;
+                };
+                let Some((method, result)) =
+                    self.java_source_callback_template(target, formal, None, arity, 0)
+                else {
+                    continue;
+                };
+                let Some(slot) = (|| {
+                    let JavaReceiver::Parameter(parameter) = result else {
+                        return None;
+                    };
+                    let declaration = &self.syms[method as usize];
+                    let class = if declaration.kind == "interface" {
+                        method
+                    } else {
+                        self.class_scope(method)?
+                    };
+                    let owner = &self.syms[class as usize];
+                    let java = self.files[owner.file as usize].java.as_ref()?;
+                    let index = java.parameter_index(&owner.name, owner.line, owner.java_site, parameter)?;
+                    arguments.get(index)?.as_ref()
+                })() else {
+                    continue;
+                };
+                slot
             };
             if !self.java_has_method_variable(target, slot) {
                 continue;
@@ -3638,7 +3665,7 @@ impl Builder {
                         && java
                             .callback_parameter(&symbol.name, symbol.line, symbol.java_site, index)
                             .is_some_and(|callback| {
-                                self.java_source_callback_template(target, callback, 0, *arity, 0)
+                                self.java_source_callback_template(target, callback, Some(0), *arity, 0)
                                     .is_some()
                             })
                     {
@@ -8220,7 +8247,7 @@ impl Builder {
         depth: usize,
     ) -> Option<(u32, JavaReceiver)> {
         let (target, template) =
-            self.java_source_callback_template(source, callback, input, inputs, depth)?;
+            self.java_source_callback_template(source, callback, Some(input), inputs, depth)?;
         self.java_member_projection(source, callback, target, template, depth + 1)
     }
 
@@ -8228,7 +8255,7 @@ impl Builder {
         &self,
         source: u32,
         callback: &JavaReceiver,
-        input: usize,
+        input: Option<usize>,
         inputs: usize,
         depth: usize,
     ) -> Option<(u32, &JavaReceiver)> {
@@ -8278,7 +8305,15 @@ impl Builder {
                         && (symbol.name == "apply" || java.bodyless_method(symbol.java_site))
                 })
             {
-                let parameter = Self::java_functional_input(template, input)?;
+                let parameter = match input {
+                    Some(input) => Self::java_functional_input(template, input)?,
+                    None => {
+                        let JavaReceiver::Parameterized { arguments, .. } = template else {
+                            return None;
+                        };
+                        arguments.last()?.as_ref()?
+                    }
+                };
                 return Some((*class, parameter));
             }
             let library_method =
@@ -8342,8 +8377,10 @@ impl Builder {
         if parameters.len() != inputs {
             return None;
         }
-        let template =
-            java.reference_parameter(&symbol.name, symbol.line, symbol.java_site, input)?;
+        let template = match input {
+            Some(input) => java.reference_parameter(&symbol.name, symbol.line, symbol.java_site, input)?,
+            None => java.return_receiver(&symbol.name, symbol.line, symbol.java_site)?,
+        };
         Some((method, template))
     }
 

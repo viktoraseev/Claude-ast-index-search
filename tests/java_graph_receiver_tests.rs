@@ -3296,6 +3296,32 @@ class Probe {
 }
 
 #[test]
+fn source_functional_interfaces_supply_generic_results_from_abstract_methods() {
+    check_direct_callers(
+        r#"record Item(int leaf) {}
+interface Transform<A, B> { B apply(A value); }
+class Option<T> {
+ static <T> Option<T> of(T item) { return new Option<>(); }
+ static <T> Option<T> empty() { return new Option<>(); }
+ void filter(java.util.function.Predicate<? super T> predicate) {}
+}
+class Flow<T> {
+ <R> Flow<R> transform(Transform<? super T, Option<R>> callback) { return null; }
+ Option<T> toOption() { return null; }
+}
+class Probe {
+ void read(Flow<Object> input) {
+  input.transform(raw -> raw instanceof Item item ? Option.of(item) : Option.<Item>empty())
+      .toOption().filter(value -> value.leaf() > 0);
+ }
+}
+"#,
+        "leaf",
+        &[("read", 13)],
+    );
+}
+
+#[test]
 fn enclosing_field_lookup_checks_inherited_shadowing() {
     let source = r#"class Item { int leaf() { return 1; } }
 class Other { int shadowedLeaf() { return 2; } }
