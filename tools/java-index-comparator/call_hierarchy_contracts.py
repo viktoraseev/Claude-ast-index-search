@@ -7,6 +7,7 @@ never supply expected edges. Deep traversal has separate pending contracts.
 """
 from pathlib import Path
 from itertools import islice
+from urllib.parse import unquote, urlparse
 import json
 import re
 import subprocess
@@ -543,7 +544,7 @@ def method_position_owners(fixture, check, known, candidates=None):
         return set()
     page = fixture.state.execute('SELECT coalesce(max(page)+1,0) FROM pages WHERE check_id=?',
                                  (check['id'],)).fetchone()[0]
-    unbound = set()
+    unbound = {}
     for count, (path, site, caller) in enumerate(uncovered_method_sites(fixture, name, known, candidates)):
         if count >= MAX_CALLERS:
             raise UnsupportedHierarchy('method definition probes exceed bounded contract')
@@ -570,7 +571,7 @@ def method_position_owners(fixture, check, known, candidates=None):
         if (target[0], target[1], symbol) == caller:
             # Definition lookup can return the enclosing declaration even
             # when a same-named call uses a different receiver.
-            unbound.add(caller)
+            unbound.setdefault(path, {})[site['line'], site['column']] = caller
         elif symbol == name and all(type(value) is int for value in target[1:]) and target in declarations:
             # An implicit record accessor takes no arguments. IntelliJ can
             # return its component for a generated builder setter of the same name.
@@ -586,8 +587,32 @@ def method_position_owners(fixture, check, known, candidates=None):
         ):
             # A position in the project can point at a usage or another
             # non-callable location. It does not disprove the native edge.
-            unbound.add(caller)
-    return unbound - known
+            unbound.setdefault(path, {})[site['line'], site['column']] = caller
+    attribute = getattr(fixture, 'javac_source_methods', None)
+    if attribute:
+        for path, positions in unbound.items():
+            remaining = {position: caller for position, caller in positions.items() if caller not in known}
+            if not remaining:
+                continue
+            for binding in attribute(path, remaining):
+                position = binding['line'], binding['column']
+                if position not in remaining or binding['name'] != name:
+                    continue
+                uri = urlparse(binding['file'])
+                if uri.scheme != 'file' or uri.netloc:
+                    continue
+                target = Path(unquote(uri.path)).resolve()
+                if not target.is_relative_to(fixture.root):
+                    continue
+                relative = target.relative_to(fixture.root).as_posix()
+                first, last = tuple(binding['first']), tuple(binding['last'])
+                matches = [(line, column) for file, line, column in declarations
+                           if relative == file and first <= (line, column) <= last]
+                if len(matches) == 1:
+                    known.add(remaining[position])
+                    if len(known) > MAX_CALLERS:
+                        raise UnsupportedHierarchy('MCP caller union exceeds bounded contract')
+    return {caller for positions in unbound.values() for caller in positions.values()} - known
 
 
 def constructor_usage(entry, name):

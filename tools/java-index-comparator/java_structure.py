@@ -98,6 +98,19 @@ class JavaStructure:
         value = json.loads(result.stdout)
         return value if isinstance(value, dict) else None
 
+    def source_methods(self, path: Path, positions, source_roots):
+        anchors = ','.join(f'{line}:{column}' for line, column in sorted(set(positions)))
+        command = ['java', '-cp', str(self.classes), 'JavaStructure', '--source-methods',
+                   str(path), anchors, os.pathsep.join(map(str, source_roots))]
+        try:
+            result = subprocess.run(command, capture_output=True, text=True, timeout=30)
+        except subprocess.TimeoutExpired:
+            return []
+        if result.returncode:
+            return []
+        value = json.loads(result.stdout)
+        return value if isinstance(value, list) else []
+
     def close(self):
         atexit.unregister(self.close)
         if self.process.poll() is None:

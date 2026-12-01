@@ -492,6 +492,32 @@ class Probe {
         with patch.object(contracts, 'native_callers', return_value=set()):
             self.assertEqual(self.check_name('leaf')['verdict'], 'fail')
 
+    def test_javac_method_positions_bind_overloads_and_record_accessors_across_files(self):
+        package = self.root / 'sample'
+        package.mkdir(exist_ok=True)
+        (package / 'Item.java').write_text('''package sample;
+public record Item(int count) {
+    public int scale(int value) { return value * 2; }
+    public int scale(String value) { return value.length(); }
+}
+''')
+        (self.root / 'Client.java').write_text('''import sample.Item;
+import java.util.function.IntUnaryOperator;
+class Client {
+    int call(Item item) { return item.scale(1) + item.count(); }
+    IntUnaryOperator reference(Item item) { return item::scale; }
+    int unresolved(Missing item) { return item.scale(1); }
+}
+''')
+        entries = self.fixture.structure('Client.java')
+        sites = {(e['line'], e['column']) for e in entries if e.get('name') in {'scale', 'count'}
+                 and e.get('usage_kind') in {'call', 'method_reference'}}
+        self.assertEqual(len(sites), 4)
+        bindings = self.fixture.javac_source_methods('Client.java', sites)
+        self.assertEqual([(b['line'], b['name'], b['first'][0]) for b in bindings],
+                         [(4, 'scale', 3), (4, 'count', 2), (5, 'scale', 3)])
+        self.assertTrue(all(b['file'] == (package / 'Item.java').as_uri() for b in bindings))
+
     def test_method_positions_confirm_exact_targets_and_identify_enclosing_fallback(self):
         (self.root / 'Probe.java').write_text('class Target {\n'
             ' int leaf() { return 1; } int different() { return 0; }\n'
@@ -521,11 +547,18 @@ class Probe {
         result = self.check_name('leaf')
         self.assertEqual(result['verdict'], 'pass', result['error'])
         target = dict(file='Probe.java', line=5, column=6, symbolName='caller')
-        result = self.check_name('leaf')
+        attributed = self.check_name('leaf')
+        self.assertEqual(attributed['verdict'], 'pass', attributed['error'])
+        with patch.object(contracts, 'native_callers', return_value=set()):
+            lost = self.check_name('leaf')
+        self.assertEqual(lost['verdict'], 'fail', lost['error'])
+        with patch.object(self.fixture, 'javac_source_methods', return_value=[]):
+            result = self.check_name('leaf')
         self.assertEqual(result['verdict'], 'unsupported')
         self.assertIn('enclosing callers', result['error'])
         target = dict(file='Probe.java', line=site['line'], column=site['column'], symbolName='leaf')
-        result = self.check_name('leaf')
+        with patch.object(self.fixture, 'javac_source_methods', return_value=[]):
+            result = self.check_name('leaf')
         self.assertEqual(result['verdict'], 'unsupported')
         self.assertIn('non-callable locations', result['error'])
         different = next(entry for entry in entries if entry['kind'] == 'method' and entry['name'] == 'different')
