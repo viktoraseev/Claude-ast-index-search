@@ -479,12 +479,17 @@ public class JavaStructure {
                 }
             }.scan(unit, null);
             List<String> imports = new ArrayList<>();
-            for (ImportTree declaration : unit.getImports())
-                imports.add(quote(importIdentifier(declaration.getQualifiedIdentifier())));
+            List<String> staticImports = new ArrayList<>();
+            for (ImportTree declaration : unit.getImports()) {
+                String identifier = quote(importIdentifier(declaration.getQualifiedIdentifier()));
+                imports.add(identifier);
+                if (declaration.isStatic()) staticImports.add(identifier);
+            }
             String packageName = unit.getPackageName() == null ? "" : unit.getPackageName().toString();
             return "{\"entries\":[" + String.join(",", entries)
                 + "],\"package\":" + quote(packageName)
-                + ",\"imports\":[" + String.join(",", imports) + "]}";
+                + ",\"imports\":[" + String.join(",", imports) + "]"
+                + ",\"static_imports\":[" + String.join(",", staticImports) + "]}";
         }
     }
 

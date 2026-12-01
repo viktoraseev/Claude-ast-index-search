@@ -1028,16 +1028,19 @@ def super_type_outside_lexical_scope(path, call, types, document):
         not isinstance(item, str) or item.endswith('.*') for item in imports
     ):
         return False
+    static_imports = document.get('static_imports', imports)
     for (target_path, _, _), (owner, _) in types.items():
         qualified = owner.get('qualified_name')
-        if not isinstance(qualified, str) or target_path == path \
-                or any(item.rpartition('.')[2] == call['constructor_type'] for item in imports):
+        if not isinstance(qualified, str) or target_path == path or qualified in imports:
             return False
         if owner.get('top_level') is True:
             if qualified.rpartition('.')[0] in (package, 'java.lang'):
                 return False
         elif owner.get('top_level') is not False or call.get('parent_enclosing_inheritance') is not False:
             # Nested callers can see member types of their enclosing classes.
+            return False
+        elif any(item.rpartition('.')[2] == call['constructor_type'] for item in static_imports):
+            # A single static import can name a type inherited by the qualifying class.
             return False
     return True
 

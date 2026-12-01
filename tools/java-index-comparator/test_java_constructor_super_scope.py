@@ -6,6 +6,7 @@ from unittest.mock import patch
 
 import call_hierarchy_contracts as contracts
 from common import McpRemoteError
+from java_structure import structure_server
 import test_java_constructor_oracle_scope as scopes
 
 
@@ -213,6 +214,24 @@ class Child extends RuntimeException {
         self.assertTrue(any(call.args[1].get('file') == 'Child.java'
                             for call in self.oracle.call.call_args_list
                             if call.args[0] == 'ide_find_definition'))
+
+    def test_single_type_import_of_other_class_does_not_make_nested_target_visible(self):
+        source = self.root / 'Child.java'
+        source.write_text('''package client;
+import external.Item;
+class Child extends Item {}
+''')
+        document = structure_server(self.fixture.database.parent).read(source, document=True)
+        call = next(entry for entry in document['entries'] if entry['name'] == 'super')
+        candidates = {
+            ('Outer.java', 3, 10): ({'qualified_name': 'fixture.Outer.Item', 'top_level': False}, []),
+            ('Item.java', 2, 7): ({'qualified_name': 'fixture.Item', 'top_level': True}, []),
+        }
+        self.assertTrue(contracts.super_type_outside_lexical_scope('Child.java', call, candidates, document))
+
+        source.write_text(source.read_text().replace('import external.Item;', 'import static external.Outer.Item;'))
+        document = structure_server(self.fixture.database.parent).read(source, document=True)
+        self.assertFalse(contracts.super_type_outside_lexical_scope('Child.java', call, candidates, document))
 
     def test_qualified_generic_parent_and_enclosing_instance_keep_super_alias(self):
         source = self.root / 'Probe.java'
