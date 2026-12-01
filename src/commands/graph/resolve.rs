@@ -42,6 +42,12 @@ struct JavaResultBindings {
     explicit: bool,
 }
 
+#[derive(Clone, Copy)]
+enum JavaAncestor<'a> {
+    Indexed(u32),
+    External(&'a str),
+}
+
 thread_local! {
     // Cleared for each reference; repeated unsuccessful chain projections
     // otherwise expand exponentially even with a recursion depth bound.
@@ -2880,14 +2886,16 @@ impl Builder {
                         return None;
                     }
                     let classes = self.java_invocation_classes(target, &formal, None);
-                    let [class] = classes.as_slice() else {
-                        return None;
+                    let ancestor = match classes.as_slice() {
+                        [class] => JavaAncestor::Indexed(*class),
+                        [] if formal.starts_with("java::") => JavaAncestor::External(&formal),
+                        _ => return None,
                     };
                     let value = Self::java_receiver_from_signature(input, 0)?;
                     let (owner, projected) = self.java_ancestor_receiver(
                         input_owner,
                         &value,
-                        *class,
+                        ancestor,
                         0,
                         &mut HashSet::new(),
                     )?;
@@ -3181,7 +3189,7 @@ impl Builder {
                         continue;
                     };
                     let Some((owner, parent)) = self.java_ancestor_receiver(
-                        input_owner, &value, *class, 0, &mut HashSet::new(),
+                        input_owner, &value, JavaAncestor::Indexed(*class), 0, &mut HashSet::new(),
                     ) else {
                         continue;
                     };
@@ -7800,7 +7808,9 @@ impl Builder {
         }
         let class = self.class_scope(target)?;
         let (context, value) =
-            self.java_ancestor_receiver(source, receiver, class, depth + 1, &mut HashSet::new())?;
+            self.java_ancestor_receiver(
+                source, receiver, JavaAncestor::Indexed(class), depth + 1, &mut HashSet::new(),
+            )?;
         self.java_class_projection(context, &value, class, target, template, depth + 1)
     }
 
@@ -7810,7 +7820,7 @@ impl Builder {
         &self,
         source: u32,
         receiver: &JavaReceiver,
-        ancestor: u32,
+        ancestor: JavaAncestor<'_>,
         depth: usize,
         visiting: &mut HashSet<u32>,
     ) -> Option<(u32, JavaReceiver)> {
@@ -7838,7 +7848,7 @@ impl Builder {
             return None;
         };
         let class = *class;
-        if class == ancestor {
+        if matches!(ancestor, JavaAncestor::Indexed(ancestor) if class == ancestor) {
             return Some((context, value));
         }
         if !visiting.insert(class) {
@@ -7855,15 +7865,21 @@ impl Builder {
                 Some(class),
                 Some(TypeReference::Position(site.position)),
             );
-            let [parent] = parents.as_slice() else {
-                continue;
+            let parent = match parents.as_slice() {
+                [parent] if self.parents_of(class).is_some_and(|known| known.contains(parent)) => {
+                    JavaAncestor::Indexed(*parent)
+                }
+                [] => match ancestor {
+                    JavaAncestor::External(path)
+                        if self.java_invocation_identity_at(class, &site.path, 0, Some(site.position))
+                            .as_deref() == Some(path) =>
+                    {
+                        JavaAncestor::External(path)
+                    }
+                    _ => continue,
+                },
+                _ => continue,
             };
-            if !self
-                .parents_of(class)
-                .is_some_and(|parents| parents.contains(parent))
-            {
-                continue;
-            }
             let (owner, projected) =
                 self.java_class_projection(context, &value, class, class, template, depth + 1)?;
             let arguments = match projected {
@@ -7880,13 +7896,17 @@ impl Builder {
                 JavaReceiver::Type(_) => None,
                 _ => continue,
             };
-            let parent_value = JavaReceiver::BoundType {
-                class: *parent,
-                arguments,
+            let candidate = match parent {
+                JavaAncestor::Indexed(parent) => {
+                    let value = JavaReceiver::BoundType { class: parent, arguments };
+                    self.java_ancestor_receiver(owner, &value, ancestor, depth + 1, visiting)
+                }
+                JavaAncestor::External(path) => arguments.map(|arguments| (
+                    owner,
+                    JavaReceiver::Parameterized { path: path.to_owned(), arguments },
+                )),
             };
-            if let Some(candidate) =
-                self.java_ancestor_receiver(owner, &parent_value, ancestor, depth + 1, visiting)
-            {
+            if let Some(candidate) = candidate {
                 if found
                     .as_ref()
                     .is_some_and(|previous| !Self::java_same_projection(previous, &candidate))

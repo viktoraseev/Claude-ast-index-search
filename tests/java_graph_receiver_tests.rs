@@ -3624,6 +3624,25 @@ class Probe {
 }
 
 #[test]
+fn generic_callbacks_infer_through_unindexed_library_ancestors() {
+    check_direct_callers(
+        r#"import java.util.function.Function;
+record Item(int leaf) {}
+interface Named<T> extends Function<String, T> {}
+interface Nested<T> extends Named<T> {}
+class Probe {
+ static <T> int bind(Function<String, T> produce, Function<T, Integer> use) { return 0; }
+ int read(Nested<Item> produce) {
+  return bind(produce, item -> item.leaf());
+ }
+}
+"#,
+        "leaf",
+        &[("read", 7)],
+    );
+}
+
+#[test]
 fn iterator_callbacks_keep_the_element_type_through_source_subtypes() {
     check_direct_callers(
         r#"import java.util.*;
