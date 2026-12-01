@@ -593,12 +593,13 @@ public class JavaStructure {
 
     /** Attribute requested Java call sites in one compilation of the caller. */
     static String sourceMethods(Path file, Set<String> sites, String sourcePath) throws IOException {
+        final int maxErrors = 20000;
         var compiler = ToolProvider.getSystemJavaCompiler();
         var diagnostics = new DiagnosticCollector<JavaFileObject>();
         try (var manager = compiler.getStandardFileManager(diagnostics, null, null)) {
             manager.setLocationFromPaths(StandardLocation.CLASS_PATH, List.of());
             manager.setLocationFromPaths(StandardLocation.SOURCE_PATH, List.of());
-            var options = new ArrayList<>(List.of("-proc:none", "-Xmaxerrs", "10000", "--enable-preview",
+            var options = new ArrayList<>(List.of("-proc:none", "-Xmaxerrs", Integer.toString(maxErrors), "--enable-preview",
                 "--source", Integer.toString(Runtime.version().feature())));
             if (!sourcePath.isEmpty()) options.addAll(List.of("-sourcepath", sourcePath));
             var task = (JavacTask) compiler.getTask(null, manager, diagnostics,
@@ -610,7 +611,7 @@ public class JavaStructure {
             var source = unit.getSourceFile().getCharContent(true).toString();
             var errors = diagnostics.getDiagnostics().stream()
                 .filter(d -> d.getKind() == Diagnostic.Kind.ERROR).toList();
-            if (errors.size() >= 10000 || errors.stream().anyMatch(d -> d.getSource() == null || d.getPosition() < 0))
+            if (errors.size() >= maxErrors || errors.stream().anyMatch(d -> d.getSource() == null || d.getPosition() < 0))
                 return "[]";
             List<String> matches = new ArrayList<>();
             new TreePathScanner<Void, Void>() {
