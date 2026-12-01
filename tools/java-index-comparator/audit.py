@@ -201,6 +201,9 @@ def next_check(state: sqlite3.Connection):
         ORDER BY (feature='outline' OR feature GLOB 'outline:*'),feature,subject LIMIT 1""", parameters).fetchone()
     if check is None:
         return None
+    if check['feature'] == 'module-route':
+        if child := arc_module_contracts.pending_target_route(state):
+            return child
     acceptance = next((policy for policy in PARENT_POLICIES
                        if check['feature'] == policy.FEATURE), None)
     if acceptance is not None:
@@ -2024,6 +2027,11 @@ class Fixture:
             mobile_contracts.inventory(self.state, self.root)
             self._inventory_ready = True
         feature = check['feature']
+        if feature == 'module-route' and module_contracts.arc_primary_scope(self.state):
+            if self._arc_module_graph is None:
+                self._arc_module_graph = arc_module_contracts.load_graph(self)
+            if self._arc_module_graph[0]:
+                return arc_module_contracts.verify_target_routes(self, self._arc_module_graph[0])
         if feature == arc_module_contracts.FEATURE or (
                 feature in module_contracts.ARC_PRIMARY_FEATURES and module_contracts.arc_primary_scope(self.state)):
             if self._arc_module_results is None:

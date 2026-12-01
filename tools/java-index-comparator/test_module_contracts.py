@@ -73,7 +73,7 @@ class ModuleContracts(unittest.TestCase):
             self.assertEqual(self.state.execute(
                 'SELECT status FROM coverage WHERE feature=?', (feature,)).fetchone()[0], 'implemented')
         self.assertEqual(self.state.execute(
-            "SELECT status FROM coverage WHERE feature='module-route'").fetchone()[0], 'pending')
+            "SELECT status FROM coverage WHERE feature='module-route'").fetchone()[0], 'implemented')
         cli = self.fixture.cli
 
         def incorrect_total(*args):
@@ -99,11 +99,18 @@ class ModuleContracts(unittest.TestCase):
         routes = self.state.execute('SELECT * FROM checks WHERE feature=? ORDER BY subject',
                                     (arc_module_contracts.ROUTE_FEATURE,)).fetchall()
         self.assertEqual([route['subject'] for route in routes], ['app', 'fake', 'lib', 'unrelated'])
+        self.assertEqual(arc_module_contracts.pending_target_route(self.state)['id'], routes[0]['id'])
         for route in routes:
             self.fixture.evaluate(route)
         self.assertEqual(self.state.execute(
             'SELECT count(*) FROM checks WHERE feature=? AND verdict=?',
             (arc_module_contracts.ROUTE_FEATURE, 'pass')).fetchone()[0], 4)
+        self.evaluate('module-route')
+        with self.state:
+            self.state.execute("UPDATE checks SET status='pending' WHERE id=?", (routes[-1]['id'],))
+        self.evaluate('module-route')
+        self.assertEqual(self.state.execute('SELECT verdict FROM checks WHERE id=?', (routes[-1]['id'],)).fetchone()[0],
+                         'pass')
 
         def incorrect_kind_filter(*args):
             output = cli(*args)
@@ -126,6 +133,7 @@ class ModuleContracts(unittest.TestCase):
             self.fixture.evaluate(routes[0])
         self.assertEqual(self.state.execute(
             'SELECT verdict FROM checks WHERE id=?', (routes[0]['id'],)).fetchone()[0], 'fail')
+        self.evaluate('module-route', 'unsupported')
 
         def ignores_zero_depth(*args):
             if args[0] == 'module-route' and '--max-depth' in args:

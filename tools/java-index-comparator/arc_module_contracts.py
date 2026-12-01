@@ -3,6 +3,7 @@
 from pathlib import Path
 from collections import defaultdict
 import hashlib
+import json
 import re
 import shutil
 import subprocess
@@ -17,6 +18,7 @@ REASON = ('independent ya.make inventory and literal PEERDIR declarations; '
           'JSON and text CLI module listing and forward/reverse edges')
 ROUTE_REASON = ('independent simple paths over literal PEERDIR edges, shortest routes, '
                 'all unreachable pairs, kind filters and CLI limits')
+TARGET_ROUTE_REASON = 'executed route matrix for every module in the exact literal Arc graph'
 UNUSED_REASON = 'independent literal PEERDIR identities and strict-mode usage accounting'
 DESCRIPTORS = "path='ya.make' OR path LIKE '%/ya.make'"
 TOKEN = re.compile(r"""#[^\n]*|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[()]|[^()\s#'"]+""")
@@ -45,12 +47,52 @@ def plan(state, root):
             state.execute('INSERT OR IGNORE INTO checks(id,feature,subject) VALUES (?,?,?)',
                           (stable_id({'feature': FEATURE, 'subject': SUBJECT}), FEATURE, SUBJECT))
             if names:
+                from module_contracts import arc_primary_scope
+                if arc_primary_scope(state):
+                    state.execute('INSERT OR REPLACE INTO coverage VALUES (?,?,?)',
+                                  ('module-route', 'implemented', TARGET_ROUTE_REASON))
                 for feature, reason in ((ROUTE_FEATURE, ROUTE_REASON), (UNUSED_FEATURE, UNUSED_REASON)):
                     state.execute('INSERT OR REPLACE INTO coverage VALUES (?,?,?)',
                                   (feature, 'implemented', reason))
                     state.executemany('INSERT OR IGNORE INTO checks(id,feature,subject) VALUES (?,?,?)',
                                       ((stable_id({'feature': feature, 'subject': name}),
                                         feature, name) for name in names))
+
+
+def pending_target_route(state):
+    planned = state.execute("SELECT reason FROM coverage WHERE feature='module-route'").fetchone()
+    if planned is not None and planned[0] == TARGET_ROUTE_REASON:
+        return state.execute("SELECT * FROM checks WHERE feature=? AND status='pending' ORDER BY subject LIMIT 1",
+                             (ROUTE_FEATURE,)).fetchone()
+
+
+def verify_target_routes(fixture, modules):
+    from audit import Unsupported
+
+    proved = set()
+    for origin in sorted(modules):
+        case_id = stable_id({'feature': ROUTE_FEATURE, 'subject': origin})
+        row = fixture.state.execute('SELECT * FROM checks WHERE id=?', (case_id,)).fetchone()
+        if row is None:
+            with fixture.state:
+                fixture.state.execute('INSERT INTO checks(id,feature,subject) VALUES (?,?,?)',
+                                      (case_id, ROUTE_FEATURE, origin))
+            row = fixture.state.execute('SELECT * FROM checks WHERE id=?', (case_id,)).fetchone()
+        if row['status'] != 'complete':
+            # A standalone replay starts without the child verdicts.
+            fixture.evaluate(row)
+            row = fixture.state.execute('SELECT * FROM checks WHERE id=?', (case_id,)).fetchone()
+        if row['feature'] != ROUTE_FEATURE or row['subject'] != origin or row['verdict'] != 'pass' or row['error']:
+            raise Unsupported('Arc route matrix has unresolved module checks')
+        expected = json.loads(row['expected_json'] or '{}')
+        actual = json.loads(row['actual_json'] or '{}')
+        diff = json.loads(row['diff_json'] or '{}')
+        if expected.get('source') != ROUTE_REASON or actual.get('pairs') != len(modules) + 2 \
+                or diff != {'missing': [], 'unexpected': []}:
+            raise Unsupported('Arc route result does not prove all module pairs')
+        proved.add((origin, actual['pairs']))
+    expected = {(origin, len(modules) + 2) for origin in modules}
+    return {'source': TARGET_ROUTE_REASON, 'modules': len(modules)}, {'modules': len(proved)}, expected, proved
 
 
 def literal_peers(source):
