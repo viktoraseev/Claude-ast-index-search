@@ -7934,6 +7934,32 @@ impl Builder {
         }
         let (context, value) = self.java_declared_receiver(source, receiver, depth + 1)?;
         let classes = self.java_receiver_classes(context, &value, depth + 1);
+        if classes.is_empty() {
+            if let (
+                JavaAncestor::External(parent),
+                JavaReceiver::Parameterized { path, arguments },
+            ) = (ancestor, &value)
+            {
+                let path = self.java_invocation_identity(context, path, 0)?;
+                let carries_element = matches!(
+                    (path.as_str(), parent),
+                    ("java::util::List" | "java::util::Set", "java::util::Collection")
+                        | (
+                            "java::util::List" | "java::util::Set" | "java::util::Collection",
+                            "java::lang::Iterable"
+                        )
+                );
+                if carries_element && arguments.len() == 1 {
+                    return Some((
+                        context,
+                        JavaReceiver::Parameterized {
+                            path: parent.to_owned(),
+                            arguments: arguments.clone(),
+                        },
+                    ));
+                }
+            }
+        }
         let [class] = classes.as_slice() else {
             return None;
         };

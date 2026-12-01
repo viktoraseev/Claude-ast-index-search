@@ -3682,6 +3682,31 @@ class Probe {
 }
 
 #[test]
+fn generic_search_result_flows_through_local_initializer() {
+    check_direct_callers(
+        r#"import java.util.Collection;
+import java.util.function.Predicate;
+record Item(int leaf) {}
+class Search<T> {
+ static <E> Search<E> from(Collection<E> values) { return null; }
+ Result<T> find(Predicate<? super T> predicate) { return null; }
+}
+class Result<T> {
+ T get() { return null; }
+}
+class Probe {
+ int read(Collection<Item> items) {
+   var item = Search.from(items.stream().toList()).find(value -> true).get();
+   return item.leaf();
+ }
+}
+"#,
+        "leaf",
+        &[("read", 12)],
+    );
+}
+
+#[test]
 fn iterator_callbacks_keep_the_element_type_through_source_subtypes() {
     check_direct_callers(
         r#"import java.util.*;
