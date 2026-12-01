@@ -3415,6 +3415,42 @@ fn generated_getter_type_arguments_keep_their_declaring_nested_scope() {
 }
 
 #[test]
+fn generic_collection_factory_beats_its_varargs_overload() {
+    check_direct_callers(
+        r#"import java.util.Collection;
+import java.util.LinkedHashMap;
+import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
+record Item(int leaf) {}
+class Sequence<T> {
+ static <E> Sequence<E> of(Collection<E> values) { return null; }
+ static <E> Sequence<E> of(Sequence<E> values) { return values; }
+ @SafeVarargs static <E> Sequence<E> of(E... values) { return null; }
+ static Sequence<Integer> of(int value) { return null; }
+ Sequence<T> filter(java.util.function.Predicate<? super T> predicate) { return this; }
+ T first() { return null; }
+}
+class Probe {
+ int fromMap(Map<String, Item> items) {
+  return Sequence.of(items.values()).filter(item -> item.leaf() > 0).first().leaf();
+ }
+ int fromCollection(Collection<Item> items) {
+  return Sequence.of(items).filter(item -> item.leaf() > 0).first().leaf();
+ }
+ int fromLinked(LinkedHashMap<String, Item> items) {
+  return Sequence.of(items.values()).filter(item -> item.leaf() > 0).first().leaf();
+ }
+ int fromConcurrent(ConcurrentHashMap<String, Item> items) {
+  return Sequence.of(items.values()).filter(item -> item.leaf() > 0).first().leaf();
+ }
+}
+"#,
+        "leaf",
+        &[("fromMap", 15), ("fromCollection", 18), ("fromLinked", 21), ("fromConcurrent", 24)],
+    );
+}
+
+#[test]
 fn generic_callback_parameters_bind_to_sibling_invocation_arguments() {
     check_direct_callers(
         r#"import java.util.function.BiFunction;
@@ -3462,6 +3498,122 @@ class Probe {
 "#,
         "leaf",
         &[("direct", 6), ("inherited", 7), ("split", 9)],
+    );
+}
+
+#[test]
+fn scalar_generic_factory_uses_a_class_literal_argument() {
+    check_direct_callers(
+        r#"record Item(int leaf) {}
+class Factory {
+ static <T> T load(Class<T> type) { return null; }
+ static <T> T verify(T value) { return value; }
+}
+class Probe {
+ int read() {
+  var value = Factory.load(Item.class);
+  return Factory.verify(value).leaf();
+ }
+}
+"#,
+        "leaf",
+        &[("read", 7)],
+    );
+}
+
+#[test]
+fn generic_factory_results_keep_boxed_primitive_arguments() {
+    check_direct_callers(
+        r#"record Item(int leaf) {}
+class Other {}
+class Box<T> {
+ static <T> Box<T> of(T value) { return null; }
+ static <T> T scalar(T value) { return value; }
+ T get() { return null; }
+}
+class Probe {
+ Item make(Long value) { return new Item(0); }
+ Other make(String value) { return new Other(); }
+ int primitive() { return make(Box.of(1L).get()).leaf(); }
+ int boxed(Long value) { return make(Box.of(value).get()).leaf(); }
+ int scalar() { return make(Box.scalar(1L)).leaf(); }
+}
+"#,
+        "leaf",
+        &[("primitive", 11), ("boxed", 12), ("scalar", 13)],
+    );
+}
+
+#[test]
+fn reflective_constructor_instances_keep_their_declared_type() {
+    check_direct_callers(
+        r#"import java.lang.reflect.Constructor;
+record Item(int leaf) {}
+class Probe {
+ int direct(Constructor<Item> constructor) throws ReflectiveOperationException {
+  var value = constructor.newInstance(1);
+  return value.leaf();
+ }
+ int chained(Class<Item> kind) throws ReflectiveOperationException {
+  var value = kind.getDeclaredConstructor(int.class).newInstance(1);
+  return value.leaf();
+ }
+ int captured(Class<? extends Item> kind) throws ReflectiveOperationException {
+  var value = kind.getDeclaredConstructor(int.class).newInstance(1);
+  return value.leaf();
+ }
+ int restricted(Class<?> kind) throws ReflectiveOperationException {
+  var narrowed = kind.asSubclass(Item.class);
+  return narrowed.getDeclaredConstructor(int.class).newInstance(1).leaf();
+ }
+ int dynamic(String binaryName) throws ReflectiveOperationException {
+  var narrowed = Class.forName(binaryName, false, Item.class.getClassLoader()).asSubclass(Item.class);
+  return narrowed.getDeclaredConstructor(int.class).newInstance(1).leaf();
+ }
+}
+"#,
+        "leaf",
+        &[("direct", 4), ("chained", 8), ("captured", 12), ("restricted", 16), ("dynamic", 20)],
+    );
+}
+
+#[test]
+fn applying_jdk_functions_keeps_the_declared_result_type() {
+    check_direct_callers(
+        r#"import java.util.function.BinaryOperator;
+import java.util.function.BiFunction;
+import java.util.function.Function;
+import java.util.function.UnaryOperator;
+record Item(int leaf) {}
+class Probe {
+ int unary(UnaryOperator<Item> operation, Item item) { return operation.apply(item).leaf(); }
+ int binary(BinaryOperator<Item> operation, Item item) { return operation.apply(item, item).leaf(); }
+ int single(Function<String, Item> operation) { return operation.apply("key").leaf(); }
+ int pair(BiFunction<String, Integer, Item> operation) { return operation.apply("key", 1).leaf(); }
+}
+"#,
+        "leaf",
+        &[("unary", 7), ("binary", 8), ("single", 9), ("pair", 10)],
+    );
+}
+
+#[test]
+fn compute_if_absent_keeps_the_declared_map_value_type() {
+    check_direct_callers(
+        r#"import java.util.Map;
+record Item(int leaf) {}
+interface Items<K, V> extends Map<K, V> {}
+class Probe {
+ int direct(Map<String, Item> items) {
+  return items.computeIfAbsent("key", key -> new Item(0)).leaf();
+ }
+ int inherited(Items<String, Item> items) {
+  return items.computeIfAbsent("key", key -> new Item(0)).leaf();
+ }
+}
+"#,
+        "leaf",
+        &[("direct", 5), ("inherited", 8)],
     );
 }
 

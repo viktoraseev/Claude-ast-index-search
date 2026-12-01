@@ -180,6 +180,7 @@ pub(super) enum JavaReceiver {
         path: String,
         arguments: Vec<Option<JavaReceiver>>,
     },
+    UpperBound(Box<JavaReceiver>),
     Array(Option<String>),
     /// Each dimension preserves its element's generic and lexical identity.
     ArrayOf(Box<JavaReceiver>),
@@ -1187,10 +1188,14 @@ fn generic_receiver_with_ground_target(
     let arguments = arguments
         .named_children(&mut cursor)
         .map(|argument| {
+            let mut retain_bound = false;
             let argument = if argument.kind() == "wildcard" {
+                retain_bound = !ground_target
+                    && matches!(path.rsplit("::").next(), Some("Class" | "Constructor"))
+                    && argument.children(&mut argument.walk()).any(|child| child.kind() == "extends");
                 // An implicitly typed lambda uses the non-wildcard
                 // parameterization of its target functional interface.
-                if !ground_target
+                if (!ground_target && !retain_bound)
                     || !argument
                         .children(&mut argument.walk())
                         .any(|child| matches!(child.kind(), "extends" | "super"))
@@ -1204,7 +1209,7 @@ fn generic_receiver_with_ground_target(
             } else {
                 argument
             };
-            generic_receiver_at(argument, owner, source, depth + 1, preserve_parameters).or_else(
+            let receiver = generic_receiver_at(argument, owner, source, depth + 1, preserve_parameters).or_else(
                 || {
                     type_name(argument, source)
                         .filter(|path| {
@@ -1216,7 +1221,12 @@ fn generic_receiver_with_ground_target(
                         })
                         .map(JavaReceiver::Type)
                 },
-            )
+            )?;
+            Some(if retain_bound {
+                JavaReceiver::UpperBound(Box::new(receiver))
+            } else {
+                receiver
+            })
         })
         .collect();
     Some(JavaReceiver::Parameterized { path, arguments })
@@ -2739,6 +2749,19 @@ fn expression_receiver(
                 generic_receiver(ty, owner, source).unwrap_or_else(|| typed(type_name(ty, source))),
                 dimensions,
             )
+        }
+        "class_literal" => {
+            let Some(ty) = node.named_children(&mut node.walk()).find(|child| !child.is_extra()) else {
+                return JavaReceiver::Unknown;
+            };
+            if !matches!(ty.kind(), "type_identifier" | "scoped_type_identifier" | "array_type") {
+                return JavaReceiver::Unknown;
+            }
+            JavaReceiver::Parameterized {
+                path: "java::lang::Class".to_owned(),
+                arguments: vec![generic_receiver(ty, owner, source)
+                    .or_else(|| type_name(ty, source).map(JavaReceiver::Type))],
+            }
         }
         "object_creation_expression" | "cast_expression" => node
             .child_by_field_name("type")
