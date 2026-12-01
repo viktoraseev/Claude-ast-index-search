@@ -309,13 +309,18 @@ def verify_routes(fixture, modules, edges, origin):
         by_target[unreachable] = []
     by_target[origin] = [(origin,)] if (origin, origin) in edges else []
     route_count += len(by_target[origin])
+    absent = '__audit_absent_arc_module__'
+    while absent in modules:
+        absent += '_'
+    by_target[absent] = []
 
     expected, actual = set(), set()
     for target, routes in sorted(by_target.items()):
         routes.sort(key=lambda route: (len(route), route))
-        empty_reason = ('self' if target == origin else 'unreachable') if not routes else None
+        empty_reason = None if routes else ('missing_module_to' if target == absent else
+                                           'self' if target == origin else 'unreachable')
         shortest = [route for route in routes if len(route) == len(routes[0])]
-        filtered_reason = 'self' if target == origin else 'kind_filter' if routes else 'unreachable'
+        filtered_reason = 'self' if target == origin else 'kind_filter' if routes else empty_reason
         full_cap = len(routes) + 1
         cases = [
             ('all', ('--all', '--max-paths', str(full_cap)), routes, len(routes), False, empty_reason),
@@ -325,9 +330,17 @@ def verify_routes(fixture, modules, edges, origin):
         ]
         if len(routes) > 1:
             cases.append(('limited', ('--all', '--max-paths', '1'), routes, 1, True, None))
+        if routes:
+            cases.append(('zero-paths', ('--all', '--max-paths', '0'), [], 0, True, 'truncated_max_paths'))
+        for depth in (0, 1, 2):
+            limited = [route for route in routes if len(route) <= depth]
+            depth_reason = None if limited else (empty_reason or 'unreachable')
+            cases.append((f'depth-{depth}', ('--all', '--max-depth', str(depth),
+                                            '--max-paths', str(full_cap)),
+                          limited, len(limited), False, depth_reason))
         for mode, flags, candidates, count, bounded, reason in cases:
-            result = fixture.cli('module-route', '--from', origin, '--to', target,
-                                 '--max-depth', str(len(modules)), *flags)
+            default_depth = () if '--max-depth' in flags else ('--max-depth', str(len(modules)))
+            result = fixture.cli('module-route', '--from', origin, '--to', target, *default_depth, *flags)
             actual_paths = result.get('paths')
             if not isinstance(actual_paths, list):
                 raise Unsupported('invalid literal PEERDIR route response')
@@ -339,6 +352,7 @@ def verify_routes(fixture, modules, edges, origin):
                         result.get('truncation_reason'), result.get('empty_reason')))
             expected.add((*key, 'length', count))
             actual.add((*key, 'length', len(actual_paths)))
+            ordered = mode == 'all' or mode.startswith('depth-')
             for index, route in enumerate(actual_paths):
                 current = origin
                 seen = []
@@ -350,7 +364,12 @@ def verify_routes(fixture, modules, edges, origin):
                 if current != target or route['length'] != len(seen):
                     raise Unsupported('invalid CLI literal PEERDIR path length or destination')
                 path = tuple(seen)
-                actual.add((*key, 'path', index, path if mode == 'all' else path in candidates))
+                actual.add((*key, 'path', index, path if ordered else path in candidates))
             for index, route in enumerate(candidates[:count]):
-                expected.add((*key, 'path', index, route if mode == 'all' else True))
+                expected.add((*key, 'path', index, route if ordered else True))
+    result = fixture.cli('module-route', '--from', absent, '--to', origin)
+    expected.add(('missing-from', absent, origin, 0, False, None, 'missing_module_from', ()))
+    actual.add(('missing-from', result.get('from'), result.get('to'), result.get('count'),
+                result.get('truncated'), result.get('truncation_reason'), result.get('empty_reason'),
+                tuple(result['paths']) if result.get('paths') == [] else None))
     return {'source': ROUTE_REASON, 'simple_paths': route_count}, {'pairs': len(by_target)}, expected, actual

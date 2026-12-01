@@ -114,6 +114,18 @@ class ModuleContracts(unittest.TestCase):
             self.fixture.evaluate(routes[0])
         self.assertEqual(self.state.execute(
             'SELECT verdict FROM checks WHERE id=?', (routes[0]['id'],)).fetchone()[0], 'fail')
+
+        def ignores_zero_depth(*args):
+            if args[0] == 'module-route' and '--max-depth' in args:
+                depth = args.index('--max-depth') + 1
+                if args[depth] == '0':
+                    return cli(*args[:depth], '1', *args[depth + 1:])
+            return cli(*args)
+
+        with patch.object(self.fixture, 'cli', side_effect=ignores_zero_depth):
+            self.fixture.evaluate(routes[0])
+        self.assertEqual(self.state.execute(
+            'SELECT verdict FROM checks WHERE id=?', (routes[0]['id'],)).fetchone()[0], 'fail')
         unused = self.state.execute('SELECT * FROM checks WHERE feature=? ORDER BY subject',
                                     (arc_module_contracts.UNUSED_FEATURE,)).fetchall()
         self.assertEqual([check['subject'] for check in unused], ['app', 'fake', 'lib'])
