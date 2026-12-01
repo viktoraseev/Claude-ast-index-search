@@ -2717,7 +2717,8 @@ impl Builder {
         match template {
             JavaReceiver::Parameter(parameter) => predicate(parameter),
             JavaReceiver::ArrayOf(element) => Self::java_type_variable_matches(element, predicate),
-            JavaReceiver::Parameterized { arguments, .. } => arguments
+            JavaReceiver::Parameterized { arguments, .. }
+            | JavaReceiver::BoundType { arguments: Some(arguments), .. } => arguments
                 .iter()
                 .flatten()
                 .any(|argument| Self::java_type_variable_matches(argument, predicate)),
@@ -2920,6 +2921,17 @@ impl Builder {
             }
             JavaReceiver::Type(path) => {
                 (self.java_invocation_identity(target, path, 0)? == input).then_some(())
+            }
+            JavaReceiver::BoundType { class, arguments } => {
+                let path = &self.syms[*class as usize].qual;
+                let Some(arguments) = arguments else {
+                    return (path == input).then_some(());
+                };
+                let template = JavaReceiver::Parameterized {
+                    path: path.clone(),
+                    arguments: arguments.clone(),
+                };
+                self.java_match_result_slot(target, &template, (input_owner, input), bindings, invariant, depth)
             }
             _ => None,
         }
@@ -3319,6 +3331,7 @@ impl Builder {
                 continue;
             };
             let name = path.rsplit("::").next()?;
+            let projected;
             let slot = if matches!(
                 name,
                 "Function" | "BiFunction" | "UnaryOperator" | "BinaryOperator" | "Supplier"
@@ -3334,24 +3347,11 @@ impl Builder {
                 else {
                     continue;
                 };
-                let Some(slot) = (|| {
-                    let JavaReceiver::Parameter(parameter) = result else {
-                        return None;
-                    };
-                    let declaration = &self.syms[method as usize];
-                    let class = if declaration.kind == "interface" {
-                        method
-                    } else {
-                        self.class_scope(method)?
-                    };
-                    let owner = &self.syms[class as usize];
-                    let java = self.files[owner.file as usize].java.as_ref()?;
-                    let index = java.parameter_index(&owner.name, owner.line, owner.java_site, parameter)?;
-                    arguments.get(index)?.as_ref()
-                })() else {
+                let Some((_, slot)) = self.java_member_projection(target, formal, method, result, 0) else {
                     continue;
                 };
-                slot
+                projected = slot;
+                &projected
             };
             if !self.java_has_method_variable(target, slot) {
                 continue;

@@ -3577,6 +3577,26 @@ class Probe {
 }
 
 #[test]
+fn generic_callback_parameters_follow_parameterized_source_interface_returns() {
+    check_direct_callers(
+        r#"import java.util.function.Function;
+record Box<T>(T value) {}
+record Leaf(int leaf) {}
+record First() { Box<Box<Leaf>> convert() { return null; } }
+interface Transform<A, B> { Box<Box<B>> apply(A value); }
+class Probe {
+ static <A,B,R> R bind(A item, Transform<A,B> transform, Function<B,R> result) { return null; }
+ int read(First item) {
+  return bind(item, First::convert, value -> value.leaf());
+ }
+}
+"#,
+        "leaf",
+        &[("read", 8)],
+    );
+}
+
+#[test]
 fn iterator_callbacks_keep_the_element_type_through_source_subtypes() {
     check_direct_callers(
         r#"import java.util.*;
