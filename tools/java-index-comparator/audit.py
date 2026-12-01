@@ -711,10 +711,12 @@ class Fixture:
                            if (candidate := Path(item).resolve()).is_relative_to(self.root)]
             available = list(dict.fromkeys([*roots, *model_roots]))
             document = server.read(path, document=True)
+            imported_roots = {}
             for name in document['imports']:
                 parts = name.split('.')
+                matches_for_import = set()
                 if parts[-1] == '*':
-                    roots.extend(base for base in available if base.joinpath(*parts[:-1]).is_dir())
+                    matches_for_import.update(base for base in available if base.joinpath(*parts[:-1]).is_dir())
                     parts.pop()
                 while len(parts) > 1:
                     suffix = Path(*parts).with_suffix('.java')
@@ -722,10 +724,30 @@ class Fixture:
                     if len(matches) > 1:
                         return None
                     if matches:
-                        roots.extend(matches)
+                        matches_for_import.update(matches)
                         break
                     parts.pop()
-        return server.this_constructor(path, line, column, list(dict.fromkeys(roots)))
+                imported_roots[name.rsplit('.', 1)[-1]] = (
+                    imported_roots.get(name.rsplit('.', 1)[-1], set()) | matches_for_import)
+                roots.extend(sorted(matches_for_import))
+        binding = server.this_constructor(path, line, column, list(dict.fromkeys(roots)))
+        if binding is not None or not row:
+            return binding
+        enclosing_types = [entry for entry in document['entries']
+                           if entry.get('type_kind') and entry['line'] <= line <= entry['end_line']]
+        if not enclosing_types:
+            return None
+        owner = max(enclosing_types, key=lambda entry: (entry['line'], -entry['end_line']))
+        lines = path.read_text().splitlines()
+        owner_source = '\n'.join(lines[owner['line'] - 1:owner['end_line']])
+        identifiers = set(re.findall(r'[\w$]+', owner_source))
+        package = Path(*document['package'].split('.'))
+        selected = {base for base in model_roots if (base / package).is_dir()}
+        for name in identifiers | {'*'}:
+            selected.update(imported_roots.get(name, ()))
+        if not selected or selected == set(roots):
+            return None
+        return server.this_constructor(path, line, column, sorted(selected))
 
     def native_navigation_items(self, items: list[dict[str, Any]]) -> list[dict[str, Any]]:
         excluded = Counter()

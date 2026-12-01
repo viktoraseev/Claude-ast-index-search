@@ -6,6 +6,7 @@ from unittest.mock import patch
 import test_call_hierarchy_contracts as base_contracts
 import call_hierarchy_contracts as contracts
 from common import canonical_json
+from java_structure import structure_server
 from replay import constructor_source_correction
 
 
@@ -251,6 +252,43 @@ class Unrelated { MissingDependency value; }
             (check['id'],)).fetchone()[0])
         self.assertEqual([(line, arity) for line, _, arity in proof['constructors']], [(3, 2)])
         self.assertEqual(owners, contracts.native_callers(self.fixture, check))
+
+    def test_constructor_probe_retries_with_roots_used_by_enclosing_type(self):
+        dependency = self.root / 'dependency'
+        api = dependency / 'api'
+        api.mkdir(parents=True)
+        (api / 'Value.java').write_text('package api; public class Value {}')
+        unrelated = self.root / 'unrelated'
+        other = unrelated / 'other'
+        other.mkdir(parents=True)
+        (other / 'Unused.java').write_text('package other; public class Unused {}')
+        package = self.root / 'sample'
+        package.mkdir()
+        (package / 'Probe.java').write_text('''package sample;
+import api.Value;
+import other.Unused;
+class Probe {
+ static class Item {
+  Item() { this(new Value()); }
+  Item(Value value) {}
+  Item(String value) {}
+ }
+}
+''')
+        self.state.execute('INSERT INTO metadata VALUES (?,?)', (
+            'java_model_source_roots', canonical_json([str(dependency), str(unrelated)])))
+        server = structure_server(self.fixture.database.parent)
+        resolve = server.this_constructor
+
+        def constructor(path, line, column, roots):
+            return None if unrelated in roots else resolve(path, line, column, roots)
+
+        with patch.object(server, 'this_constructor', side_effect=constructor) as compiler:
+            binding = self.fixture.javac_this_constructor('sample/Probe.java', 6, 12)
+        self.assertEqual(binding['first'][0], 7)
+        self.assertEqual(compiler.call_count, 2)
+        self.assertIn(dependency, compiler.call_args.args[-1])
+        self.assertNotIn(unrelated, compiler.call_args.args[-1])
 
     def test_enclosing_record_constructor_binding_recognizes_implicit_canonical_target(self):
         (self.root / 'Probe.java').write_text('''record Item(String value) {
