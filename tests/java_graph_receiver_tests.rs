@@ -3322,6 +3322,27 @@ class Probe {
 }
 
 #[test]
+fn source_functional_interfaces_supply_generic_results_from_method_references() {
+    check_direct_callers(
+        r#"record Leaf(int value) {}
+record Item(Leaf leaf) {}
+interface Transform<A, B> { B apply(A value); }
+class Flow<T> {
+ <R> Flow<R> map(Transform<? super T, R> callback) { return null; }
+ boolean contains(java.util.function.Predicate<? super T> test) { return false; }
+}
+class Probe {
+ boolean read(Flow<Item> input) {
+  return input.map(Item::leaf).contains(leaf -> leaf.value() > 0);
+ }
+}
+"#,
+        "value",
+        &[("read", 9)],
+    );
+}
+
+#[test]
 fn enclosing_field_lookup_checks_inherited_shadowing() {
     let source = r#"class Item { int leaf() { return 1; } }
 class Other { int shadowedLeaf() { return 2; } }

@@ -3288,10 +3288,7 @@ impl Builder {
                 };
                 slot
             } else {
-                let Some(arity) = arity else {
-                    continue;
-                };
-                let Some((method, result)) =
+                let Some((method, result, _)) =
                     self.java_source_callback_template(target, formal, None, arity, 0)
                 else {
                     continue;
@@ -3451,7 +3448,11 @@ impl Builder {
         if reference.arguments.is_some() {
             return None;
         }
-        let inputs = self.java_functional_arity(factory, callback)?;
+        let library_arity = self.java_functional_arity(factory, callback);
+        let inputs = library_arity.or_else(|| {
+            self.java_source_callback_template(factory, callback, None, None, 0)
+                .map(|(_, _, arity)| arity)
+        })?;
         let resolution = match self.resolve_java_expression_call(owner.file, source, name, line)? {
             Ok(resolution) => resolution,
             Err(DropReason::ReceiverUnresolved) if name == "toString" && inputs == 1 => {
@@ -3481,7 +3482,13 @@ impl Builder {
         }
         let mut inferred_receiver = None;
         for index in 0..inputs {
-            let input = Self::java_functional_input(callback, index)?;
+            let projected;
+            let (input_scope, input) = if library_arity.is_some() {
+                (factory, Self::java_functional_input(callback, index)?)
+            } else {
+                projected = self.java_source_callback_input(factory, callback, index, inputs, 0)?;
+                (projected.0, &projected.1)
+            };
             let (parameter_owner, parameter) = if unbound && index == 0 {
                 let classes = self.java_receiver_classes(source, &reference.receiver, 0);
                 let [class] = classes.as_slice() else {
@@ -3516,8 +3523,9 @@ impl Builder {
                     return None;
                 }
             } else {
-                let value = self.java_substitute_result_slots(factory, input, &bindings.types, 0)?;
-                self.java_receiver_invocation_type(factory, &value)?
+                let value =
+                    self.java_substitute_result_slots(input_scope, input, &bindings.types, 0)?;
+                self.java_receiver_invocation_type(input_scope, &value)?
             };
             if self.java_invocation_conversion_at(
                 (context, &input, None), (parameter_owner, parameter, None), true, 0,
@@ -3798,7 +3806,7 @@ impl Builder {
                         && java
                             .callback_parameter(&symbol.name, symbol.line, symbol.java_site, index)
                             .is_some_and(|callback| {
-                                self.java_source_callback_template(target, callback, Some(0), *arity, 0)
+                                self.java_source_callback_template(target, callback, Some(0), Some(*arity), 0)
                                     .is_some()
                             })
                     {
@@ -8534,8 +8542,8 @@ impl Builder {
         inputs: usize,
         depth: usize,
     ) -> Option<(u32, JavaReceiver)> {
-        let (target, template) =
-            self.java_source_callback_template(source, callback, Some(input), inputs, depth)?;
+        let (target, template, _) =
+            self.java_source_callback_template(source, callback, Some(input), Some(inputs), depth)?;
         self.java_member_projection(source, callback, target, template, depth + 1)
     }
 
@@ -8544,9 +8552,9 @@ impl Builder {
         source: u32,
         callback: &JavaReceiver,
         input: Option<usize>,
-        inputs: usize,
+        inputs: Option<usize>,
         depth: usize,
-    ) -> Option<(u32, &JavaReceiver)> {
+    ) -> Option<(u32, &JavaReceiver, usize)> {
         let classes = self.java_receiver_classes(source, callback, depth + 1);
         let [class] = classes.as_slice() else {
             return None;
@@ -8586,7 +8594,7 @@ impl Builder {
             }
             let parent = JavaReceiver::Type(site.path.clone());
             if self.java_is_factory(*class, &parent, "java::util::function::Function")
-                && inputs == 1
+                && inputs.is_none_or(|inputs| inputs == 1)
                 && !members.clone().any(|member| {
                     let symbol = &self.syms[member as usize];
                     !java.is_static_method(&symbol.name, symbol.line, symbol.java_site)
@@ -8602,7 +8610,7 @@ impl Builder {
                         arguments.last()?.as_ref()?
                     }
                 };
-                return Some((*class, parameter));
+                return Some((*class, parameter, 1));
             }
             let library_method =
                 if self.java_is_factory(*class, &parent, "java::util::function::Predicate") {
@@ -8662,14 +8670,14 @@ impl Builder {
         }
         let (parameters, _) =
             java.invocation_signature_at(&symbol.name, symbol.line, symbol.java_callable_ordinal)?;
-        if parameters.len() != inputs {
+        if inputs.is_some_and(|inputs| parameters.len() != inputs) {
             return None;
         }
         let template = match input {
             Some(input) => java.reference_parameter(&symbol.name, symbol.line, symbol.java_site, input)?,
             None => java.return_receiver(&symbol.name, symbol.line, symbol.java_site)?,
         };
-        Some((method, template))
+        Some((method, template, parameters.len()))
     }
 
     fn java_source_defaults_implement_parent(
