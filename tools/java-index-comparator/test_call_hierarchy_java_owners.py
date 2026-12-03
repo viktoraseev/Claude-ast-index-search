@@ -640,6 +640,15 @@ class Outer {
         target = dict(file='Probe.java', line=5, column=6, symbolName='caller')
         attributed = self.check_name('leaf')
         self.assertEqual(attributed['verdict'], 'pass', attributed['error'])
+        row = self.state.execute(
+            'SELECT path,line,name,proof_json FROM call_hierarchy_method_proofs WHERE check_id=?',
+            (attributed['id'],),
+        ).fetchone()
+        self.assertEqual(tuple(row)[:3], ('Probe.java', 5, 'caller'))
+        proof = json.loads(row['proof_json'])
+        self.assertEqual(proof['site'], ['Probe.java', site['line'], site['column']])
+        self.assertEqual(proof['declaration'], ['Probe.java', 2, declaration['column']])
+        self.assertEqual(proof['javac_binding']['name'], 'leaf')
         with patch.object(contracts, 'native_callers', return_value=set()):
             lost = self.check_name('leaf')
         self.assertEqual(lost['verdict'], 'fail', lost['error'])
