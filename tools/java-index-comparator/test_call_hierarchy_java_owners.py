@@ -592,6 +592,22 @@ class Client {
             self.assertEqual(self.fixture.javac_source_methods('Client.java', sites), bindings)
             attribute.assert_called_once()
 
+    def test_sparse_javac_attribution_skips_large_unrequested_batch(self):
+        source = self.root / 'Probe.java'
+        calls = '\n'.join('valid();' for _ in range(64))
+        source.write_text('class Probe { void valid() {} void test() {\n' + calls + '\n} }\n')
+        server = structure_server(self.fixture.database.parent)
+        with self.state:
+            self.state.execute("INSERT INTO metadata VALUES ('jdk_fingerprint','test')")
+        requested = {(2, 1)}
+        with patch.object(server, 'source_methods', wraps=server.source_methods) as attribute:
+            bindings = self.fixture.javac_source_methods('Probe.java', requested)
+            self.assertEqual(len(bindings), 1)
+            self.assertEqual(attribute.call_args.args[1], sorted(requested))
+            attribute.assert_called_once()
+        with patch.object(server, 'source_methods', side_effect=AssertionError('unexpected compiler rerun')):
+            self.assertEqual(self.fixture.javac_source_methods('Probe.java', requested), bindings)
+
     def test_javac_diagnostic_limit_does_not_produce_empty_attribution(self):
         source = self.root / 'Probe.java'
         source.write_text('class Probe { void call() { missing(0); } }\n')

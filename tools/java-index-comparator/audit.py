@@ -783,7 +783,11 @@ class Fixture:
                     bindings = json.loads(cached[0])
                     break
             if bindings is None:
-                for sites, request_key in requests:
+                # Large files can exceed the compiler deadline while collecting
+                # irrelevant bindings. Reuse an existing full-file checkpoint
+                # but bound the expansion of a new sparse request.
+                attempts_to_run = requests[-1:] if len(positions) > 32 * len(requested) else requests
+                for sites, request_key in attempts_to_run:
                     bindings = getattr(server, attribution)(path, sites, source_roots)
                     if bindings is not None:
                         with self.state:
