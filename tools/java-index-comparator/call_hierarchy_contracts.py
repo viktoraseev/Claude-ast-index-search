@@ -66,6 +66,10 @@ CREATE TABLE IF NOT EXISTS call_hierarchy_constructor_proofs(
  check_id TEXT NOT NULL,path TEXT NOT NULL,line INTEGER NOT NULL,name TEXT NOT NULL,
  proof_json TEXT NOT NULL, PRIMARY KEY(check_id,path,line,name)
 );
+CREATE TABLE IF NOT EXISTS call_hierarchy_method_proofs(
+ check_id TEXT NOT NULL,path TEXT NOT NULL,line INTEGER NOT NULL,name TEXT NOT NULL,
+ proof_json TEXT NOT NULL, PRIMARY KEY(check_id,path,line,name)
+);
 CREATE TABLE IF NOT EXISTS call_hierarchy_jdk_conflicts(
  check_id TEXT NOT NULL,path TEXT NOT NULL,caller_line INTEGER NOT NULL,caller_name TEXT NOT NULL,
  source_sha256 TEXT NOT NULL, bindings_json TEXT NOT NULL,
@@ -622,7 +626,18 @@ def method_position_owners(fixture, check, known, candidates=None):
                 matches = [(line, column) for file, line, column in declarations
                            if relative == file and first <= (line, column) <= last]
                 if len(matches) == 1:
-                    known.add(remaining[position])
+                    caller = remaining[position]
+                    if caller not in known:
+                        with fixture.state:
+                            fixture.state.execute(
+                                'INSERT OR IGNORE INTO call_hierarchy_method_proofs VALUES (?,?,?,?,?)',
+                                (check['id'], *caller, canonical_json({
+                                    'site': [path, *position],
+                                    'declaration': [relative, *matches[0]],
+                                    'javac_binding': binding,
+                                })),
+                            )
+                    known.add(caller)
                     if len(known) > MAX_CALLERS:
                         raise UnsupportedHierarchy('MCP caller union exceeds bounded contract')
     return {caller for positions in unbound.values() for caller in positions.values()} - known
@@ -1305,6 +1320,7 @@ def exercise(fixture, check):
             fixture.state.execute('INSERT OR IGNORE INTO call_hierarchy_shared_accessor_probes VALUES (?)', (check['id'],))
         fixture.state.execute('DELETE FROM call_hierarchy_source_scopes WHERE check_id=?', (check['id'],))
         fixture.state.execute('DELETE FROM call_hierarchy_constructor_proofs WHERE check_id=?', (check['id'],))
+        fixture.state.execute('DELETE FROM call_hierarchy_method_proofs WHERE check_id=?', (check['id'],))
         fixture.state.execute('DELETE FROM call_hierarchy_jdk_conflicts WHERE check_id=?', (check['id'],))
     for anchor in fixture.state.execute(
         'SELECT * FROM call_hierarchy_anchors WHERE name=? ORDER BY path,line,column,kind',

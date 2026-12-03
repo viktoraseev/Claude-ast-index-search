@@ -9,7 +9,7 @@ from unittest.mock import patch
 
 from audit import SCHEMA
 from common import ToolError, canonical_json, connect, oracle_response_id, source_snapshot, stable_id
-from replay import ArchiveOracle, StoredOracle, problem_batch, replay, seed_native_indexes
+from replay import ArchiveOracle, StoredOracle, method_binding_correction, problem_batch, replay, seed_native_indexes
 
 
 class ReplayTests(unittest.TestCase):
@@ -33,6 +33,29 @@ class ReplayTests(unittest.TestCase):
         self.assertFalse(target.exists())
         seed_native_indexes(evidence, target, self.root, 'source', 'binary', [])
         self.assertTrue((target / 'index.sqlite').is_file())
+
+    def test_method_binding_correction_requires_identical_replies_and_a_witness(self):
+        extra = ["A.java", 2, "caller"]
+        check = {"id": "case", "feature": "call-tree:mcp-direct-callers",
+                 "expected_json": canonical_json({"items": []}),
+                 "diff_json": canonical_json({"unexpected": [extra]})}
+        current = {"verdict": "pass", "expected_json": canonical_json({"items": [extra]}),
+                   "actual_json": canonical_json({"items": [extra]})}
+        with closing(connect(self.directory / "proof.sqlite")) as state:
+            state.executescript(SCHEMA)
+            row = self.source.execute("SELECT * FROM pages WHERE check_id='case'").fetchone()
+            with state:
+                state.execute("INSERT INTO metadata VALUES ('jdk_fingerprint','test')")
+                state.execute("INSERT INTO checks(id,feature,subject) VALUES ('case','call-tree:mcp-direct-callers','A')")
+                state.execute("INSERT INTO pages VALUES (?,?,?,?,?)", tuple(row))
+            self.assertIsNone(method_binding_correction(self.source, state, check, current))
+            with state:
+                state.execute("INSERT INTO call_hierarchy_method_proofs VALUES (?,?,?,?,?)",
+                              ("case", *extra, canonical_json({"site": ["A.java", 2, 4]})))
+            self.assertIsNotNone(method_binding_correction(self.source, state, check, current))
+            with state:
+                state.execute("DELETE FROM pages WHERE check_id='case'")
+            self.assertIsNone(method_binding_correction(self.source, state, check, current))
 
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory()

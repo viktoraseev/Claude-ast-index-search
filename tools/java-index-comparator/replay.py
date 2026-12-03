@@ -485,6 +485,43 @@ def noncallable_hierarchy_owner_proof(source, state, check, current):
         return None
 
 
+def method_binding_correction(source, state, check, current):
+    """Allow only additive compiler witnesses backed by unchanged MCP pages."""
+    if source is None or check['feature'] != call_hierarchy_contracts.FEATURE or current['verdict'] != 'pass':
+        return None
+    try:
+        old, new = json.loads(check['expected_json']), json.loads(current['expected_json'])
+        if dict(new, items=old['items']) != old or json.loads(current['actual_json']) != {'items': new['items']}:
+            return None
+        before, after = set(map(tuple, old['items'])), set(map(tuple, new['items']))
+        added = after - before
+        unexpected = set(map(tuple, json.loads(check['diff_json'])['unexpected']))
+        if not added or before - after or not added <= unexpected:
+            return None
+        if not state.execute("SELECT 1 FROM metadata WHERE key='jdk_fingerprint'").fetchone():
+            return None
+        def replies(connection):
+            return Counter(row[0] for row in connection.execute(
+                'SELECT response_id FROM oracle_pages WHERE check_id=? LIMIT ?',
+                (check['id'], call_hierarchy_contracts.MAX_CALLERS + 1),
+            ))
+        original, replayed = replies(source), replies(state)
+        if original != replayed or not 0 < sum(original.values()) <= call_hierarchy_contracts.MAX_CALLERS:
+            return None
+        proofs = []
+        for owner in sorted(added):
+            row = state.execute(
+                'SELECT proof_json FROM call_hierarchy_method_proofs WHERE check_id=? AND path=? AND line=? AND name=?',
+                (check['id'], *owner),
+            ).fetchone()
+            if row is None:
+                return None
+            proofs.append({'owner': owner, **json.loads(row[0])})
+        return {'source': 'unchanged-mcp-pages+javac-method-bindings', 'bindings': proofs}
+    except (AttributeError, KeyError, TypeError, ValueError, sqlite3.Error):
+        return None
+
+
 def preserve_expected_truth(state, check, source=None):
     """Keep archived failure truth separate from a newer adapter's expectation.
 
@@ -504,6 +541,7 @@ def preserve_expected_truth(state, check, source=None):
     if changed:
         correction = (constructor_reference_correction(source, state, check, current)
                       or constructor_source_correction(state, check, current)
+                      or method_binding_correction(source, state, check, current)
                       or noncallable_hierarchy_owner_proof(source, state, check, current)
                       or additional_caller_queries_proof(source, state, check, current))
     with state:
