@@ -39,6 +39,10 @@ class SnapshotCursorExpired(SnapshotUnavailable):
     """The server discarded a full-line pagination cursor."""
 
 
+class SnapshotPartitionTruncated(SnapshotUnavailable):
+    """The server could not return a whole full-line partition."""
+
+
 def source_lines(path):
     if path.stat().st_size > 8 * 1024 * 1024:
         raise SnapshotUnavailable('full-line snapshot source budget exceeded')
@@ -184,8 +188,10 @@ class TextSnapshot:
             response = self._call(arguments)
             if not isinstance(response, dict) or not isinstance(response.get('matches'), list):
                 raise SnapshotUnavailable('MCP full-line response is unknown')
-            if response.get('stale') or response.get('truncated'):
-                raise ToolError('MCP full-line response is stale or truncated')
+            if response.get('stale'):
+                raise SnapshotCursorExpired('MCP full-line page is stale')
+            if response.get('truncated'):
+                raise SnapshotPartitionTruncated('MCP full-line page is truncated')
             if any(not isinstance(item, dict) for item in response['matches']):
                 raise SnapshotUnavailable('MCP full-line response has invalid matches')
             with self.state:
@@ -221,6 +227,12 @@ class TextSnapshot:
             return
         try:
             self._retry_partition(self._group, entries)
+        except SnapshotPartitionTruncated:
+            if len(entries) == 1:
+                raise
+            midpoint = len(entries) // 2
+            self.group(entries[:midpoint])
+            self.group(entries[midpoint:])
         except (SnapshotUnavailable, McpRemoteError) as error:
             if len(entries) == 1:
                 raise
@@ -254,8 +266,10 @@ class TextSnapshot:
             response = self._call(arguments)
             if not isinstance(response, dict) or not isinstance(response.get('matches'), list):
                 raise SnapshotUnavailable('MCP grouped full-line response is unknown')
-            if response.get('stale') or response.get('truncated'):
-                raise ToolError('MCP grouped full-line response is stale or truncated')
+            if response.get('stale'):
+                raise SnapshotCursorExpired('MCP grouped full-line page is stale')
+            if response.get('truncated'):
+                raise SnapshotPartitionTruncated('MCP grouped full-line page is truncated')
             for item in response['matches']:
                 if not isinstance(item, dict):
                     raise SnapshotUnavailable('MCP grouped response has invalid matches')

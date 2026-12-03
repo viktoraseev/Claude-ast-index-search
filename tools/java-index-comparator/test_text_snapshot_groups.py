@@ -123,6 +123,41 @@ class GroupedTests(unittest.TestCase):
         copy_snapshot(self.state, destination, self.root)
         self.assertEqual(destination.execute('SELECT count(*) FROM text_snapshot_pages').fetchone()[0], 6)
 
+    def test_stale_cursor_restarts_without_retaining_stale_proof(self):
+        (self.root / 'A.java').write_text('class A {}\n' + '// line\n' * 800)
+        original = self.oracle.call
+
+        def stale_first_cursor(tool, arguments):
+            reply = original(tool, arguments)
+            if len(self.oracle.calls) == 2:
+                reply['stale'] = True
+            return reply
+
+        self.oracle.call = stale_first_cursor
+        self.snapshot.search('type', 'A')
+        self.assertEqual(len(self.oracle.calls), 4)
+        self.assertEqual(self.oracle.calls[0], self.oracle.calls[2])
+        destination = self.database('replay-stale')
+        copy_snapshot(self.state, destination, self.root)
+        self.assertEqual(destination.execute('SELECT count(*) FROM text_snapshot_pages').fetchone()[0], 6)
+
+    def test_truncated_group_splits_without_disabling_grouped_search(self):
+        original = self.oracle.call
+
+        def truncate_large_group(tool, arguments):
+            reply = original(tool, arguments)
+            if len(arguments['paths']) > 2:
+                reply['truncated'] = True
+            return reply
+
+        self.oracle.call = truncate_large_group
+        self.snapshot.search('unicode', 'Ω')
+        self.assertEqual([call[1]['paths'] for call in self.oracle.calls],
+                         [['A.java', 'B.java', 'C.java'], ['A.java'], ['B.java', 'C.java']])
+        destination = self.database('replay-split')
+        copy_snapshot(self.state, destination, self.root)
+        self.assertEqual(destination.execute('SELECT count(*) FROM text_snapshot_files').fetchone()[0], 3)
+
     def test_replay_ignores_corrupt_derived_rows(self):
         self.snapshot.search('unicode', 'Ω')
         self.state.execute("UPDATE text_snapshot_lines SET content='FAKE'")
