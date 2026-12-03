@@ -6064,15 +6064,11 @@ impl Builder {
                         return None;
                     };
                     let input = arguments.get(slot)?.as_ref()?;
-                    let projected =
+                    let (owner, projected) =
                         self.java_class_projection(context, &value, class, class, input, depth + 1)?;
+                    let projected = (owner, self.java_qualified_receiver(owner, &projected, depth + 1));
                     if let Some(previous) = &element {
-                        // A bound declaration carries its identity across both inheritance paths.
-                        let same_bound_type = matches!(
-                            projected.1,
-                            JavaReceiver::BoundType { arguments: None, .. }
-                        ) && previous.1 == projected.1;
-                        if previous != &projected && !same_bound_type {
+                        if !Self::java_same_projection(previous, &projected) {
                             return None;
                         }
                     }

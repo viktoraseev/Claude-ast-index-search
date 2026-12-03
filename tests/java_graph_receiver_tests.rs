@@ -3596,6 +3596,23 @@ class Probe {
 }
 
 #[test]
+fn equivalent_iterable_ancestors_preserve_wildcard_callback_receivers() {
+    check_direct_callers(
+        r#"import java.util.Collection;
+import java.util.List;
+interface Pair<K, V> { void action(); }
+interface Source<T> extends Collection<T> {}
+interface Sequence<K, V> extends Source<Pair<K, V>>, List<Pair<K, V>> {}
+class Probe {
+ void caller(Sequence<?, ?> input) { input.forEach(pair -> pair.action()); }
+}
+"#,
+        "action",
+        &[("caller", 7)],
+    );
+}
+
+#[test]
 fn iterator_factory_overloads_keep_the_callback_element() {
     check_direct_callers(
         r#"import java.util.Collection;
