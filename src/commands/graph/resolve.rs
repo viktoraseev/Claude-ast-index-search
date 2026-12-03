@@ -2641,7 +2641,7 @@ impl Builder {
         match argument {
             InvocationArgument::Type(ty) => Some((source, ty.clone())),
             InvocationArgument::Field(field @ JavaReceiver::Field { receiver, name }) => {
-                if let Some(projected) = self.java_receiver_invocation_type(source, field) {
+                if let Some(projected) = self.java_receiver_invocation_type_with_arrays(source, field, true) {
                     return Some(projected);
                 }
                 let targets = self.java_field_targets(source, receiver, name, 0);
@@ -2657,7 +2657,7 @@ impl Builder {
             }
             InvocationArgument::Field(_) => None,
             InvocationArgument::Value(receiver) => {
-                self.java_receiver_invocation_type(source, receiver)
+                self.java_receiver_invocation_type_with_arrays(source, receiver, true)
             }
             InvocationArgument::Lambda { .. }
             | InvocationArgument::MethodReference(_)
@@ -3959,7 +3959,7 @@ impl Builder {
         invariant: bool,
     ) -> Option<String> {
         let candidate = match template {
-            JavaReceiver::Parameterized { .. } => true,
+            JavaReceiver::Parameterized { .. } | JavaReceiver::ArrayOf(_) => true,
             JavaReceiver::Parameter(parameter) if !invariant => {
                 let symbol = &self.syms[target as usize];
                 self.files[symbol.file as usize].java.as_ref()
@@ -3986,7 +3986,7 @@ impl Builder {
             target, template, (input.0, &identity), &mut bindings, invariant, 0,
         )?;
         let formal = self.java_substitute_result_slots(target, template, &bindings.types, 0)?;
-        self.java_receiver_invocation_type(target, &formal).map(|(_, spelling)| spelling)
+        self.java_receiver_invocation_type_with_arrays(target, &formal, true).map(|(_, spelling)| spelling)
     }
 
     fn java_invocation_applicability(
@@ -4049,7 +4049,7 @@ impl Builder {
             if !variadic && signature.len() == 1 && parameter.is_none() {
                 let conversion = reference
                     .filter(|template| {
-                        matches!(template, JavaReceiver::Parameterized { .. } | JavaReceiver::Parameter(_))
+                        matches!(template, JavaReceiver::Parameterized { .. } | JavaReceiver::Parameter(_) | JavaReceiver::ArrayOf(_))
                             && self.java_has_method_variable(target, template)
                     })
                     .and_then(|template| {
@@ -7511,6 +7511,21 @@ impl Builder {
                 let bound = receiver
                     .as_deref()
                     .and_then(|receiver| self.java_declared_receiver(source, receiver, depth + 1));
+                let qualifier = if bound.is_none() {
+                    receiver.as_deref().and_then(|receiver| {
+                        let path = self.java_qualifier_path(source, receiver, depth + 1)?;
+                        let classes = self.resolve_java_type_at(
+                            source, self.namespace_of(source), &path, None, Some(*line),
+                        );
+                        let [class] = classes.as_slice() else {
+                            return None;
+                        };
+                        Some(JavaReceiver::BoundType { class: *class, arguments: None })
+                    })
+                } else {
+                    None
+                };
+                let bound = bound.or_else(|| qualifier.clone().map(|value| (source, value)));
                 if name == "comparing"
                     && matches!(*arguments, 1 | 2)
                     && receiver.as_deref().is_some_and(|receiver| {
@@ -7796,8 +7811,13 @@ impl Builder {
                 }
                 let targets = if let Some((context, receiver)) = &bound {
                     let classes = self.java_receiver_classes(*context, receiver, depth + 1);
+                    let accepts_qualifier = |target: u32| {
+                        let symbol = &self.syms[target as usize];
+                        qualifier.is_none() || self.files[symbol.file as usize].java.as_ref()
+                            .is_some_and(|java| java.is_static_method(&symbol.name, symbol.line, symbol.java_site))
+                    };
                     let mut targets = self.java_value_members_matching(
-                        source, (*context, receiver, depth), &classes, name, Some(*arguments), |_| true,
+                        source, (*context, receiver, depth), &classes, name, Some(*arguments), accepts_qualifier,
                     );
                     if targets.is_empty() && *arguments == 1 && name.starts_with("with") {
                         if let [class] = classes.as_slice() {
@@ -7867,7 +7887,7 @@ impl Builder {
                                     .as_ref()?
                                     .invocation_arguments_at(position)
                             });
-                            let compatible = |target| match inputs {
+                            let compatible = |target| accepts_qualifier(target) && match inputs {
                                 Some(inputs) => (0..3).any(|phase| {
                                     self.java_invocation_applicability(
                                         source, target, name, *line, inputs, phase,

@@ -3996,6 +3996,30 @@ class Probe {
 }
 
 #[test]
+fn generic_array_factory_infers_elements_from_a_nested_static_producer() {
+    check_direct_callers(
+        r#"import java.util.Collection;
+import java.util.function.Consumer;
+class Item { void leaf() {} }
+class Holder {
+ static class Producer { static Item[] elements() { return null; } }
+}
+class Sequence<T> {
+ static <E> Sequence<E> of(E[] values) { return null; }
+ static <E> Sequence<E> of(Collection<E> values) { return null; }
+ static <E> Sequence<E> of(E value) { return null; }
+ void forEach(Consumer<? super T> consumer) {}
+}
+class Probe {
+ void read() { Sequence.of(Holder.Producer.elements()).forEach(value -> value.leaf()); }
+}
+"#,
+        "leaf",
+        &[("read", 14)],
+    );
+}
+
+#[test]
 fn explicitly_imported_enum_constant_receivers_create_graph_edges() {
     let artifacts = Path::new(env!("CARGO_MANIFEST_DIR")).join(".artifacts/tests");
     fs::create_dir_all(&artifacts).unwrap();
