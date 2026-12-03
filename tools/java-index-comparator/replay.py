@@ -2,7 +2,7 @@
 """Replay a stored problem batch through the live production CLI fixture."""
 import argparse
 from collections import Counter
-from contextlib import ExitStack
+from contextlib import ExitStack, closing
 import fcntl
 import hashlib
 import json
@@ -11,7 +11,7 @@ import sqlite3
 import sys
 
 from audit import Fixture, InvocationOracle, SCHEMA, check_scope_filter
-from build_index import (build_ast_index, capture_binary, freeze_binary,
+from build_index import (build_ast_index, capture_binary, copy_native_index, freeze_binary,
                          java_dependency_snapshots, prepare_java_dependency_graph)
 from common import (
     McpRemoteError, McpRequestTimeout, StreamableHttpMcpClient, ToolError, adapter_digest, canonical_json,
@@ -528,9 +528,32 @@ def preserve_expected_truth(state, check, source=None):
                       (check['expected_json'], check['id']))
 
 
+def seed_native_indexes(evidence, directory, root, snapshot, binary_hash, dependencies):
+    with closing(connect(evidence, read_only=True)) as state:
+        metadata = dict(state.execute('SELECT key,value FROM metadata'))
+        if (metadata.get('project_root'), metadata.get('snapshot_sha256'), metadata.get('binary_sha256'),
+            metadata.get('java_dependency_sources')) != (str(root), snapshot, binary_hash, canonical_json(dependencies)):
+            raise ToolError('native index evidence does not match project, sources, binary or Java dependencies')
+        if not state.execute('SELECT 1 FROM replay_finished LIMIT 1').fetchone():
+            raise ToolError('native index evidence requires a completed replay case')
+    indexes = [(Path('index.sqlite'), snapshot)]
+    if dependencies:
+        indexes.append((Path('dependency-graph/index.sqlite'), stable_id([snapshot, dependencies])))
+    for relative, expected in indexes:
+        native = evidence.parent / relative
+        with closing(connect(native, read_only=True)) as state:
+            stamp = state.execute("SELECT value FROM metadata WHERE key='audit_source_snapshot'").fetchone()
+            if stamp is None or stamp[0] != expected:
+                raise ToolError('native index evidence has a mismatched source snapshot')
+        target = directory / relative
+        if not target.exists():
+            copy_native_index(native, target)
+
+
 def replay(evidence: Path, root: Path, binary: Path, output: Path, limit: int = 100, *,
            mcp_url: str | None = None, oracle_evidence: Path | None = None,
-           java_dependency_roots: tuple[Path, ...] = (), case_ids: tuple[str, ...] = ()) -> dict:
+           java_dependency_roots: tuple[Path, ...] = (), case_ids: tuple[str, ...] = (),
+           native_index_evidence: Path | None = None) -> dict:
     case_ids = tuple(sorted(set(case_ids)))
     root, binary, output = root.resolve(), binary.resolve(), output.resolve()
     if output == root or root in output.parents:
@@ -578,6 +601,9 @@ def replay(evidence: Path, root: Path, binary: Path, output: Path, limit: int = 
         except BlockingIOError as error:
             raise ToolError('another replay is already running for this input snapshot') from error
         binary = freeze_binary(binary, directory, binary_hash)
+        if native_index_evidence is not None:
+            seed_native_indexes(native_index_evidence.resolve(), directory, root, snapshot,
+                                binary_hash, dependency_snapshots)
         database = directory / "index.sqlite"
         build_ast_index(str(binary), root, database, snapshot)
         dependency_graph = prepare_java_dependency_graph(binary, root, database, snapshot, dependency_snapshots)
@@ -667,6 +693,9 @@ def replay(evidence: Path, root: Path, binary: Path, output: Path, limit: int = 
                                 source.execute("SELECT * FROM file_inventory WHERE extension='.java'"))
                     call_hierarchy_contracts.plan_methods(state, root, source_files, fixture.structure,
                                                           schedule_checks=False)
+                    if native_index_evidence is not None:
+                        graph = fixture.cli('graph', 'status').get('graph', {})
+                        fixture._call_hierarchy_graph_ready = graph.get('built') is True and graph.get('stale') is False
                     hierarchy_ready = True
                 if check['feature'] in call_tree_mcp_contracts.FEATURES:
                     call_tree_mcp_contracts.copy_dependencies(source, state, check['subject'])
@@ -781,6 +810,8 @@ def main(argv=None):
     parser.add_argument("--limit", type=int, default=100)
     parser.add_argument("--case-id", action="append", default=[],
                         help="Replay only this exact recorded problem ID. Repeat to select more cases.")
+    parser.add_argument("--native-index-evidence", type=Path,
+                        help="Reuse indexes from a completed replay with matching inputs.")
     parser.add_argument("--oracle-evidence", type=Path, help="Supplemental captured operations from the identical target snapshot")
     parser.add_argument("--java-dependency-root", type=Path, action='append', default=[],
                         help="Attach an explicit Java source directory to the replay graph")
@@ -794,7 +825,8 @@ def main(argv=None):
         mcp_url = discover_mcp_url(args.mcp_name) if args.mcp_name else args.mcp_url
         result = replay(args.evidence, args.project_root, args.ast_index, args.output_dir, args.limit,
                         mcp_url=mcp_url, oracle_evidence=args.oracle_evidence,
-                        java_dependency_roots=tuple(args.java_dependency_root), case_ids=tuple(args.case_id))
+                        java_dependency_roots=tuple(args.java_dependency_root), case_ids=tuple(args.case_id),
+                        native_index_evidence=args.native_index_evidence)
         print(canonical_json(result))
         return 0 if result["verified"] else 1
     except (ToolError, OSError) as error:

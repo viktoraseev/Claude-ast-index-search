@@ -9,10 +9,31 @@ from unittest.mock import patch
 
 from audit import SCHEMA
 from common import ToolError, canonical_json, connect, oracle_response_id, source_snapshot, stable_id
-from replay import ArchiveOracle, StoredOracle, problem_batch, replay
+from replay import ArchiveOracle, StoredOracle, problem_batch, replay, seed_native_indexes
 
 
 class ReplayTests(unittest.TestCase):
+    def test_native_index_seed_requires_matching_replay_inputs(self):
+        source = self.directory / 'seed'
+        source.mkdir()
+        evidence = source / 'verification.sqlite'
+        with closing(connect(evidence)) as state, state:
+            state.executescript('CREATE TABLE metadata(key,value); CREATE TABLE replay_finished(check_id);')
+            state.executemany('INSERT INTO metadata VALUES (?,?)', [
+                ('project_root', str(self.root)), ('snapshot_sha256', 'source'),
+                ('binary_sha256', 'binary'), ('java_dependency_sources', '[]'),
+            ])
+            state.execute("INSERT INTO replay_finished VALUES ('case')")
+        with closing(connect(source / 'index.sqlite')) as index, index:
+            index.execute('CREATE TABLE metadata(key,value)')
+            index.execute("INSERT INTO metadata VALUES ('audit_source_snapshot','source')")
+        target = self.directory / 'new'
+        with self.assertRaisesRegex(ToolError, 'does not match'):
+            seed_native_indexes(evidence, target, self.root, 'source', 'other-binary', [])
+        self.assertFalse(target.exists())
+        seed_native_indexes(evidence, target, self.root, 'source', 'binary', [])
+        self.assertTrue((target / 'index.sqlite').is_file())
+
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory()
         self.addCleanup(self.temporary.cleanup)

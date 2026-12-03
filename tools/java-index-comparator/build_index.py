@@ -123,21 +123,26 @@ def build_ast_index(binary: str, root: Path, database: Path, snapshot: str,
         state.close()
 
 
+def copy_native_index(baseline: Path, database: Path) -> None:
+    """Atomically publish a private SQLite copy of an existing native index."""
+    database.parent.mkdir(parents=True, exist_ok=True)
+    descriptor, name = tempfile.mkstemp(prefix='.native-index-', dir=database.parent)
+    os.close(descriptor)
+    temporary = Path(name)
+    try:
+        with closing(connect(baseline, read_only=True)) as source, \
+                closing(sqlite3.connect(temporary)) as destination:
+            source.backup(destination)
+        os.replace(temporary, database)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
 def build_java_dependency_index(binary: str, root: Path, baseline: Path, database: Path,
                                 snapshot: str, dependencies: list[Path]) -> None:
     """Attach Java source roots to an isolated graph index."""
-    database.parent.mkdir(parents=True, exist_ok=True)
     if not database.exists():
-        descriptor, name = tempfile.mkstemp(prefix='.dependency-index-', dir=database.parent)
-        os.close(descriptor)
-        temporary = Path(name)
-        try:
-            with closing(connect(baseline, read_only=True)) as source, \
-                    closing(sqlite3.connect(temporary)) as destination:
-                source.backup(destination)
-            os.replace(temporary, database)
-        finally:
-            temporary.unlink(missing_ok=True)
+        copy_native_index(baseline, database)
 
     wanted = {f'java-dependency-{index}': str(path)
               for index, path in enumerate(dependencies, 1)}
