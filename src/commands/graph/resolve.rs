@@ -2120,8 +2120,8 @@ impl Builder {
                     return Some(true);
                 }
             }
-            // A parameterized subclass needs type-argument substitution. Only
-            // identical declaring types establish invariant arguments here.
+            // A parameterized subclass needs type-argument substitution before
+            // comparing the formal's invariant arguments.
             let inputs = self.java_invocation_classes(input_owner, &input_raw, input_position);
             let parameters =
                 self.java_invocation_classes(parameter_owner, &parameter_raw, parameter_position);
@@ -2210,7 +2210,25 @@ impl Builder {
                         depth + 1,
                     );
                 }
-                return None;
+                let receiver = Self::java_receiver_from_signature(input, 0)?;
+                let ancestry = self.java_ancestor_receiver(
+                    input_owner,
+                    &receiver,
+                    JavaAncestor::Indexed(*parameter_class),
+                    0,
+                    &mut HashSet::new(),
+                );
+                if let Some((owner, projection)) = ancestry {
+                    let (owner, projected) = self.java_receiver_invocation_type(owner, &projection)?;
+                    return self.java_invocation_conversion_at(
+                        (owner, &projected, None),
+                        (parameter_owner, parameter, parameter_position),
+                        loose,
+                        depth + 1,
+                    );
+                }
+                return (!self.java_subclass_of(*input_class, *parameter_class)
+                    && self.java_hierarchy_is_known(*input_class)).then_some(false);
             }
             let Some(parameters) = Self::java_invariant_arguments(parameter) else {
                 // Assigning a parameterized value to its raw declaring type.
@@ -3892,7 +3910,7 @@ impl Builder {
         Some(parameters)
     }
 
-    fn java_match_inferred_invariant_argument(
+    fn java_inferred_invocation_formal(
         &self,
         source: u32,
         target: u32,
@@ -3900,7 +3918,8 @@ impl Builder {
         line: i64,
         template: &JavaReceiver,
         input: (u32, &str),
-    ) -> Option<()> {
+        invariant: bool,
+    ) -> Option<String> {
         if !matches!(template, JavaReceiver::Parameterized { .. })
             || !self.java_has_method_variable(target, template)
         {
@@ -3915,10 +3934,12 @@ impl Builder {
             return None;
         }
         let identity = self.java_invocation_identity(input.0, input.1, 0)?;
+        let mut bindings = JavaResultBindings { types: HashMap::new(), explicit: false };
         self.java_match_result_slot(
-            target, template, (input.0, &identity),
-            &mut JavaResultBindings { types: HashMap::new(), explicit: false }, true, 0,
-        )
+            target, template, (input.0, &identity), &mut bindings, invariant, 0,
+        )?;
+        let formal = self.java_substitute_result_slots(target, template, &bindings.types, 0)?;
+        self.java_receiver_invocation_type(target, &formal).map(|(_, spelling)| spelling)
     }
 
     fn java_invocation_applicability(
@@ -3999,9 +4020,11 @@ impl Builder {
                         {
                             return Some(false);
                         }
-                        self.java_match_inferred_invariant_argument(
-                            source, target, name, line, template, (input_owner, &ty),
-                        ).map(|()| true)
+                        // The invocation may upcast the outer type. Arguments
+                        // within that projected type still match invariantly.
+                        self.java_inferred_invocation_formal(
+                            source, target, name, line, template, (input_owner, &ty), false,
+                        ).map(|_| true)
                     });
                 match conversion {
                     Some(false) => return Some(false),
@@ -4351,8 +4374,8 @@ impl Builder {
                             java.invocation_signature_at(&symbol.name, symbol.line, symbol.java_callable_ordinal),
                             Some(([_], false))
                         ) && java.reference_parameter(&symbol.name, symbol.line, symbol.java_site, 0)
-                            .is_some_and(|template| self.java_match_inferred_invariant_argument(
-                                source, target, name, line, template, (owner, &input),
+                            .is_some_and(|template| self.java_inferred_invocation_formal(
+                                source, target, name, line, template, (owner, &input), true,
                             ).is_some())
                     })
             })
@@ -4387,7 +4410,20 @@ impl Builder {
                     strict = true;
                     continue;
                 }
-                let (Some(lp), Some(rp)) = (left_parameter, right_parameter) else {
+                let instantiate = |target: u32, parameter: &Option<String>| {
+                    if let Some(parameter) = parameter {
+                        return Some(parameter.clone());
+                    }
+                    if arguments.len() != 1 {
+                        return None;
+                    }
+                    let (owner, input) = self.java_invocation_argument(source, arguments.get(index)?.as_ref()?)?;
+                    let symbol = &self.syms[target as usize];
+                    let template = self.files[symbol.file as usize].java.as_ref()?
+                        .reference_parameter(&symbol.name, symbol.line, symbol.java_site, index)?;
+                    self.java_inferred_invocation_formal(source, target, name, line, template, (owner, &input), false)
+                };
+                let (Some(lp), Some(rp)) = (instantiate(left, left_parameter), instantiate(right, right_parameter)) else {
                     return false;
                 };
                 let left = (left, lp.as_str(), self.syms[left as usize].java_site);

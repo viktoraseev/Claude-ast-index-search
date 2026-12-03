@@ -3509,6 +3509,31 @@ class Probe {
 }
 
 #[test]
+fn generic_overloads_preserve_callback_types_through_ancestor_projection() {
+    check_direct_callers(
+        r#"interface Base<T> {}
+interface Narrow<T> extends Base<T> {}
+interface Concrete<T> extends Narrow<T> {}
+interface Sequence<T> extends Iterable<T> {}
+class Hit { void action() {} }
+class Wrong {}
+class Library {
+ <T> Sequence<T> select(Narrow<T> values) { return null; }
+ <T> Sequence<Wrong> select(Base<T> values) { return null; }
+}
+class Probe {
+ Concrete<Hit> values() { return null; }
+ void caller(Library library) {
+  library.select(values()).forEach(value -> value.action());
+ }
+}
+"#,
+        "action",
+        &[("caller", 13)],
+    );
+}
+
+#[test]
 fn iterator_factory_overloads_keep_the_callback_element() {
     check_direct_callers(
         r#"import java.util.Collection;
