@@ -1423,6 +1423,41 @@ fn long_java_chains_keep_an_unqualified_producer_with_arguments() {
 }
 
 #[test]
+fn nested_callbacks_keep_the_lexical_receiver_type_variable() {
+    check_direct_callers(
+        r#"import java.util.function.Function;
+interface Data<T> {}
+interface Request<T> {}
+interface Future<T> {}
+interface Mapped<T> extends Future<T> {}
+interface Parent<T> { <R> Mapped<R> map(Function<? super T, R> convert); }
+interface Lookup<T> extends Parent<T> {}
+interface Entry<T> { Data<T> data(); }
+class Endpoint<T> {
+ <U> Data<U> marker(Request<U> request) { return null; }
+ Object marker(String request) { return null; }
+}
+class Gateway {
+ static <T> Endpoint<T> convert(Future<T> value) { return null; }
+ static <T> Request<T> payload(T value) { return null; }
+}
+class Probe<T> {
+ Lookup<Entry<T>> values;
+ Data<T> extract(Entry<T> entry) { return entry.data(); }
+ Object readReference(T value) {
+  return Gateway.convert(values.map(this::extract)).marker(Gateway.payload(value));
+ }
+ Object readLambda(T value) {
+  return Gateway.convert(values.map(entry -> extract(entry))).marker(Gateway.payload(value));
+ }
+}
+"#,
+        "marker",
+        &[("readReference", 20), ("readLambda", 23)],
+    );
+}
+
+#[test]
 fn mismatched_inherited_sam_arity_keeps_the_parent_overload() {
     check_direct_callers(
         r#"import java.util.function.BiFunction;

@@ -3607,8 +3607,8 @@ impl Builder {
         };
         let symbol = &self.syms[*target as usize];
         let java = self.files[symbol.file as usize].java.as_ref()?;
-        let unbound = qualifier_is_type
-            && !java.is_static_method(&symbol.name, symbol.line, symbol.java_site);
+        let is_static = java.is_static_method(&symbol.name, symbol.line, symbol.java_site);
+        let unbound = qualifier_is_type && !is_static;
         if !java.accepts_arguments_at(
             &symbol.name, symbol.line, symbol.java_callable_ordinal,
             inputs.checked_sub(usize::from(unbound))?,
@@ -3661,19 +3661,34 @@ impl Builder {
                     self.java_substitute_result_slots(input_scope, input, &bindings.types, 0)?;
                 self.java_receiver_invocation_type(input_scope, &value)?
             };
+            let mut projected_parameter = None;
             if !(unbound && index == 0) {
                 let argument = index - usize::from(unbound);
                 if let Some(template) = java.reference_parameter(
                     &symbol.name, symbol.line, symbol.java_site, argument,
-                ).filter(|template| self.java_has_method_variable(*target, template)) {
-                    let ty = Self::java_boxed_type(&input).unwrap_or(&input);
-                    let identity = self.java_invocation_identity(context, ty, 0)?;
-                    self.java_match_result_slot(
-                        *target, template, (context, &identity), &mut method_bindings, false, 0,
-                    )?;
-                    continue;
+                ) {
+                    if self.java_has_method_variable(*target, template) {
+                        let ty = Self::java_boxed_type(&input).unwrap_or(&input);
+                        let identity = self.java_invocation_identity(context, ty, 0)?;
+                        self.java_match_result_slot(
+                            *target, template, (context, &identity), &mut method_bindings, false, 0,
+                        )?;
+                        continue;
+                    }
+                    if !unbound && !is_static
+                        && Self::java_type_variable_matches(template, &|_| true)
+                    {
+                        projected_parameter = self.java_member_projection(
+                            source, &reference.receiver, *target, template, 0,
+                        ).and_then(|(owner, value)| {
+                            self.java_receiver_invocation_type(owner, &value)
+                        });
+                    }
                 }
             }
+            let (parameter_owner, parameter) = projected_parameter.as_ref()
+                .map(|(owner, spelling)| (*owner, Some(spelling.as_str())))
+                .unwrap_or((parameter_owner, parameter));
             if self.java_invocation_conversion_at(
                 (context, &input, None), (parameter_owner, parameter?, None), true, 0,
             ) != Some(true) {
@@ -8370,7 +8385,16 @@ impl Builder {
                         self.java_qualified_receiver(context, &value, depth + 1),
                     ));
                 }
-                if arguments.is_some() || matches!(value, JavaReceiver::This) {
+                if matches!(value, JavaReceiver::This) {
+                    return Some((
+                        class,
+                        JavaReceiver::BoundVariable {
+                            declaration: class,
+                            name: parameter.clone(),
+                        },
+                    ));
+                }
+                if arguments.is_some() {
                     self.java_type_parameter_receiver(class, parameter)
                 } else {
                     java.type_bound(&owner.name, owner.line, owner.java_site, parameter)
