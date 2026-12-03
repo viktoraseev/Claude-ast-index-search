@@ -5985,6 +5985,7 @@ impl Builder {
         };
         let (kinds, arity, slot): (&[&str], _, _) = match operation {
             "get" => (&["List"], 1, 0),
+            "getFirst" | "getLast" => (&["List"], 0, 0),
             "forEachRemaining" => (&["Iterator", "Spliterator"], 1, 0),
             "computeIfAbsent" => (&["Map", "HashMap", "LinkedHashMap", "ConcurrentHashMap"], 2, 1),
             _ => (&["List", "Set", "Collection", "Iterable"], 1, 0),
@@ -7690,6 +7691,9 @@ impl Builder {
                                     0
                                 )
                         ))
+                        || (matches!(name.as_str(), "getFirst" | "getLast")
+                            && kind.as_deref() == Some("List")
+                            && *arguments == 0)
                         || (name == "join"
                             && kind.as_deref() == Some("CompletableFuture")
                             && *arguments == 0)
@@ -7967,6 +7971,14 @@ impl Builder {
                     }
                 }
                 if targets.is_empty() && name == "computeIfAbsent" && *arguments == 2 {
+                    return self.java_inherited_collection_element(
+                        source, receiver.as_deref()?, name, depth + 1,
+                    );
+                }
+                if targets.is_empty()
+                    && *arguments == 0
+                    && matches!(name.as_str(), "getFirst" | "getLast")
+                {
                     return self.java_inherited_collection_element(
                         source, receiver.as_deref()?, name, depth + 1,
                     );

@@ -3557,6 +3557,22 @@ class Probe {
 }
 
 #[test]
+fn sequenced_list_accessors_preserve_the_record_element_type() {
+    check_direct_callers(
+        r#"import java.util.List;
+record Item(int leaf) {}
+interface Items extends List<Item> {}
+class Probe {
+ int first(List<Item> values) { return values.getFirst().leaf(); }
+ int last(Items values) { return values.getLast().leaf(); }
+}
+"#,
+        "leaf",
+        &[("first", 5), ("last", 6)],
+    );
+}
+
+#[test]
 fn iterator_factory_overloads_keep_the_callback_element() {
     check_direct_callers(
         r#"import java.util.Collection;
