@@ -3573,6 +3573,29 @@ class Probe {
 }
 
 #[test]
+fn generic_factory_selects_the_scalar_overload_for_a_produced_value() {
+    check_direct_callers(
+        r#"import java.util.Collection;
+import java.util.function.Function;
+interface Source {}
+interface Item extends Source { int action(); }
+interface Sequence<T> {
+ static <E> Sequence<E> of(E value) { return null; }
+ static <E> Sequence<E> of(E... values) { return null; }
+ static <E> Sequence<E> of(Collection<E> values) { return null; }
+ <E> Sequence<E> map(Function<? super T, ? extends E> mapper);
+}
+class Probe {
+ Item item() { return null; }
+ Sequence<Integer> caller() { return Sequence.of(item()).map(value -> value.action()); }
+}
+"#,
+        "action",
+        &[("caller", 13)],
+    );
+}
+
+#[test]
 fn iterator_factory_overloads_keep_the_callback_element() {
     check_direct_callers(
         r#"import java.util.Collection;

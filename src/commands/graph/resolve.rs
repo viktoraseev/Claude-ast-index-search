@@ -2348,6 +2348,14 @@ impl Builder {
         let parameters =
             self.java_invocation_classes(parameter_owner, parameter, parameter_position);
         let ([input_class], [parameter_class]) = (inputs.as_slice(), parameters.as_slice()) else {
+            if let [input_class] = inputs.as_slice() {
+                if parameters.is_empty()
+                    && self.java_known_container(parameter_owner, parameter).is_some()
+                    && self.java_hierarchy_is_known(*input_class)
+                {
+                    return Some(false);
+                }
+            }
             // A project declaration cannot be a subtype of a final JDK scalar.
             // Keep interfaces and extensible library classes unresolved.
             if inputs.len() == 1
@@ -3942,7 +3950,16 @@ impl Builder {
         input: (u32, &str),
         invariant: bool,
     ) -> Option<String> {
-        if !matches!(template, JavaReceiver::Parameterized { .. })
+        let candidate = match template {
+            JavaReceiver::Parameterized { .. } => true,
+            JavaReceiver::Parameter(parameter) if !invariant => {
+                let symbol = &self.syms[target as usize];
+                self.files[symbol.file as usize].java.as_ref()
+                    .is_some_and(|java| java.type_bounds(&symbol.name, symbol.line, symbol.java_site, parameter).is_empty())
+            }
+            _ => false,
+        };
+        if !candidate
             || !self.java_has_method_variable(target, template)
         {
             return None;
@@ -4024,23 +4041,22 @@ impl Builder {
             if !variadic && signature.len() == 1 && parameter.is_none() {
                 let conversion = reference
                     .filter(|template| {
-                        matches!(template, JavaReceiver::Parameterized { .. })
+                        matches!(template, JavaReceiver::Parameterized { .. } | JavaReceiver::Parameter(_))
                             && self.java_has_method_variable(target, template)
                     })
                     .and_then(|template| {
                         let (input_owner, ty) =
                             self.java_invocation_argument(source, input.as_ref()?)?;
-                        let JavaReceiver::Parameterized { path, .. } = template else {
-                            return None;
-                        };
-                        if self.java_invocation_conversion_at(
-                            (input_owner, &ty, None),
-                            (target, path, symbol.java_site),
-                            phase > 0,
-                            0,
-                        ) == Some(false)
-                        {
-                            return Some(false);
+                        if let JavaReceiver::Parameterized { path, .. } = template {
+                            if self.java_invocation_conversion_at(
+                                (input_owner, &ty, None),
+                                (target, path, symbol.java_site),
+                                phase > 0,
+                                0,
+                            ) == Some(false)
+                            {
+                                return Some(false);
+                            }
                         }
                         // The invocation may upcast the outer type. Arguments
                         // within that projected type still match invariantly.
