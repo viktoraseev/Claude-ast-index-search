@@ -37,7 +37,7 @@ from common import (
 )
 from build_index import (build_ast_index, capture_binary, freeze_binary,
                          java_dependency_snapshots, prepare_java_dependency_graph)
-from java_structure import encode_structure, structure_json, structure_server
+from java_structure import encode_structure, jdk_fingerprint, structure_json, structure_server
 from oracle_store import Metrics, OracleStore, Reply, ReplyCache, SCHEMA as ORACLE_SCHEMA
 import mobile_contracts
 import perl_contracts
@@ -3338,8 +3338,9 @@ def scan_locked(arguments: argparse.Namespace) -> dict[str, Any]:
     text_mode = getattr(arguments, 'text_mode', 'batch')
     dependency_roots = getattr(arguments, 'java_dependency_root', ())
     dependencies = java_dependency_snapshots(root, dependency_roots)
+    jdk = jdk_fingerprint()
     epoch = stable_id({"root": str(root), "snapshot": snapshot, "inventory": inventory_hash, "text_mode": text_mode,
-                       "binary": binary_hash, "contract": contract,
+                       "binary": binary_hash, "contract": contract, "jdk": jdk,
                        **({'java_dependency_sources': dependencies} if dependencies else {}),
                        **({'idea_model': [str(model), model_client.fingerprint]} if model_client else {})})[:20]
     directory = output / epoch
@@ -3352,7 +3353,7 @@ def scan_locked(arguments: argparse.Namespace) -> dict[str, Any]:
         metadata = {
             "project_root": str(root), "snapshot_sha256": snapshot,
             "binary_sha256": binary_hash, "java_files": str(len(source_files)),
-            "fixture_sha256": contract, "text_mode": text_mode,
+            "fixture_sha256": contract, "text_mode": text_mode, "jdk_fingerprint": jdk,
         }
         if dependencies:
             metadata['java_dependency_sources'] = canonical_json(dependencies)

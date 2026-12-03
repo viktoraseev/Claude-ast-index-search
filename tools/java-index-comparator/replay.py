@@ -19,7 +19,7 @@ from common import (
     stable_id, verify_adapter_snapshot,
 )
 from oracle_store import OracleStore
-from java_structure import structure_json
+from java_structure import jdk_fingerprint, structure_json
 import mobile_contracts
 import text_snapshot
 import call_hierarchy_contracts
@@ -551,8 +551,9 @@ def replay(evidence: Path, root: Path, binary: Path, output: Path, limit: int = 
                 raise ToolError('supplemental oracle MCP server differs from captured evidence')
         binary, binary_hash = capture_binary(binary, output / 'binaries')
         contract = adapter_digest()
+        jdk = jdk_fingerprint()
         epoch = stable_id({"evidence": str(evidence.resolve()), "snapshot": snapshot, "inventory": inventory_hash, "binary": binary_hash, "limit": limit,
-                           "fixture": contract, "mcp_url": mcp_url,
+                           "fixture": contract, "mcp_url": mcp_url, "jdk": jdk,
                            "java_dependency_sources": dependency_snapshots,
                            "oracle_evidence": str(oracle_evidence.resolve()) if oracle_evidence else None})[:20]
         directory = output / epoch
@@ -585,7 +586,7 @@ def replay(evidence: Path, root: Path, binary: Path, output: Path, limit: int = 
                 state.executemany("INSERT OR REPLACE INTO metadata VALUES (?,?)", {
                     "project_root": str(root), "snapshot_sha256": snapshot,
                     "binary_sha256": binary_hash, "original_evidence": str(evidence.resolve()),
-                    "fixture_sha256": contract,
+                    "fixture_sha256": contract, "jdk_fingerprint": jdk,
                     "inventory_sha256": inventory_hash,
                     "audit_scope": metadata.get('audit_scope', 'all'),
                     "java_dependency_sources": canonical_json(dependency_snapshots),

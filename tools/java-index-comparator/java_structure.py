@@ -1,16 +1,33 @@
 """Independent Java syntax oracle; all generated files stay in private artifacts."""
 import atexit
 import fcntl
+from functools import lru_cache
 import os
 import json
 from pathlib import Path
 import subprocess
 import selectors
+import shutil
 import tempfile
 import zlib
 from collections import OrderedDict
 
-from common import ToolError, canonical_json, file_sha256
+from common import ToolError, canonical_json, file_sha256, stable_id
+
+
+@lru_cache(maxsize=1)
+def jdk_fingerprint() -> str:
+    tools = {}
+    for tool in ('java', 'javac'):
+        executable = shutil.which(tool)
+        if executable is None:
+            raise ToolError('JDK 17+ is required for independent Java structure checks')
+        try:
+            version = subprocess.run([executable, '-version'], capture_output=True, timeout=15, check=True)
+        except (OSError, subprocess.SubprocessError) as error:
+            raise ToolError(f'Could not identify Java tool {tool}') from error
+        tools[tool] = (str(Path(executable).resolve()), (version.stdout + version.stderr).decode(errors='replace'))
+    return stable_id(tools)
 
 
 def encode_structure(entries) -> bytes:
@@ -41,7 +58,7 @@ class JavaStructure:
         source = Path(__file__).with_name('JavaStructure.java')
         base = directory / 'java-structure'
         base.mkdir(parents=True, exist_ok=True)
-        classes = base / file_sha256(source)[:20]
+        classes = base / stable_id((file_sha256(source), jdk_fingerprint()))[:20]
         with (base / 'compile.lock').open('a') as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
             if not classes.is_dir():
