@@ -1423,6 +1423,25 @@ fn long_java_chains_keep_an_unqualified_producer_with_arguments() {
 }
 
 #[test]
+fn generic_super_results_select_the_matching_overload() {
+    check_direct_callers(
+        r#"record Item(int leaf) {}
+interface Request<T> {}
+class Base<T> { Request<T> payload(Object key) { return null; } }
+class Endpoint {
+ <T> Item select(Request<T> request) { return null; }
+ Object select(java.time.Instant request) { return null; }
+}
+class Probe<T> extends Base<T> {
+ int read(Endpoint endpoint, T key) { return endpoint.select(super.payload(key)).leaf(); }
+}
+"#,
+        "leaf",
+        &[("read", 9)],
+    );
+}
+
+#[test]
 fn nested_callbacks_keep_the_lexical_receiver_type_variable() {
     check_direct_callers(
         r#"import java.util.function.Function;

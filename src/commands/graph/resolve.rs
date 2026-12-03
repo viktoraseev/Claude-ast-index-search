@@ -3892,6 +3892,35 @@ impl Builder {
         Some(parameters)
     }
 
+    fn java_match_inferred_invariant_argument(
+        &self,
+        source: u32,
+        target: u32,
+        name: &str,
+        line: i64,
+        template: &JavaReceiver,
+        input: (u32, &str),
+    ) -> Option<()> {
+        if !matches!(template, JavaReceiver::Parameterized { .. })
+            || !self.java_has_method_variable(target, template)
+        {
+            return None;
+        }
+        let owner = &self.syms[source as usize];
+        let caller = self.files[owner.file as usize].java.as_ref()?;
+        if !caller
+            .invocation_witnesses(&owner.name, owner.line, owner.java_site, line, name)?
+            .is_empty()
+        {
+            return None;
+        }
+        let identity = self.java_invocation_identity(input.0, input.1, 0)?;
+        self.java_match_result_slot(
+            target, template, (input.0, &identity),
+            &mut JavaResultBindings { types: HashMap::new(), explicit: false }, true, 0,
+        )
+    }
+
     fn java_invocation_applicability(
         &self,
         source: u32,
@@ -3970,22 +3999,8 @@ impl Builder {
                         {
                             return Some(false);
                         }
-                        let owner = &self.syms[source as usize];
-                        let caller = self.files[owner.file as usize].java.as_ref()?;
-                        let witnesses = caller.invocation_witnesses(
-                            &owner.name, owner.line, owner.java_site, line, name,
-                        )?;
-                        if !witnesses.is_empty() {
-                            return None;
-                        }
-                        let identity = self.java_invocation_identity(input_owner, &ty, 0)?;
-                        self.java_match_result_slot(
-                            target,
-                            template,
-                            (input_owner, &identity),
-                            &mut JavaResultBindings { types: HashMap::new(), explicit: false },
-                            true,
-                            0,
+                        self.java_match_inferred_invariant_argument(
+                            source, target, name, line, template, (input_owner, &ty),
                         ).map(|()| true)
                     });
                 match conversion {
@@ -4313,22 +4328,32 @@ impl Builder {
                 };
                 parameters.len() == arguments.len()
                     && arguments.iter().zip(parameters).all(|(input, parameter)| {
-                        input
+                        let Some((owner, input)) = input
                             .as_ref()
-                            .zip(parameter.as_deref())
-                            .and_then(|(input, parameter)| {
-                                let (owner, input) =
-                                    self.java_invocation_argument(source, input)?;
-                                self.java_invocation_identity(owner, &input, 0).zip(
-                                    self.java_invocation_identity_at(
-                                        target,
-                                        parameter,
-                                        0,
-                                        self.syms[target as usize].java_site,
-                                    ),
-                                )
-                            })
-                            .is_some_and(|(input, parameter)| input == parameter)
+                            .and_then(|input| self.java_invocation_argument(source, input))
+                        else {
+                            return false;
+                        };
+                        let symbol = &self.syms[target as usize];
+                        if let Some(parameter) = parameter {
+                            return self.java_invocation_identity(owner, &input, 0).zip(
+                                self.java_invocation_identity_at(target, &parameter, 0, symbol.java_site),
+                            ).is_some_and(|(input, parameter)| input == parameter);
+                        }
+                        if arguments.len() != 1 {
+                            return false;
+                        }
+                        // Matching an invariant slot proves identity with the instantiated formal.
+                        let Some(java) = self.files[symbol.file as usize].java.as_ref() else {
+                            return false;
+                        };
+                        matches!(
+                            java.invocation_signature_at(&symbol.name, symbol.line, symbol.java_callable_ordinal),
+                            Some(([_], false))
+                        ) && java.reference_parameter(&symbol.name, symbol.line, symbol.java_site, 0)
+                            .is_some_and(|template| self.java_match_inferred_invariant_argument(
+                                source, target, name, line, template, (owner, &input),
+                            ).is_some())
                     })
             })
             .collect();
@@ -8148,14 +8173,10 @@ impl Builder {
         }
         if matches!(receiver, JavaReceiver::Super) {
             // `super` retains the current class's substituted superclass;
-            // treating it as the parent's raw name erases concrete arguments.
-            let class = self.class_scope(source)?;
+            // start from its lexical instance to keep the class type variables.
             return self.java_ancestor_receiver(
                 source,
-                &JavaReceiver::BoundType {
-                    class,
-                    arguments: None,
-                },
+                &JavaReceiver::This,
                 ancestor,
                 depth + 1,
                 visiting,
