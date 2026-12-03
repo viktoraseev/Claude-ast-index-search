@@ -767,22 +767,29 @@ class Fixture:
                           if entry.get('usage_kind') in kinds}
             if requested <= file_sites and len(file_sites) <= 2048:
                 positions = sorted(file_sites)
-            request_key = stable_id([attribution, str(path), positions, list(map(str, source_roots))])
-            cached = self.state.execute(
-                'SELECT bindings_json FROM java_call_attribution WHERE request_key=?',
-                (request_key,)).fetchone()
-            if cached is not None:
-                bindings = json.loads(cached[0])
-            else:
-                bindings = getattr(server, attribution)(path, positions, source_roots)
-                if bindings is None and len(positions) > len(requested):
-                    # Sampling the full file is an optimization. If it exceeds
-                    # javac's bound, still attempt the exact requested sites.
-                    bindings = getattr(server, attribution)(path, sorted(requested), source_roots)
-                elif bindings is not None:
-                    with self.state:
-                        self.state.execute('INSERT OR REPLACE INTO java_call_attribution VALUES (?,?)',
-                                           (request_key, canonical_json(bindings)))
+            attempts = [positions]
+            if len(positions) > len(requested):
+                # If full-file attribution exceeds javac's bound, try the exact sites.
+                attempts.append(sorted(requested))
+            root_keys = list(map(str, source_roots))
+            requests = [(sites, stable_id([attribution, str(path), sites, root_keys]))
+                        for sites in attempts]
+            bindings = None
+            for _, request_key in requests:
+                cached = self.state.execute(
+                    'SELECT bindings_json FROM java_call_attribution WHERE request_key=?',
+                    (request_key,)).fetchone()
+                if cached is not None:
+                    bindings = json.loads(cached[0])
+                    break
+            if bindings is None:
+                for sites, request_key in requests:
+                    bindings = getattr(server, attribution)(path, sites, source_roots)
+                    if bindings is not None:
+                        with self.state:
+                            self.state.execute('INSERT OR REPLACE INTO java_call_attribution VALUES (?,?)',
+                                               (request_key, canonical_json(bindings)))
+                        break
         else:
             bindings = getattr(server, attribution)(path, positions, source_roots)
         return [binding for binding in bindings or []

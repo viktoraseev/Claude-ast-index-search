@@ -585,7 +585,12 @@ class Client {
         with patch.object(server, 'source_methods', side_effect=[None, [bindings[1]]]) as attribute:
             self.assertEqual(self.fixture.javac_source_methods('Client.java', subset), [bindings[1]])
             self.assertEqual([len(call.args[1]) for call in attribute.call_args_list], [4, 1])
-        self.assertEqual(self.state.execute('SELECT count(*) FROM java_call_attribution').fetchone()[0], 0)
+        self.assertEqual(self.state.execute('SELECT count(*) FROM java_call_attribution').fetchone()[0], 1)
+        with patch.object(server, 'source_methods', side_effect=AssertionError('unexpected compiler rerun')):
+            self.assertEqual(self.fixture.javac_source_methods('Client.java', subset), [bindings[1]])
+        with patch.object(server, 'source_methods', return_value=bindings) as attribute:
+            self.assertEqual(self.fixture.javac_source_methods('Client.java', sites), bindings)
+            attribute.assert_called_once()
 
     def test_javac_outer_fields_require_resolved_intervening_hierarchy(self):
         source = self.root / 'Probe.java'
