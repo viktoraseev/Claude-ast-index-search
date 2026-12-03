@@ -566,10 +566,18 @@ class Client {
         sites = {(e['line'], e['column']) for e in entries if e.get('name') in {'scale', 'count'}
                  and e.get('usage_kind') in {'call', 'method_reference'}}
         self.assertEqual(len(sites), 4)
+        with self.state:
+            self.state.execute("INSERT INTO metadata VALUES ('jdk_fingerprint','test')")
+        server = structure_server(self.fixture.database.parent)
+        with patch.object(server, 'source_methods', return_value=None):
+            self.assertEqual(self.fixture.javac_source_methods('Client.java', sites), [])
+        self.assertEqual(self.state.execute('SELECT count(*) FROM java_call_attribution').fetchone()[0], 0)
         bindings = self.fixture.javac_source_methods('Client.java', sites)
         self.assertEqual([(b['line'], b['name'], b['first'][0]) for b in bindings],
                          [(4, 'scale', 3), (4, 'count', 2), (5, 'scale', 3)])
         self.assertTrue(all(b['file'] == (package / 'Item.java').as_uri() for b in bindings))
+        with patch.object(server, 'source_methods', side_effect=AssertionError('unexpected compiler rerun')):
+            self.assertEqual(self.fixture.javac_source_methods('Client.java', sites), bindings)
 
     def test_method_positions_confirm_exact_targets_and_identify_enclosing_fallback(self):
         (self.root / 'Probe.java').write_text('class Target {\n'

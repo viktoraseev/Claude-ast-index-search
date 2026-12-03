@@ -128,11 +128,11 @@ class JavaStructure:
         try:
             result = subprocess.run(command, capture_output=True, text=True, timeout=30)
         except subprocess.TimeoutExpired:
-            return []
+            return None
         if result.returncode:
-            return []
+            return None
         value = json.loads(result.stdout)
-        return value if isinstance(value, list) else []
+        return value if isinstance(value, list) else None
 
     def close(self):
         atexit.unregister(self.close)
