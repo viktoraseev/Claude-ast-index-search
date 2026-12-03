@@ -661,7 +661,7 @@ public class JavaStructure {
             var errors = diagnostics.getDiagnostics().stream()
                 .filter(d -> d.getKind() == Diagnostic.Kind.ERROR).toList();
             if (errors.size() >= maxErrors || errors.stream().anyMatch(d -> d.getSource() == null || d.getPosition() < 0))
-                return "[]";
+                return "null";
             List<String> matches = new ArrayList<>();
             new TreePathScanner<Void, Void>() {
                 boolean erroneousSpan(CompilationUnitTree input, long first, long last) {

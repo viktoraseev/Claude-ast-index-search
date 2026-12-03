@@ -592,6 +592,16 @@ class Client {
             self.assertEqual(self.fixture.javac_source_methods('Client.java', sites), bindings)
             attribute.assert_called_once()
 
+    def test_javac_diagnostic_limit_does_not_produce_empty_attribution(self):
+        source = self.root / 'Probe.java'
+        source.write_text('class Probe { void call() { missing(0); } }\n')
+        server = structure_server(self.fixture.database.parent)
+        self.assertEqual(server.source_methods(source, {(1, 29)}, [self.root]), [])
+        methods = '\n'.join(f'void broken{i}() {{ ' + 'missing(0); ' * 100 + '}'
+                            for i in range(201))
+        source.write_text('class Probe { void call() { missing(0); }\n' + methods + '\n}\n')
+        self.assertIsNone(server.source_methods(source, {(1, 29)}, [self.root]))
+
     def test_javac_outer_fields_require_resolved_intervening_hierarchy(self):
         source = self.root / 'Probe.java'
         source.write_text('''class Service {
