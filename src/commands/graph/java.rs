@@ -24,6 +24,7 @@ pub(super) enum TypeAccess {
 pub(super) struct TypeDeclaration {
     pub site: usize,
     pub access: TypeAccess,
+    pub final_class: bool,
     pub static_member: bool,
     pub local: bool,
     pub local_scope: Option<Range<usize>>,
@@ -4130,6 +4131,8 @@ impl JavaSource {
                         .push(TypeDeclaration {
                             site: name.start_byte(),
                             access,
+                            final_class: node.kind() == "record_declaration"
+                                || node.kind() == "class_declaration" && has_modifier("final"),
                             local: node.parent().is_some_and(|parent| {
                                 matches!(
                                     parent.kind(),

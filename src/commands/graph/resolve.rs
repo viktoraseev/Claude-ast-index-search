@@ -2347,6 +2347,23 @@ impl Builder {
         let inputs = self.java_invocation_classes(input_owner, input, input_position);
         let parameters =
             self.java_invocation_classes(parameter_owner, parameter, parameter_position);
+        if let [parameter_class] = parameters.as_slice() {
+            let symbol = &self.syms[*parameter_class as usize];
+            let final_class = self.files[symbol.file as usize]
+                .java
+                .as_ref()
+                .and_then(|java| java.type_declaration_at(&symbol.qual, symbol.line, symbol.java_site))
+                .is_some_and(|declaration| declaration.final_class);
+            if final_class
+                && self.java_invocation_identity_at(input_owner, input, 0, input_position)
+                    .zip(parameter_identity.as_deref())
+                    .is_some_and(|(input, parameter)| {
+                        !input.starts_with('@') && input.contains("::") && input != parameter
+                    })
+            {
+                return Some(false);
+            }
+        }
         let ([input_class], [parameter_class]) = (inputs.as_slice(), parameters.as_slice()) else {
             if let [input_class] = inputs.as_slice() {
                 if parameters.is_empty()
@@ -4008,6 +4025,10 @@ impl Builder {
             return Some(false);
         };
         let mut certain = true;
+        let mut invariant_bindings = JavaResultBindings {
+            types: HashMap::new(),
+            explicit: false,
+        };
         for (index, (input, parameter)) in arguments.iter().zip(parameters.iter()).enumerate() {
             let reference = java.reference_parameter(&symbol.name, symbol.line, symbol.java_site, index);
             if !(variadic && phase < 2 && index + 1 == signature.len())
@@ -4076,6 +4097,44 @@ impl Builder {
                     Some(false) => return Some(false),
                     Some(true) => continue,
                     None => {}
+                }
+            }
+            // An invariant type argument can fix a method variable used by a later argument.
+            if !variadic && signature.len() > 1 && parameter.is_none() {
+                if let Some((owner, ty)) = input.as_ref().and_then(|input| {
+                    self.java_invocation_argument(source, input)
+                }) {
+                    let conversion = match reference {
+                        Some(JavaReceiver::Parameter(parameter)) => invariant_bindings.types
+                            .get(parameter)
+                            .and_then(|(context, bound)| self.java_invocation_conversion_at(
+                                (owner, &ty, None), (*context, bound, None), phase > 0, 0,
+                            )),
+                        Some(template @ JavaReceiver::Parameterized { path, .. }) => {
+                            let erased = self.java_invocation_conversion_at(
+                                (owner, &ty, None), (target, path, symbol.java_site), phase > 0, 0,
+                            );
+                            if erased == Some(false) {
+                                return Some(false);
+                            }
+                            self.java_invocation_identity(owner, &ty, 0).and_then(|identity| {
+                                let mut bindings = JavaResultBindings {
+                                    types: invariant_bindings.types.clone(), explicit: false,
+                                };
+                                self.java_match_result_slot(
+                                    target, template, (owner, &identity), &mut bindings, false, 0,
+                                )?;
+                                invariant_bindings = bindings;
+                                Some(true)
+                            })
+                        }
+                        _ => None,
+                    };
+                    match conversion {
+                        Some(false) => return Some(false),
+                        Some(true) => continue,
+                        None => {}
+                    }
                 }
             }
             if let Some(InvocationArgument::Lambda { arity, .. }) = input {

@@ -4039,6 +4039,32 @@ class Probe extends Parent {
 }
 
 #[test]
+fn generic_overloads_use_invariant_input_slots_to_reject_a_final_class() {
+    check_direct_callers(
+        r#"import external.Key;
+import java.util.function.Function;
+class Product { void leaf() {} }
+final class Item extends Product {}
+class Carrier<K, V> {}
+class Factory {
+ static <K, V extends Product> V create(Carrier<K, V> carrier, V value, Function<V, V> f) { return value; }
+ static <K, V extends Product> V create(Carrier<K, V> carrier, K key, Function<V, V> f) { return null; }
+}
+class Probe {
+ void read(Carrier<Key, Item> carrier, Key key) {
+   Factory.create(carrier, key, item -> item).leaf();
+ }
+ void callback(Carrier<Key, Item> carrier, Key key) {
+   Factory.create(carrier, key, item -> { item.leaf(); return item; });
+ }
+}
+"#,
+        "leaf",
+        &[("read", 11), ("callback", 14)],
+    );
+}
+
+#[test]
 fn explicitly_imported_enum_constant_receivers_create_graph_edges() {
     let artifacts = Path::new(env!("CARGO_MANIFEST_DIR")).join(".artifacts/tests");
     fs::create_dir_all(&artifacts).unwrap();
