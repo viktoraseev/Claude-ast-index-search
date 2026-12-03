@@ -2,6 +2,8 @@ import com.sun.source.tree.*;
 import com.sun.source.doctree.DocCommentTree;
 import com.sun.source.doctree.ReferenceTree;
 import com.sun.source.util.*;
+import javax.lang.model.element.*;
+import javax.lang.model.type.TypeKind;
 import javax.tools.*;
 import java.io.*;
 import java.nio.file.*;
@@ -494,6 +496,10 @@ public class JavaStructure {
     }
 
     public static void main(String[] args) throws Exception {
+        if (args.length == 4 && args[0].equals("--source-methods")) {
+            System.out.println(sourceMethods(Path.of(args[1]), Set.of(args[2].split(",")), args[3]));
+            return;
+        }
         if (args.length == 6 && args[0].equals("--this-constructor")) {
             System.out.println(thisConstructor(Path.of(args[1]), Long.parseLong(args[2]),
                 Long.parseLong(args[3]), args[4], args[5]));
@@ -583,6 +589,131 @@ public class JavaStructure {
 
     static long sourceColumn(String source, long position) {
         return position - source.lastIndexOf('\n', (int) position - 1);
+    }
+
+    /** Attribute requested Java call sites in one compilation of the caller. */
+    static String sourceMethods(Path file, Set<String> sites, String sourcePath) throws IOException {
+        final int maxErrors = 20000;
+        var compiler = ToolProvider.getSystemJavaCompiler();
+        var diagnostics = new DiagnosticCollector<JavaFileObject>();
+        try (var manager = compiler.getStandardFileManager(diagnostics, null, null)) {
+            manager.setLocationFromPaths(StandardLocation.CLASS_PATH, List.of());
+            manager.setLocationFromPaths(StandardLocation.SOURCE_PATH, List.of());
+            var options = new ArrayList<>(List.of("-proc:none", "-Xmaxerrs", Integer.toString(maxErrors), "--enable-preview",
+                "--source", Integer.toString(Runtime.version().feature())));
+            if (!sourcePath.isEmpty()) options.addAll(List.of("-sourcepath", sourcePath));
+            var task = (JavacTask) compiler.getTask(null, manager, diagnostics,
+                options, null, manager.getJavaFileObjects(file));
+            var unit = task.parse().iterator().next();
+            task.analyze();
+            var trees = Trees.instance(task);
+            var positions = trees.getSourcePositions();
+            var source = unit.getSourceFile().getCharContent(true).toString();
+            var errors = diagnostics.getDiagnostics().stream()
+                .filter(d -> d.getKind() == Diagnostic.Kind.ERROR).toList();
+            if (errors.size() >= maxErrors || errors.stream().anyMatch(d -> d.getSource() == null || d.getPosition() < 0))
+                return "[]";
+            List<String> matches = new ArrayList<>();
+            new TreePathScanner<Void, Void>() {
+                boolean erroneousSpan(CompilationUnitTree input, long first, long last) {
+                    return first < 0 || last <= first || errors.stream().anyMatch(d ->
+                        d.getSource().toUri().equals(input.getSourceFile().toUri())
+                        && first <= d.getPosition() && d.getPosition() < last);
+                }
+
+                boolean unresolved(TreePath path) {
+                    var type = trees.getTypeMirror(path);
+                    return type == null || type.getKind() == TypeKind.ERROR;
+                }
+
+                void record(Tree call, long caret, List<TreePath> operands) {
+                    if (caret < 0) return;
+                    long line = unit.getLineMap().getLineNumber(caret);
+                    long column = sourceColumn(source, caret);
+                    if (!sites.contains(line + ":" + column)
+                        || erroneousSpan(unit, positions.getStartPosition(unit, call), positions.getEndPosition(unit, call))
+                        || operands.stream().anyMatch(this::unresolved)) return;
+                    if (!(trees.getElement(getCurrentPath()) instanceof ExecutableElement method)
+                        || method.getKind() != ElementKind.METHOD
+                        || !(method.getEnclosingElement() instanceof TypeElement owner)
+                        || owner.asType().getKind() == TypeKind.ERROR
+                        || method.getReturnType().getKind() == TypeKind.ERROR
+                        || method.getParameters().stream().anyMatch(p -> p.asType().getKind() == TypeKind.ERROR)) return;
+                    var target = trees.getPath(method);
+                    if (target == null && owner.getKind() == ElementKind.RECORD
+                        && trees.getPath(owner) instanceof TreePath record
+                        && record.getLeaf() instanceof ClassTree declaration) {
+                        for (var component : owner.getRecordComponents()) {
+                            if (!method.equals(component.getAccessor())) continue;
+                            for (var member : declaration.getMembers()) {
+                                if (member instanceof VariableTree field
+                                    && field.getName().contentEquals(component.getSimpleName())) {
+                                    target = new TreePath(record, field);
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if (target == null) {
+                        var module = task.getElements().getModuleOf(owner);
+                        if (module != null && !module.isUnnamed()) {
+                            String moduleName = module.getQualifiedName().toString();
+                            try {
+                                if (moduleName.startsWith("java.")
+                                    && manager.getLocationForModule(StandardLocation.SYSTEM_MODULES, moduleName) != null)
+                                    matches.add("{\"line\":" + line + ",\"column\":" + column
+                                        + ",\"name\":" + quote(method.getSimpleName().toString())
+                                        + ",\"platform_module\":" + quote(moduleName) + "}");
+                            } catch (IOException error) {
+                                // An unavailable platform module does not establish a binding.
+                            }
+                        }
+                        return;
+                    }
+                    var input = target.getCompilationUnit();
+                    long start = positions.getStartPosition(input, target.getLeaf());
+                    long end = positions.getEndPosition(input, target.getLeaf());
+                    long signatureEnd = target.getLeaf() instanceof MethodTree declaration && declaration.getBody() != null
+                        ? positions.getStartPosition(input, declaration.getBody()) : end;
+                    if (erroneousSpan(input, start, signatureEnd)) return;
+                    var targetSource = input.getSourceFile();
+                    String content;
+                    try {
+                        content = targetSource.getCharContent(true).toString();
+                    } catch (IOException error) {
+                        return;
+                    }
+                    matches.add("{\"line\":" + line + ",\"column\":" + column
+                        + ",\"name\":" + quote(method.getSimpleName().toString())
+                        + ",\"file\":" + quote(targetSource.toUri().toString())
+                        + ",\"first\":[" + input.getLineMap().getLineNumber(start) + ","
+                        + sourceColumn(content, start) + "],\"last\":["
+                        + input.getLineMap().getLineNumber(end - 1) + ","
+                        + sourceColumn(content, end - 1) + "]}");
+                }
+
+                @Override public Void visitMethodInvocation(MethodInvocationTree call, Void unused) {
+                    Tree select = call.getMethodSelect();
+                    long caret = positions.getStartPosition(unit, select);
+                    List<TreePath> operands = new ArrayList<>();
+                    for (var argument : call.getArguments()) operands.add(new TreePath(getCurrentPath(), argument));
+                    if (select instanceof MemberSelectTree member) {
+                        caret = positions.getEndPosition(unit, member) - member.getIdentifier().length();
+                        operands.add(new TreePath(new TreePath(getCurrentPath(), select), member.getExpression()));
+                    }
+                    record(call, caret, operands);
+                    return super.visitMethodInvocation(call, unused);
+                }
+
+                @Override public Void visitMemberReference(MemberReferenceTree call, Void unused) {
+                    if (call.getMode() == MemberReferenceTree.ReferenceMode.INVOKE)
+                        record(call, positions.getEndPosition(unit, call) - call.getName().length(),
+                            List.of(new TreePath(getCurrentPath(), call.getQualifierExpression())));
+                    return super.visitMemberReference(call, unused);
+                }
+            }.scan(unit, null);
+            return "[" + String.join(",", matches) + "]";
+        }
     }
 
     /** Positional proof from the platform classpath, without loading project dependencies. */

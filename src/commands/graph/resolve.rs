@@ -42,11 +42,18 @@ struct JavaResultBindings {
     explicit: bool,
 }
 
+#[derive(Clone, Copy)]
+enum JavaAncestor<'a> {
+    Indexed(u32),
+    External(&'a str),
+}
+
 thread_local! {
     // Cleared for each reference; repeated unsuccessful chain projections
     // otherwise expand exponentially even with a recursion depth bound.
     static JAVA_VALUE_CACHE: RefCell<JavaValueCache> = RefCell::new(HashMap::new());
     static JAVA_ACTIVE_INVOCATIONS: RefCell<JavaInvocationSites> = RefCell::new(HashSet::new());
+    static JAVA_ACTIVE_CALLBACKS: RefCell<JavaInvocationSites> = RefCell::new(HashSet::new());
 }
 
 fn strip_source_extension(path: &str) -> &str {
@@ -2054,7 +2061,28 @@ impl Builder {
         if parameter_array.is_some() {
             return Some(false);
         }
+        let input_raw = input.split('<').next().unwrap_or(input);
+        let parameter_raw = parameter.split('<').next().unwrap_or(parameter);
+        // Iterator declares no superinterfaces. Its exact nominal type
+        // cannot widen to another declaration except Object.
+        if input_raw.rsplit("::").next() == Some("Iterator")
+            && Self::java_signature_variable(parameter_raw).is_none()
+            && self
+                .java_invocation_identity_at(input_owner, input_raw, 0, input_position)
+                .as_deref()
+                == Some("java::util::Iterator")
+            && self
+                .java_invocation_identity_at(parameter_owner, parameter_raw, 0, parameter_position)
+                .is_some_and(|identity| {
+                    !matches!(identity.as_str(), "java::util::Iterator" | "java::lang::Object")
+                })
+        {
+            return Some(false);
+        }
         if input.contains('<') || parameter.contains('<') {
+            if input.contains('<') && Self::java_primitive(parameter) {
+                return Some(false);
+            }
             let split = |ty: &str| ty.split('<').next().unwrap_or(ty).to_owned();
             let input_raw = split(input);
             let parameter_raw = split(parameter);
@@ -2491,10 +2519,19 @@ impl Builder {
         source: u32,
         receiver: &JavaReceiver,
     ) -> Option<(u32, String)> {
+        self.java_receiver_invocation_type_with_arrays(source, receiver, false)
+    }
+
+    fn java_receiver_invocation_type_with_arrays(
+        &self,
+        source: u32,
+        receiver: &JavaReceiver,
+        include_arrays: bool,
+    ) -> Option<(u32, String)> {
         let (owner, value) = self.java_declared_receiver(source, receiver, 0)?;
-        // Keep erased Object, primitive and array expression results outside
-        // this nominal receiver contract; their previous uncertainty is retained.
-        if matches!(&value, JavaReceiver::Array(_) | JavaReceiver::ArrayOf(_))
+        // Most callers use nominal types only. Fixed-arity varargs
+        // inference also needs the type of an array expression.
+        if !include_arrays && matches!(&value, JavaReceiver::Array(_) | JavaReceiver::ArrayOf(_))
             || matches!(&value, JavaReceiver::Type(path) if Self::java_primitive(path)
                 || self.java_lang_type(owner, path).as_deref() == Some("java::lang::Object"))
         {
@@ -2579,6 +2616,20 @@ impl Builder {
         }
     }
 
+    fn java_array_invocation_component(
+        &self,
+        source: u32,
+        input: &InvocationArgument,
+    ) -> Option<(u32, String)> {
+        let (context, ty) = match input {
+            InvocationArgument::Value(receiver) | InvocationArgument::Field(receiver) => {
+                self.java_receiver_invocation_type_with_arrays(source, receiver, true)
+            }
+            _ => self.java_invocation_argument(source, input),
+        }?;
+        Some((context, ty.strip_suffix("[]")?.to_owned()))
+    }
+
     fn java_invocation_formals(
         &self,
         target: u32,
@@ -2614,24 +2665,35 @@ impl Builder {
         )
     }
 
-    // A zero-argument generic factory can leave its type arguments open
-    // while still declaring a fixed nominal result type.
-    fn java_argument_factory_result_erasure(
+    // Missing type arguments can leave a provable nominal result type.
+    fn java_argument_result_erasure(
         &self,
         source: u32,
         argument: &InvocationArgument,
-    ) -> Option<(u32, &str)> {
+    ) -> Option<(u32, String)> {
+        if let InvocationArgument::Value(receiver) | InvocationArgument::Field(receiver) = argument {
+            if let Some((owner, value)) = self.java_declared_receiver(source, receiver, 0) {
+                match value {
+                    JavaReceiver::Parameterized { path, .. } => return Some((owner, path)),
+                    JavaReceiver::BoundType { class, arguments: Some(_) } => {
+                        return Some((class, self.syms[class as usize].qual.clone()));
+                    }
+                    _ => {}
+                }
+            }
+        }
         let InvocationArgument::Value(JavaReceiver::Invocation {
             receiver,
             name,
             line,
-            arguments: 0,
+            arguments,
             ..
         }) = argument
         else {
             return None;
         };
-        let targets = self.java_invocation_targets(source, receiver.as_deref(), name, *line, 0, 0);
+        let targets =
+            self.java_invocation_targets(source, receiver.as_deref(), name, *line, *arguments, 0);
         let [target] = targets.as_slice() else {
             return None;
         };
@@ -2644,7 +2706,7 @@ impl Builder {
             return None;
         };
         self.java_has_method_variable(*target, template)
-            .then_some((*target, path.as_str()))
+            .then(|| (*target, path.clone()))
     }
 
     fn java_scalar_witnesses(&self, target: u32, variable: &str) -> Vec<usize> {
@@ -2694,12 +2756,105 @@ impl Builder {
         match template {
             JavaReceiver::Parameter(parameter) => predicate(parameter),
             JavaReceiver::ArrayOf(element) => Self::java_type_variable_matches(element, predicate),
-            JavaReceiver::Parameterized { arguments, .. } => arguments
+            JavaReceiver::Parameterized { arguments, .. }
+            | JavaReceiver::BoundType { arguments: Some(arguments), .. } => arguments
                 .iter()
                 .flatten()
                 .any(|argument| Self::java_type_variable_matches(argument, predicate)),
             _ => false,
         }
+    }
+
+    fn java_callback_sibling_input(
+        &self,
+        source: u32,
+        target: u32,
+        call_line: i64,
+        call_name: &str,
+        callback: usize,
+        parameter: &str,
+        receiver: Option<&JavaReceiver>,
+    ) -> Option<(u32, JavaReceiver)> {
+        let owner = &self.syms[source as usize];
+        let caller = self.files[owner.file as usize].java.as_ref()?;
+        let actuals = caller.invocation_arguments(
+            &owner.name, owner.line, owner.java_site, call_line, call_name,
+        )?;
+        if actuals.iter().flatten().any(|arg| matches!(arg, InvocationArgument::MethodReference(_))) {
+            let site = (source, call_line, None, call_name.to_owned());
+            if !JAVA_ACTIVE_CALLBACKS.with(|active| active.borrow_mut().insert(site.clone())) {
+                return None;
+            }
+            let result = self.java_inferred_result_slots(
+                source, target, call_line, call_name,
+                &JavaReceiver::Parameter(parameter.to_owned()), None, receiver,
+            );
+            JAVA_ACTIVE_CALLBACKS.with(|active| active.borrow_mut().remove(&site));
+            if let Some(value) = result {
+                return Some((source, self.java_bind_result_identity(target, source, value, 0)));
+            }
+        }
+        let symbol = &self.syms[target as usize];
+        let java = self.files[symbol.file as usize].java.as_ref()?;
+        let (formals, variadic) =
+            java.invocation_signature_at(&symbol.name, symbol.line, symbol.java_callable_ordinal)?;
+        if variadic || formals.len() != actuals.len() {
+            return None;
+        }
+        let witnesses = caller.invocation_witnesses(
+            &owner.name, owner.line, owner.java_site, call_line, call_name,
+        )?;
+        if !witnesses.is_empty() {
+            let variables = java.method_type_parameters(&symbol.name, symbol.line, symbol.java_site);
+            if variables.len() != witnesses.len() {
+                return None;
+            }
+            let slot = variables.iter().position(|name| name == parameter)?;
+            let identity = self.java_invocation_identity(source, &witnesses[slot], 0)?;
+            return self.java_result_bound_accepts(target, parameter, (source, &identity))
+                .then(|| Self::java_receiver_from_signature(&identity, 0).map(|value| (source, value)))
+                .flatten();
+        }
+        let mut bindings = JavaResultBindings {
+            types: HashMap::new(),
+            explicit: false,
+        };
+        for (index, actual) in actuals.iter().enumerate() {
+            if index == callback {
+                continue;
+            }
+            let formal = java.reference_parameter(&symbol.name, symbol.line, symbol.java_site, index)?;
+            if !Self::java_type_variable_matches(formal, &|name| name == parameter) {
+                continue;
+            }
+            let actual = actual.as_ref()?;
+            // A sibling invocation may supply a type. Exclude callback bodies
+            // as direct witnesses and guard against revisiting the same site.
+            let declared = match actual {
+                InvocationArgument::Type(_) => true,
+                InvocationArgument::Value(JavaReceiver::Invocation { .. }) => true,
+                InvocationArgument::Field(JavaReceiver::Field { receiver, .. }) => matches!(
+                    receiver.as_ref(),
+                    JavaReceiver::This | JavaReceiver::Super | JavaReceiver::Type(_)
+                ),
+                _ => false,
+            };
+            if !declared {
+                return None;
+            }
+            let site = (source, call_line, None, call_name.to_owned());
+            if !JAVA_ACTIVE_CALLBACKS.with(|active| active.borrow_mut().insert(site.clone())) {
+                return None;
+            }
+            let actual_type = self.java_invocation_argument(source, actual);
+            JAVA_ACTIVE_CALLBACKS.with(|active| active.borrow_mut().remove(&site));
+            let (owner, ty) = actual_type?;
+            let ty = Self::java_boxed_type(&ty).unwrap_or(&ty);
+            let identity = self.java_invocation_identity(owner, ty, 0)?;
+            self.java_match_result_slot(target, formal, (owner, &identity), &mut bindings, false, 0)?;
+        }
+        let (owner, spelling) = bindings.types.remove(parameter)?;
+        Some((owner, Self::java_receiver_from_signature(&spelling, 0)?))
     }
 
     /// Bind invariant slots recursively. Unknown/raw inputs and conflicting
@@ -2764,14 +2919,16 @@ impl Builder {
                         return None;
                     }
                     let classes = self.java_invocation_classes(target, &formal, None);
-                    let [class] = classes.as_slice() else {
-                        return None;
+                    let ancestor = match classes.as_slice() {
+                        [class] => JavaAncestor::Indexed(*class),
+                        [] if formal.starts_with("java::") => JavaAncestor::External(&formal),
+                        _ => return None,
                     };
                     let value = Self::java_receiver_from_signature(input, 0)?;
                     let (owner, projected) = self.java_ancestor_receiver(
                         input_owner,
                         &value,
-                        *class,
+                        ancestor,
                         0,
                         &mut HashSet::new(),
                     )?;
@@ -2805,6 +2962,17 @@ impl Builder {
             }
             JavaReceiver::Type(path) => {
                 (self.java_invocation_identity(target, path, 0)? == input).then_some(())
+            }
+            JavaReceiver::BoundType { class, arguments } => {
+                let path = &self.syms[*class as usize].qual;
+                let Some(arguments) = arguments else {
+                    return (path == input).then_some(());
+                };
+                let template = JavaReceiver::Parameterized {
+                    path: path.clone(),
+                    arguments: arguments.clone(),
+                };
+                self.java_match_result_slot(target, &template, (input_owner, input), bindings, invariant, depth)
             }
             _ => None,
         }
@@ -2952,6 +3120,17 @@ impl Builder {
                     })
                     .collect::<Option<_>>()?,
             }),
+            JavaReceiver::BoundType { class, arguments } => {
+                let arguments = match arguments {
+                    Some(arguments) => Some(arguments.iter().map(|argument| {
+                        self.java_substitute_result_slots(
+                            target, argument.as_ref()?, bindings, depth + 1,
+                        ).map(Some)
+                    }).collect::<Option<_>>()?),
+                    None => None,
+                };
+                Some(JavaReceiver::BoundType { class: *class, arguments })
+            }
             JavaReceiver::Type(path) => Some(JavaReceiver::Type(
                 self.java_invocation_identity(target, path, 0)?,
             )),
@@ -3043,7 +3222,7 @@ impl Builder {
                         continue;
                     };
                     let Some((owner, parent)) = self.java_ancestor_receiver(
-                        input_owner, &value, *class, 0, &mut HashSet::new(),
+                        input_owner, &value, JavaAncestor::Indexed(*class), 0, &mut HashSet::new(),
                     ) else {
                         continue;
                     };
@@ -3085,7 +3264,7 @@ impl Builder {
             call_java.invocation_witnesses(&owner.name, owner.line, owner.java_site, line, name)?;
         let inputs =
             call_java.invocation_arguments(&owner.name, owner.line, owner.java_site, line, name)?;
-        if variadic || formals.len() != inputs.len() {
+        if formals.len() != inputs.len() {
             return None;
         }
         let mut bindings = JavaResultBindings {
@@ -3162,10 +3341,23 @@ impl Builder {
             let formal =
                 java.reference_parameter(&symbol.name, symbol.line, symbol.java_site, index)?;
             let input = input.as_ref()?;
+            if variadic && index + 1 == formals.len() {
+                // A reference array can supply the trailing varargs array directly.
+                // Its component type is the witness for the declared element type.
+                let (context, element) = self.java_array_invocation_component(source, input)?;
+                if matches!(formal, JavaReceiver::Parameter(_)) && Self::java_primitive(&element) {
+                    return None;
+                }
+                let identity = self.java_invocation_identity(context, &element, 0)?;
+                self.java_match_result_slot(
+                    target, formal, (context, &identity), &mut bindings, false, 0,
+                )?;
+                continue;
+            }
             if let InvocationArgument::MethodReference(reference) = input {
                 let callback =
                     java.callback_parameter(&symbol.name, symbol.line, symbol.java_site, index)?;
-                callbacks.push((callback, Some(reference)));
+                callbacks.push((callback, Some(reference), None));
                 continue;
             }
             if let InvocationArgument::Lambda { arity, result } = input {
@@ -3180,16 +3372,21 @@ impl Builder {
                         self.java_source_callback_input(target, signature, 0, *arity, 0)?;
                     }
                 }
-                callbacks.push((callback, result.as_ref()));
+                callbacks.push((callback, result.as_ref(), Some(*arity)));
                 continue;
             }
             let (context, ty) = self.java_invocation_argument(source, input)?;
-            let identity = self.java_invocation_identity(context, &ty, 0)?;
+            let ty = if matches!(formal, JavaReceiver::Parameter(_)) {
+                Self::java_boxed_type(&ty).unwrap_or(&ty)
+            } else {
+                &ty
+            };
+            let identity = self.java_invocation_identity(context, ty, 0)?;
             self.java_match_result_slot(
                 target, formal, (context, &identity), &mut bindings, false, 0,
             )?;
         }
-        for &(formal, result) in &callbacks {
+        for &(formal, result, arity) in &callbacks {
             let Some(result) = result else {
                 continue;
             };
@@ -3199,15 +3396,27 @@ impl Builder {
                 continue;
             };
             let name = path.rsplit("::").next()?;
-            if !matches!(
+            let projected;
+            let slot = if matches!(
                 name,
                 "Function" | "BiFunction" | "UnaryOperator" | "BinaryOperator" | "Supplier"
-            ) || self.java_functional_arity(target, formal).is_none()
+            ) && self.java_functional_arity(target, formal).is_some()
             {
-                continue;
-            }
-            let Some(Some(slot)) = arguments.last() else {
-                continue;
+                let Some(Some(slot)) = arguments.last() else {
+                    continue;
+                };
+                slot
+            } else {
+                let Some((method, result, _)) =
+                    self.java_source_callback_template(target, formal, None, arity, 0)
+                else {
+                    continue;
+                };
+                let Some((_, slot)) = self.java_member_projection(target, formal, method, result, 0) else {
+                    continue;
+                };
+                projected = slot;
+                &projected
             };
             if !self.java_has_method_variable(target, slot) {
                 continue;
@@ -3345,7 +3554,11 @@ impl Builder {
         if reference.arguments.is_some() {
             return None;
         }
-        let inputs = self.java_functional_arity(factory, callback)?;
+        let library_arity = self.java_functional_arity(factory, callback);
+        let inputs = library_arity.or_else(|| {
+            self.java_source_callback_template(factory, callback, None, None, 0)
+                .map(|(_, _, arity)| arity)
+        })?;
         let resolution = match self.resolve_java_expression_call(owner.file, source, name, line)? {
             Ok(resolution) => resolution,
             Err(DropReason::ReceiverUnresolved) if name == "toString" && inputs == 1 => {
@@ -3355,18 +3568,46 @@ impl Builder {
             }
             Err(_) => return None,
         };
-        let [target] = resolution.targets.as_slice() else {
-            return None;
+        let callback_input = |index| {
+            if library_arity.is_some() {
+                Some((factory, Self::java_functional_input(callback, index)?.clone()))
+            } else {
+                self.java_source_callback_input(factory, callback, index, inputs, 0)
+            }
         };
-        if !resolution.confidence.is_resolved() {
-            return None;
-        }
-        let symbol = &self.syms[*target as usize];
-        let java = self.files[symbol.file as usize].java.as_ref()?;
-        let unbound = !java.is_static_method(&symbol.name, symbol.line, symbol.java_site)
-            && self.java_qualifier_path(source, &reference.receiver, 0).is_some_and(|path| {
+        let qualifier_is_type =
+            self.java_qualifier_path(source, &reference.receiver, 0).is_some_and(|path| {
                 reference.qualifier_type.as_deref() == Some(path.as_str())
             });
+        let mut targets = resolution.targets;
+        if targets.len() > 1 && !qualifier_is_type {
+            let arguments = (0..inputs)
+                .map(|index| {
+                    let (owner, template) = callback_input(index)?;
+                    let value =
+                        self.java_substitute_result_slots(owner, &template, &bindings.types, 0)?;
+                    let (owner, spelling) = self.java_receiver_invocation_type(owner, &value)?;
+                    let identity = self.java_invocation_identity(owner, &spelling, 0)?;
+                    Some(Some(InvocationArgument::Type(identity)))
+                })
+                .collect::<Option<Vec<_>>>()?;
+            targets.retain(|&target| {
+                (0..3).any(|phase| {
+                    self.java_invocation_applicability(source, target, name, line, &arguments, phase)
+                        != Some(false)
+                })
+            });
+            self.java_narrow_targets_for_arguments(source, name, line, &mut targets, &arguments);
+        } else if !resolution.confidence.is_resolved() {
+            return None;
+        }
+        let [target] = targets.as_slice() else {
+            return None;
+        };
+        let symbol = &self.syms[*target as usize];
+        let java = self.files[symbol.file as usize].java.as_ref()?;
+        let unbound = qualifier_is_type
+            && !java.is_static_method(&symbol.name, symbol.line, symbol.java_site);
         if !java.accepts_arguments_at(
             &symbol.name, symbol.line, symbol.java_callable_ordinal,
             inputs.checked_sub(usize::from(unbound))?,
@@ -3374,21 +3615,26 @@ impl Builder {
             return None;
         }
         let mut inferred_receiver = None;
+        let mut method_bindings = JavaResultBindings {
+            types: HashMap::new(),
+            explicit: false,
+        };
         for index in 0..inputs {
-            let input = Self::java_functional_input(callback, index)?;
+            let (input_scope, input) = callback_input(index)?;
+            let input = &input;
             let (parameter_owner, parameter) = if unbound && index == 0 {
                 let classes = self.java_receiver_classes(source, &reference.receiver, 0);
                 let [class] = classes.as_slice() else {
                     return None;
                 };
-                (source, self.syms[*class as usize].qual.as_str())
+                (source, Some(self.syms[*class as usize].qual.as_str()))
             } else {
                 let (parameters, variadic) =
                     java.invocation_signature_at(&symbol.name, symbol.line, symbol.java_callable_ordinal)?;
                 if variadic {
                     return None;
                 }
-                (*target, parameters.get(index - usize::from(unbound))?.as_deref()?)
+                (*target, parameters.get(index - usize::from(unbound))?.as_deref())
             };
             let (context, input) = if let JavaReceiver::Parameter(variable) = input {
                 if let Some(bound) = bindings.types.get(variable) {
@@ -3400,7 +3646,7 @@ impl Builder {
                 {
                     // Type::instanceMethod exposes Type as its first callback
                     // input even when no ordinary argument binds that slot.
-                    let ty = self.java_invocation_identity(parameter_owner, parameter, 0)?;
+                    let ty = self.java_invocation_identity(parameter_owner, parameter?, 0)?;
                     if !self.java_result_bound_accepts(factory, variable, (parameter_owner, &ty)) {
                         return None;
                     }
@@ -3410,16 +3656,45 @@ impl Builder {
                     return None;
                 }
             } else {
-                let value = self.java_substitute_result_slots(factory, input, &bindings.types, 0)?;
-                self.java_receiver_invocation_type(factory, &value)?
+                let value =
+                    self.java_substitute_result_slots(input_scope, input, &bindings.types, 0)?;
+                self.java_receiver_invocation_type(input_scope, &value)?
             };
+            if !(unbound && index == 0) {
+                let argument = index - usize::from(unbound);
+                if let Some(template) = java.reference_parameter(
+                    &symbol.name, symbol.line, symbol.java_site, argument,
+                ).filter(|template| self.java_has_method_variable(*target, template)) {
+                    let ty = Self::java_boxed_type(&input).unwrap_or(&input);
+                    let identity = self.java_invocation_identity(context, ty, 0)?;
+                    self.java_match_result_slot(
+                        *target, template, (context, &identity), &mut method_bindings, false, 0,
+                    )?;
+                    continue;
+                }
+            }
             if self.java_invocation_conversion_at(
-                (context, &input, None), (parameter_owner, parameter, None), true, 0,
+                (context, &input, None), (parameter_owner, parameter?, None), true, 0,
             ) != Some(true) {
                 return None;
             }
         }
         let result = (|| {
+            if let Some(template) = java.method_result_template(
+                &symbol.name, symbol.line, symbol.java_site,
+            ).filter(|template| self.java_has_method_variable(*target, template)) {
+                self.java_infer_parameterized_bounds(*target, template, &mut method_bindings)?;
+                if Self::java_type_variable_matches(template, &|variable| {
+                    !method_bindings.types.contains_key(variable)
+                }) {
+                    return None;
+                }
+                let value = self.java_substitute_result_slots(
+                    *target, template, &method_bindings.types, 0,
+                )?;
+                let (owner, ty) = self.java_receiver_invocation_type(*target, &value)?;
+                return Some((owner, self.java_invocation_identity(owner, &ty, 0)?));
+            }
             if let Some(result) = java.return_receiver(&symbol.name, symbol.line, symbol.java_site) {
                 if !matches!(result, JavaReceiver::Type(_)) {
                     if self.java_has_method_variable(*target, result) {
@@ -3611,10 +3886,9 @@ impl Builder {
         phase: u8,
     ) -> Option<bool> {
         let symbol = &self.syms[target as usize];
-        self.files[symbol.file as usize]
-            .java
-            .as_ref()?
-            .invocation_signature_at(&symbol.name, symbol.line, symbol.java_callable_ordinal)?;
+        let java = self.files[symbol.file as usize].java.as_ref()?;
+        let (signature, variadic) =
+            java.invocation_signature_at(&symbol.name, symbol.line, symbol.java_callable_ordinal)?;
         let Some(parameters) =
             self.java_contextual_formals(source, target, name, line, arguments.len(), phase)
         else {
@@ -3622,6 +3896,88 @@ impl Builder {
         };
         let mut certain = true;
         for (index, (input, parameter)) in arguments.iter().zip(parameters.iter()).enumerate() {
+            let reference = java.reference_parameter(&symbol.name, symbol.line, symbol.java_site, index);
+            if !(variadic && phase < 2 && index + 1 == signature.len())
+                && match reference {
+                    Some(JavaReceiver::Parameterized { .. }) => true,
+                    Some(JavaReceiver::Type(path)) => {
+                        self.java_known_container(target, path).is_some()
+                    }
+                    _ => false,
+                }
+                && match input {
+                    Some(InvocationArgument::Type(ty)) => ty.ends_with("[]"),
+                    Some(InvocationArgument::Value(receiver) | InvocationArgument::Field(receiver)) => {
+                        self.java_array_element_receiver(source, receiver, 0).is_some()
+                    }
+                    _ => false,
+                }
+            {
+                return Some(false);
+            }
+            if parameter.is_none()
+                && (!variadic || phase < 2)
+                && matches!(reference, Some(JavaReceiver::ArrayOf(_)))
+                && input.as_ref().and_then(|input| self.java_invocation_argument(source, input))
+                    .is_some_and(|(_, ty)| ty != "null" && ty != "?" && !ty.ends_with("[]"))
+            {
+                return Some(false);
+            }
+            if phase < 2 && variadic && index + 1 == signature.len() {
+                if let Some((_, ty)) = input
+                    .as_ref()
+                    .and_then(|input| self.java_invocation_argument(source, input))
+                {
+                    if ty != "null" && !ty.ends_with("[]") {
+                        return Some(false);
+                    }
+                }
+            }
+            if !variadic && signature.len() == 1 && parameter.is_none() {
+                let conversion = reference
+                    .filter(|template| {
+                        matches!(template, JavaReceiver::Parameterized { .. })
+                            && self.java_has_method_variable(target, template)
+                    })
+                    .and_then(|template| {
+                        let (input_owner, ty) =
+                            self.java_invocation_argument(source, input.as_ref()?)?;
+                        let JavaReceiver::Parameterized { path, .. } = template else {
+                            return None;
+                        };
+                        if self.java_invocation_conversion_at(
+                            (input_owner, &ty, None),
+                            (target, path, symbol.java_site),
+                            phase > 0,
+                            0,
+                        ) == Some(false)
+                        {
+                            return Some(false);
+                        }
+                        let owner = &self.syms[source as usize];
+                        let caller = self.files[owner.file as usize].java.as_ref()?;
+                        let witnesses = caller.invocation_witnesses(
+                            &owner.name, owner.line, owner.java_site, line, name,
+                        )?;
+                        if !witnesses.is_empty() {
+                            return None;
+                        }
+                        let identity = self.java_invocation_identity(input_owner, &ty, 0)?;
+                        self.java_match_result_slot(
+                            target,
+                            template,
+                            (input_owner, &identity),
+                            &mut JavaResultBindings { types: HashMap::new(), explicit: false },
+                            true,
+                            0,
+                        ).map(|()| true)
+                    });
+                match conversion {
+                    Some(false) => return Some(false),
+                    Some(true) => continue,
+                    None => {}
+                }
+            }
             if let Some(InvocationArgument::Lambda { arity, .. }) = input {
                 let java = self.files[symbol.file as usize].java.as_ref()?;
                 if let Some(template) =
@@ -3633,14 +3989,15 @@ impl Builder {
                         }
                         continue;
                     }
-                    if *arity > 0
-                        && java
-                            .callback_parameter(&symbol.name, symbol.line, symbol.java_site, index)
-                            .is_some_and(|callback| {
-                                self.java_source_callback_template(target, callback, 0, *arity, 0)
-                                    .is_some()
-                            })
+                    if let Some((_, _, inputs)) = java
+                        .callback_parameter(&symbol.name, symbol.line, symbol.java_site, index)
+                        .and_then(|callback| {
+                            self.java_source_callback_template(target, callback, Some(0), None, 0)
+                        })
                     {
+                        if inputs != *arity {
+                            return Some(false);
+                        }
                         continue;
                     }
                     if let JavaReceiver::Parameter(parameter) = template {
@@ -3712,8 +4069,7 @@ impl Builder {
                         let Some((input_owner, input_type)) =
                             self.java_invocation_argument(source, input)
                         else {
-                            let (factory, result) =
-                                self.java_argument_factory_result_erasure(source, input)?;
+                            let (owner, erasure) = self.java_argument_result_erasure(source, input)?;
                             if Self::java_primitive(parameter) {
                                 return Some(false);
                             }
@@ -3721,7 +4077,7 @@ impl Builder {
                             // Erasure can exclude unrelated formals, but it does
                             // not prove that the type arguments are compatible.
                             return (self.java_invocation_conversion_at(
-                                (factory, result, self.syms[factory as usize].java_site),
+                                (owner, &erasure, self.syms[owner as usize].java_site),
                                 (target, formal, symbol.java_site),
                                 false,
                                 0,
@@ -3801,11 +4157,10 @@ impl Builder {
                     java.reference_parameter(&symbol.name, symbol.line, symbol.java_site, index)?;
                 if let JavaReceiver::Parameterized { path, .. } = formal {
                     // Unbound class parameters can hide a formal's full type.
-                    // Its declared erasure still rules out unrelated factories.
-                    let (factory, result) =
-                        self.java_argument_factory_result_erasure(source, input.as_ref()?)?;
+                    // Its declared erasure still rules out unrelated arguments.
+                    let (owner, erasure) = self.java_argument_result_erasure(source, input.as_ref()?)?;
                     return (self.java_invocation_conversion_at(
-                        (factory, result, self.syms[factory as usize].java_site),
+                        (owner, &erasure, self.syms[owner as usize].java_site),
                         (target, path, symbol.java_site),
                         false,
                         0,
@@ -3900,6 +4255,9 @@ impl Builder {
     ) {
         if targets.len() < 2 {
             return;
+        }
+        if let [Some(input)] = arguments {
+            self.java_prefer_unbounded_array_overload(source, name, line, input, targets);
         }
         let Some(phase) = (0..3).find(|&phase| {
             targets.iter().any(|&target| {
@@ -4002,6 +4360,67 @@ impl Builder {
         };
         let candidates = targets.clone();
         targets.retain(|&target| !candidates.iter().any(|&other| more_specific(other, target)));
+    }
+
+    /// With a reference array, an unbounded T[] formal is more specific
+    /// than an unbounded T formal in the same fixed-arity overload set.
+    fn java_prefer_unbounded_array_overload(
+        &self,
+        source: u32,
+        name: &str,
+        line: i64,
+        input: &InvocationArgument,
+        targets: &mut Vec<u32>,
+    ) {
+        let shape = |candidate: u32| {
+            let symbol = &self.syms[candidate as usize];
+            let java = self.files[symbol.file as usize].java.as_ref()?;
+            let key = (&symbol.name, symbol.line, symbol.java_site);
+            let (formals, variadic) =
+                java.invocation_signature_at(key.0, key.1, symbol.java_callable_ordinal)?;
+            let [variable] = java.method_type_parameters(key.0, key.1, key.2) else {
+                return None;
+            };
+            if formals.len() != 1 || java.type_bound(key.0, key.1, key.2, variable).is_some() {
+                return None;
+            }
+            let array = match java.reference_parameter(key.0, key.1, key.2, 0)? {
+                JavaReceiver::Parameter(parameter) if parameter == variable => variadic,
+                JavaReceiver::ArrayOf(element)
+                    if !variadic && matches!(element.as_ref(), JavaReceiver::Parameter(parameter) if parameter == variable) =>
+                {
+                    true
+                }
+                _ => return None,
+            };
+            Some((self.class_scope(candidate)?, array))
+        };
+        let array_owners: Vec<_> = targets.iter().filter_map(|&candidate| {
+            let (owner, array) = shape(candidate)?;
+            array.then_some(owner)
+        }).collect();
+        if array_owners.is_empty()
+            || !targets.iter().any(|&candidate| {
+                shape(candidate).is_some_and(|(owner, array)| !array && array_owners.contains(&owner))
+            })
+        {
+            return;
+        }
+        let caller = &self.syms[source as usize];
+        let Some(witnesses) = self.files[caller.file as usize].java.as_ref().and_then(|java| {
+            java.invocation_witnesses(&caller.name, caller.line, caller.java_site, line, name)
+        }) else {
+            return;
+        };
+        if !witnesses.is_empty()
+            || !self.java_array_invocation_component(source, input)
+                .is_some_and(|(_, element)| !Self::java_primitive(&element))
+        {
+            return;
+        }
+        targets.retain(|&candidate| {
+            !shape(candidate).is_some_and(|(owner, array)| !array && array_owners.contains(&owner))
+        });
     }
 
     /// Recognize a source SAM whose parent forwards every generic slot unchanged.
@@ -4907,6 +5326,56 @@ impl Builder {
             .collect()
     }
 
+    /// Recover class type arguments from a selected constructor's argument types.
+    fn java_diamond_arguments(
+        &self, source: u32, class: u32, position: usize, line: i64,
+    ) -> Option<Vec<Option<JavaReceiver>>> {
+        let declaration = &self.syms[class as usize];
+        let java = self.files[declaration.file as usize].java.as_ref()?;
+        let parameters = java.method_type_parameters(
+            &declaration.name, declaration.line, declaration.java_site,
+        );
+        if parameters.is_empty() {
+            return None;
+        }
+        let caller = self.files[self.syms[source as usize].file as usize].java.as_ref()?;
+        let inputs = caller.invocation_arguments_at(position)?;
+        let mut constructors = self.java_constructors(source, class, Some(inputs.len()));
+        constructors.retain(|&target| (0..3).any(|phase| {
+            self.java_invocation_applicability(source, target, &declaration.name, line, inputs, phase)
+                != Some(false)
+        }));
+        self.java_narrow_targets_for_arguments(source, &declaration.name, line, &mut constructors, inputs);
+        let [constructor] = constructors.as_slice() else {
+            return None;
+        };
+        let symbol = &self.syms[*constructor as usize];
+        if !java.method_type_parameters(&symbol.name, symbol.line, symbol.java_site).is_empty() {
+            return None;
+        }
+        let (_, false) = java.invocation_signature_at(
+            &symbol.name, symbol.line, symbol.java_callable_ordinal,
+        )? else {
+            return None;
+        };
+        let mut bindings = JavaResultBindings { types: HashMap::new(), explicit: false };
+        for (index, input) in inputs.iter().enumerate() {
+            let formal = java.reference_parameter(&symbol.name, symbol.line, symbol.java_site, index)?;
+            if !Self::java_type_variable_matches(formal, &|_| true) {
+                continue;
+            }
+            let (owner, ty) = self.java_invocation_argument(source, input.as_ref()?)?;
+            let ty = Self::java_boxed_type(&ty).unwrap_or(&ty);
+            let identity = self.java_invocation_identity(owner, ty, 0)?;
+            self.java_match_result_slot(class, formal, (owner, &identity), &mut bindings, false, 0)?;
+        }
+        parameters.iter().map(|name| {
+            let (owner, identity) = bindings.types.get(name)?;
+            let value = Self::java_receiver_from_signature(identity, 0)?;
+            Some(Some(self.java_bind_result_identity(*owner, source, value, 0)))
+        }).collect()
+    }
+
     /// Prove an explicit record overload when the old literal-only guard
     /// cannot classify an argument, retaining the implicit canonical competitor.
     fn java_record_overload_proven(&self, source: u32, target: u32, name: &str, line: i64) -> bool {
@@ -4983,14 +5452,17 @@ impl Builder {
             JavaReceiver::Declared { .. } => Vec::new(),
             JavaReceiver::Unknown
             | JavaReceiver::Identity
+            | JavaReceiver::UpperBound(_)
             | JavaReceiver::Parameter(_)
             | JavaReceiver::EnclosingThis { .. }
             | JavaReceiver::FunctionalInput { .. }
             | JavaReceiver::Callback { .. }
             | JavaReceiver::CapturedField { .. }
+            | JavaReceiver::Diamond { .. }
             | JavaReceiver::LexicalName { .. }
             | JavaReceiver::CollectedMap { .. }
             | JavaReceiver::StreamFactory { .. }
+            | JavaReceiver::Conditional { .. }
             | JavaReceiver::MethodProjection { .. } => Vec::new(),
             JavaReceiver::Array(_) | JavaReceiver::ArrayOf(_) => Vec::new(),
             JavaReceiver::Field { receiver, name } => {
@@ -5038,7 +5510,9 @@ impl Builder {
                 {
                     return self.java_array_element_classes(source, receiver, depth + 1);
                 }
-                if (matches!(operation.as_str(), "forEach" | "iterable-element")
+                if (operation == "forEachRemaining"
+                    && matches!(kind.as_deref(), Some("Iterator" | "Spliterator")))
+                    || (matches!(operation.as_str(), "forEach" | "iterable-element")
                     && matches!(
                         kind.as_deref(),
                         Some("List" | "Set" | "Collection" | "Iterable" | "Stream")
@@ -5259,14 +5733,16 @@ impl Builder {
                     import.clone()
                 } else {
                     let package = match path.as_str() {
-                        "List" | "Collection" | "Set" | "Iterator" | "Map" | "Optional" => {
+                        "List" | "Collection" | "Set" | "Iterator" | "Spliterator" | "Map" | "Optional" => {
                             "java::util"
                         }
-                        "CompletableFuture" | "Future" => "java::util::concurrent",
+                        "HashMap" | "LinkedHashMap" | "Comparator" => "java::util",
+                        "CompletableFuture" | "Future" | "ConcurrentHashMap" => "java::util::concurrent",
                         "AtomicReference" => "java::util::concurrent::atomic",
                         "Supplier" | "Function" | "Consumer" | "UnaryOperator" | "BiFunction"
                         | "BiConsumer" | "BinaryOperator" => "java::util::function",
                         "Stream" => "java::util::stream",
+                        "Constructor" => "java::lang::reflect",
                         "Iterable" | "Class" => "java::lang",
                         _ => return None,
                     };
@@ -5282,6 +5758,7 @@ impl Builder {
                                     | "java::util::concurrent::atomic::*"
                                     | "java::util::function::*"
                                     | "java::util::stream::*"
+                                    | "java::lang::reflect::*"
                                     | "java::lang::*"
                             )
                         })
@@ -5305,9 +5782,15 @@ impl Builder {
                         | "java::util::Set"
                         | "java::lang::Iterable"
                         | "java::lang::Class"
+                        | "java::lang::reflect::Constructor"
                         | "java::util::Iterator"
+                        | "java::util::Spliterator"
                         | "java::util::Map"
+                        | "java::util::HashMap"
+                        | "java::util::LinkedHashMap"
+                        | "java::util::concurrent::ConcurrentHashMap"
                         | "java::util::Optional"
+                        | "java::util::Comparator"
                         | "java::util::stream::Stream"
                         | "java::util::concurrent::CompletableFuture"
                         | "java::util::concurrent::Future"
@@ -5361,7 +5844,7 @@ impl Builder {
                             return Some("List".to_owned());
                         }
                     }
-                    if kind.as_deref() == Some("Map")
+                    if Self::java_map_container(kind.as_deref())
                         && *arguments == 0
                         && matches!(name.as_str(), "values" | "keySet")
                     {
@@ -5382,6 +5865,10 @@ impl Builder {
         }
     }
 
+    fn java_map_container(kind: Option<&str>) -> bool {
+        matches!(kind, Some("Map" | "HashMap" | "LinkedHashMap" | "ConcurrentHashMap"))
+    }
+
     fn java_inherited_collection_element(
         &self,
         source: u32,
@@ -5397,14 +5884,15 @@ impl Builder {
         let [class] = classes.as_slice() else {
             return None;
         };
-        let kinds: &[&str] = if operation == "get" {
-            &["List"]
-        } else {
-            &["List", "Set", "Collection", "Iterable"]
+        let (kinds, arity, slot): (&[&str], _, _) = match operation {
+            "get" => (&["List"], 1, 0),
+            "forEachRemaining" => (&["Iterator", "Spliterator"], 1, 0),
+            "computeIfAbsent" => (&["Map", "HashMap", "LinkedHashMap", "ConcurrentHashMap"], 2, 1),
+            _ => (&["List", "Set", "Collection", "Iterable"], 1, 0),
         };
         // An authored member may have a different signature or result type.
         if !self
-            .java_receiver_members_matching(source, &classes, operation, Some(1), true, |_| true)
+            .java_receiver_members_matching(source, &classes, operation, Some(arity), true, |_| true)
             .is_empty()
         {
             return None;
@@ -5444,7 +5932,10 @@ impl Builder {
                     !file.root_path.is_empty()
                         && matches!(
                             symbol.qual.as_str(),
-                            "java::util::List" | "java::util::Set" | "java::util::Collection" | "java::lang::Iterable"
+                            "java::util::List" | "java::util::Set" | "java::util::Collection"
+                                | "java::lang::Iterable" | "java::util::Iterator" | "java::util::Spliterator"
+                                | "java::util::Map" | "java::util::HashMap" | "java::util::LinkedHashMap"
+                                | "java::util::concurrent::ConcurrentHashMap"
                         )
                         && symbol.qual.rsplit("::").next().is_some_and(|kind| kinds.contains(&kind))
                         && Path::new(&file.path).ends_with(format!("{}.java", symbol.qual.replace("::", "/")))
@@ -5456,7 +5947,7 @@ impl Builder {
                     let JavaReceiver::Parameterized { arguments, .. } = template else {
                         return None;
                     };
-                    let input = arguments.first()?.as_ref()?;
+                    let input = arguments.get(slot)?.as_ref()?;
                     let projected =
                         self.java_class_projection(context, &value, class, class, input, depth + 1)?;
                     if let Some(previous) = &element {
@@ -5515,7 +6006,9 @@ impl Builder {
         arguments: usize,
         depth: usize,
     ) -> Vec<u32> {
-        if depth >= 32 {
+        // A bare producer at the start of a fluent chain shares the receiver's
+        // resolution budget with the explicit invocations above it.
+        if depth >= JAVA_RECEIVER_RESOLUTION_DEPTH {
             return Vec::new();
         }
         if let Some(receiver) = receiver {
@@ -5637,9 +6130,23 @@ impl Builder {
 
     /// Comparator.comparing(Type::key) uses the unbound receiver as its
     /// element type when the selected key method and its bound are known.
-    fn java_comparing_element(&self, source: u32, position: usize) -> Option<JavaReceiver> {
+    fn java_comparing_element(
+        &self,
+        source: u32,
+        line: i64,
+        position: usize,
+        arguments: usize,
+    ) -> Option<JavaReceiver> {
         let caller = &self.syms[source as usize];
         let java = self.files[caller.file as usize].java.as_ref()?;
+        if let Some([element, _]) = java.invocation_witnesses(
+            &caller.name, caller.line, caller.java_site, line, "comparing",
+        ) {
+            return Self::java_receiver_from_signature(element, 0);
+        }
+        if arguments != 1 {
+            return None;
+        }
         let [Some(InvocationArgument::MethodReference(FunctionalResult::MethodReference {
             name,
             line,
@@ -5807,6 +6314,38 @@ impl Builder {
             .unwrap_or_default()
     }
 
+    fn java_imported_enum_receiver(&self, source: u32, name: &str) -> Option<u32> {
+        let file = self.syms[source as usize].file;
+        let java = self.files[file as usize].java.as_ref()?;
+        let mut owners = java.static_imports.iter().filter_map(|path| {
+            let (owner, member) = path.rsplit_once("::")?;
+            (member == name).then_some(owner)
+        });
+        let imported = owners.next()?;
+        if owners.any(|owner| owner != imported) {
+            return None;
+        }
+        let classes = self.resolve_java_type(source, self.namespace_of(source), imported, None);
+        let [class] = classes.as_slice() else {
+            return None;
+        };
+        if self.syms[*class as usize].kind != "enum" {
+            return None;
+        }
+        let receiver = JavaReceiver::BoundType { class: *class, arguments: None };
+        let fields = self.java_field_targets(source, &receiver, name, 0);
+        let [field] = fields.as_slice() else {
+            return None;
+        };
+        let symbol = &self.syms[*field as usize];
+        let java = self.files[symbol.file as usize].java.as_ref()?;
+        let ty = java.member_receiver(&symbol.name, symbol.line, symbol.java_site)?;
+        (symbol.kind == "constant"
+            && self.class_scope(*field) == Some(*class)
+            && self.java_receiver_classes(*field, ty, 0).as_slice() == [*class])
+            .then_some(*class)
+    }
+
     fn java_argument_classes(
         &self,
         source: u32,
@@ -5855,6 +6394,11 @@ impl Builder {
             return JavaReceiver::Unknown;
         }
         let (path, arguments) = match receiver {
+            JavaReceiver::UpperBound(bound) => {
+                return JavaReceiver::UpperBound(Box::new(self.java_bind_receiver_site(
+                    owner, bound, site, depth + 1,
+                )));
+            }
             JavaReceiver::Parameter(name) => {
                 let declaration = &self.syms[owner as usize];
                 let Some(java) = self.files[declaration.file as usize].java.as_ref() else {
@@ -6075,6 +6619,7 @@ impl Builder {
         source: u32,
         invocation: &JavaReceiver,
         index: usize,
+        constructor: bool,
         depth: usize,
     ) -> Option<(u32, JavaReceiver)> {
         let JavaReceiver::Invocation {
@@ -6086,14 +6631,27 @@ impl Builder {
         } = invocation else {
             return None;
         };
-        let targets = self.java_invocation_targets(
-            source,
-            receiver.as_deref(),
-            name,
-            *line,
-            *arguments,
-            depth + 1,
-        );
+        let targets = if constructor {
+            let receiver = receiver.as_deref()?;
+            let classes = self.java_receiver_classes(source, receiver, depth + 1);
+            let [class] = classes.as_slice() else { return None; };
+            let targets = self.java_constructors(source, *class, Some(*arguments));
+            if targets.is_empty() {
+                let symbol = &self.syms[*class as usize];
+                let formal = self.files[symbol.file as usize]
+                    .java
+                    .as_ref()?
+                    .canonical_component_receiver(symbol.java_site, *arguments, index)?;
+                return self.java_class_projection(
+                    source, receiver, *class, *class, formal, depth + 1,
+                );
+            }
+            targets
+        } else {
+            self.java_invocation_targets(
+                source, receiver.as_deref(), name, *line, *arguments, depth + 1,
+            )
+        };
         let [target] = targets.as_slice() else {
             return None;
         };
@@ -6131,6 +6689,36 @@ impl Builder {
         depth: usize,
     ) -> Option<(u32, JavaReceiver)> {
         match value {
+            JavaReceiver::Diamond { path, position, line } => {
+                let classes = self.java_invocation_classes(source, path, Some(*position));
+                let [class] = classes.as_slice() else {
+                    return Some((source, JavaReceiver::Parameterized {
+                        path: path.clone(),
+                        arguments: Vec::new(),
+                    }));
+                };
+                let site = (source, *line, Some(*position), path.clone());
+                if !JAVA_ACTIVE_INVOCATIONS.with(|active| active.borrow_mut().insert(site.clone())) {
+                    return None;
+                }
+                let arguments = self.java_diamond_arguments(source, *class, *position, *line);
+                JAVA_ACTIVE_INVOCATIONS.with(|active| active.borrow_mut().remove(&site));
+                Some((source, JavaReceiver::BoundType { class: *class, arguments }))
+            }
+            JavaReceiver::Conditional {
+                consequence,
+                alternative,
+            } => {
+                let bind = |branch| {
+                    let (owner, receiver) = self.java_declared_receiver(source, branch, depth + 1)?;
+                    Some((owner, self.java_qualified_receiver(owner, &receiver, depth + 1)))
+                };
+                let consequence = bind(consequence)?;
+                let alternative = bind(alternative)?;
+                // Preserve exact shared types. Distinct branches can require
+                // Java's least-upper-bound or a contextual target type.
+                Self::java_same_projection(&consequence, &alternative).then_some(consequence)
+            }
             JavaReceiver::EnclosingThis {
                 qualifier,
                 declaration,
@@ -6441,6 +7029,22 @@ impl Builder {
                     )
                 };
                 if candidates.is_empty() {
+                    if *parameter == 0
+                        && *input < *inputs
+                        && matches!(
+                            (name.as_str(), *arguments, *inputs),
+                            ("thenComparing", 1, 1 | 2)
+                                | ("thenComparing", 2, 1)
+                                | ("thenComparingInt" | "thenComparingLong" | "thenComparingDouble", 1, 1)
+                        )
+                    {
+                        if let Some(receiver) = receiver.as_deref().filter(|receiver| {
+                            self.java_collection_kind(source, receiver, depth + 1).as_deref()
+                                == Some("Comparator")
+                        }) {
+                            return self.java_argument_receiver(source, receiver, 0, depth + 1);
+                        }
+                    }
                     return self.java_value_receiver(source, library_input.as_deref()?, depth + 1);
                 }
                 let candidate_count = candidates.len();
@@ -6457,16 +7061,41 @@ impl Builder {
                                 symbol.java_site,
                                 *parameter,
                             )?;
-                        let inherited = self.java_forwarded_function_callback(target, callback);
+                        let contextual = (|| {
+                            let JavaReceiver::Parameter(parameter) = callback else { return None; };
+                            if candidate_count != 1 || !self.java_has_method_variable(target, callback) {
+                                return None;
+                            }
+                            let (invocation, index, constructor) = enclosing_argument.as_ref()?;
+                            let template = self.files[symbol.file as usize].java.as_ref()?
+                                .method_result_template(&symbol.name, symbol.line, symbol.java_site)?;
+                            if !matches!(template, JavaReceiver::Parameterized { .. }) {
+                                return None;
+                            }
+                            let (scope, expected) = self.java_enclosing_argument_type(
+                                source, invocation, *index, *constructor, depth + 1,
+                            )?;
+                            let (scope, expected) = self.java_receiver_invocation_type(scope, &expected)?;
+                            let identity = self.java_invocation_identity(scope, &expected, 0)?;
+                            let mut bindings = JavaResultBindings { types: HashMap::new(), explicit: true };
+                            self.java_match_result_slot(
+                                target, template, (scope, &identity), &mut bindings, true, 0,
+                            )?;
+                            let (scope, spelling) = bindings.types.remove(parameter)?;
+                            Some((scope, Self::java_receiver_from_signature(&spelling, 0)?))
+                        })();
+                        let (scope, callback) = contextual.as_ref()
+                            .map_or((target, callback), |(scope, value)| (*scope, value));
+                        let inherited = self.java_forwarded_function_callback(scope, callback);
                         let callback = inherited.as_ref().unwrap_or(callback);
-                        let binding = match self.java_functional_arity(target, callback) {
+                        let binding = match self.java_functional_arity(scope, callback) {
                             Some(arity) if arity == *inputs => (
-                                target,
+                                scope,
                                 Self::java_functional_input(callback, *input)?.clone(),
                             ),
                             Some(_) => return None,
                             None => self.java_source_callback_input(
-                                target,
+                                scope,
                                 callback,
                                 *input,
                                 *inputs,
@@ -6526,6 +7155,7 @@ impl Builder {
                     return Some(result.clone());
                 }
                 let symbol = &self.syms[*target as usize];
+                let callback_parameter = *parameter;
                 if let JavaReceiver::Parameter(parameter) = &result.1 {
                     let java = self.files[symbol.file as usize].java.as_ref()?;
                     let method_parameter = java
@@ -6553,9 +7183,9 @@ impl Builder {
                             == Some(parameter.as_str())
                         && java.type_bounds(&symbol.name, symbol.line, symbol.java_site, parameter).is_empty()
                     {
-                        if let Some((invocation, index)) = enclosing_argument {
+                        if let Some((invocation, index, constructor)) = enclosing_argument {
                             if let Some(value) = self.java_enclosing_argument_type(
-                                source, invocation, *index, depth + 1,
+                                source, invocation, *index, *constructor, depth + 1,
                             ) {
                                 return Some(value);
                             }
@@ -6604,6 +7234,14 @@ impl Builder {
                         inferred = Some(*class);
                     }
                     if inferred.is_none() {
+                        if method_parameter {
+                            if let Some(value) = self.java_callback_sibling_input(
+                                source, *target, *line, name, callback_parameter, parameter,
+                                receiver.as_deref(),
+                            ) {
+                                return Some(value);
+                            }
+                        }
                         let bound = java
                             .type_bound(&symbol.name, symbol.line, symbol.java_site, parameter)
                             .or_else(|| {
@@ -6623,6 +7261,16 @@ impl Builder {
                 Some(result.clone())
             }
             JavaReceiver::LexicalName { name, boundary } => {
+                if let Some(class) = self.java_imported_enum_receiver(source, name) {
+                    if self.java_field_targets(
+                        source,
+                        &JavaReceiver::Type(boundary.clone()),
+                        name,
+                        depth + 1,
+                    ).is_empty() {
+                        return Some((class, JavaReceiver::BoundType { class, arguments: None }));
+                    }
+                }
                 let receiver = JavaReceiver::CapturedField {
                     value: Box::new(JavaReceiver::Type(name.clone())),
                     name: name.clone(),
@@ -6698,8 +7346,11 @@ impl Builder {
                     }
                 }
                 let Some(kind) = self.java_collection_kind(source, receiver, depth + 1) else {
-                    return if operation == "forEach" {
-                        self.java_inherited_collection_element(source, receiver, "forEach", depth + 1)
+                    return if matches!(
+                        operation.as_str(),
+                        "forEach" | "forEachRemaining" | "iterable-element"
+                    ) {
+                        self.java_inherited_collection_element(source, receiver, operation, depth + 1)
                     } else {
                         None
                     };
@@ -6709,6 +7360,7 @@ impl Builder {
                     "future-element" => kind == "CompletableFuture",
                     "optional-element" => kind == "Optional",
                     "stream-element" => matches!(kind.as_str(), "Stream" | "Optional"),
+                    "forEachRemaining" => matches!(kind.as_str(), "Iterator" | "Spliterator"),
                     "forEach" | "iterable-element" => matches!(
                         kind.as_str(),
                         "List" | "Collection" | "Set" | "Iterable" | "Stream"
@@ -6740,7 +7392,7 @@ impl Builder {
                     .as_deref()
                     .and_then(|receiver| self.java_declared_receiver(source, receiver, depth + 1));
                 if name == "comparing"
-                    && *arguments == 1
+                    && matches!(*arguments, 1 | 2)
                     && receiver.as_deref().is_some_and(|receiver| {
                         self.java_is_factory(source, receiver, "java::util::Comparator")
                     })
@@ -6749,13 +7401,69 @@ impl Builder {
                         source,
                         JavaReceiver::Parameterized {
                             path: "java::util::Comparator".to_owned(),
-                            arguments: vec![Some(self.java_comparing_element(source, (*position)?)?)],
+                            arguments: vec![Some(self.java_comparing_element(
+                                source, *line, (*position)?, *arguments,
+                            )?)],
                         },
                     ));
                 }
                 if let Some((context, receiver)) = &bound {
                     let context = *context;
+                    if name == "forName"
+                        && matches!(*arguments, 1..=3)
+                        && matches!(receiver, JavaReceiver::Type(path)
+                            if self.java_lang_type(context, path).as_deref() == Some("java::lang::Class"))
+                    {
+                        return Some((
+                            context,
+                            JavaReceiver::Parameterized {
+                                path: "java::lang::Class".to_owned(),
+                                arguments: vec![None],
+                            },
+                        ));
+                    }
                     let kind = self.java_collection_kind(context, receiver, depth + 1);
+                    if kind.as_deref() == Some("Class") && name == "asSubclass" && *arguments == 1 {
+                        let requested = first_argument.as_deref()?;
+                        if self.java_collection_kind(source, requested, depth + 1).as_deref()
+                            == Some("Class")
+                        {
+                            let (owner, bound) =
+                                self.java_argument_receiver(source, requested, 0, depth + 1)?;
+                            let bound = match bound {
+                                JavaReceiver::UpperBound(_) => bound,
+                                value => JavaReceiver::UpperBound(Box::new(value)),
+                            };
+                            return Some((
+                                owner,
+                                JavaReceiver::Parameterized {
+                                    path: "java::lang::Class".to_owned(),
+                                    arguments: vec![Some(bound)],
+                                },
+                            ));
+                        }
+                    }
+                    if kind.as_deref() == Some("Class")
+                        && matches!(name.as_str(), "getConstructor" | "getDeclaredConstructor")
+                    {
+                        let (owner, instance) =
+                            self.java_argument_receiver(context, receiver, 0, depth + 1)?;
+                        return Some((
+                            owner,
+                            JavaReceiver::Parameterized {
+                                path: "java::lang::reflect::Constructor".to_owned(),
+                                arguments: vec![Some(instance)],
+                            },
+                        ));
+                    }
+                    if kind.as_deref() == Some("Constructor") && name == "newInstance" {
+                        let (owner, instance) =
+                            self.java_argument_receiver(context, receiver, 0, depth + 1)?;
+                        return Some((owner, match instance {
+                            JavaReceiver::UpperBound(bound) => *bound,
+                            value => value,
+                        }));
+                    }
                     if name == "map"
                         && *arguments == 1
                         && matches!(kind.as_deref(), Some("Stream" | "Optional"))
@@ -6799,6 +7507,15 @@ impl Builder {
                             "toList" if *arguments == 0 => Some("java::util::List"),
                             _ => None,
                         }
+                    } else if kind.as_deref() == Some("Comparator")
+                        && matches!(
+                            (name.as_str(), *arguments),
+                            ("reversed", 0)
+                                | ("thenComparing", 1 | 2)
+                                | ("thenComparingInt" | "thenComparingLong" | "thenComparingDouble", 1)
+                        )
+                    {
+                        Some("java::util::Comparator")
                     } else if name == "iterator"
                         && *arguments == 0
                         && matches!(kind.as_deref(), Some("List" | "Collection" | "Set"))
@@ -6848,6 +7565,17 @@ impl Builder {
                             },
                         ));
                     }
+                    if name == "apply" {
+                        let output = match (kind.as_deref(), *arguments) {
+                            (Some("UnaryOperator"), 1) | (Some("BinaryOperator"), 2) => Some(0),
+                            (Some("Function"), 1) => Some(1),
+                            (Some("BiFunction"), 2) => Some(2),
+                            _ => None,
+                        };
+                        if let Some(output) = output {
+                            return self.java_argument_receiver(context, receiver, output, depth + 1);
+                        }
+                    }
                     if (name == "get"
                         && matches!(
                             (kind.as_deref(), *arguments),
@@ -6869,9 +7597,9 @@ impl Builder {
                         || (name == "next"
                             && kind.as_deref() == Some("Iterator")
                             && *arguments == 0)
-                        || (name == "apply"
-                            && kind.as_deref() == Some("Function")
-                            && *arguments == 1)
+                        || (name == "computeIfAbsent"
+                            && Self::java_map_container(kind.as_deref())
+                            && *arguments == 2)
                         || (matches!(name.as_str(), "getKey" | "getValue")
                             && kind.as_deref() == Some("Entry")
                             && *arguments == 0)
@@ -6881,14 +7609,14 @@ impl Builder {
                         let index = if name == "getKey" {
                             0
                         } else {
-                            usize::from(matches!(
+                            usize::from(Self::java_map_container(kind.as_deref()) || matches!(
                                 kind.as_deref(),
-                                Some("Map" | "Entry" | "Function")
+                                Some("Entry")
                             ))
                         };
                         return self.java_argument_receiver(context, receiver, index, depth + 1);
                     }
-                    if kind.as_deref() == Some("Map")
+                    if Self::java_map_container(kind.as_deref())
                         && *arguments == 0
                         && matches!(name.as_str(), "values" | "keySet" | "entrySet")
                     {
@@ -7139,6 +7867,11 @@ impl Builder {
                         );
                     }
                 }
+                if targets.is_empty() && name == "computeIfAbsent" && *arguments == 2 {
+                    return self.java_inherited_collection_element(
+                        source, receiver.as_deref()?, name, depth + 1,
+                    );
+                }
                 let [target] = targets.as_slice() else {
                     return self
                         .java_common_simple_return(&targets)
@@ -7202,13 +7935,37 @@ impl Builder {
                             .type_bound(&owner.name, owner.line, owner.java_site, parameter)
                             .map(|path| (*target, JavaReceiver::Type(path.to_owned())));
                     }
+                    let owner = &self.syms[source as usize];
+                    let call_java = self.files[owner.file as usize].java.as_ref()?;
+                    let parameterized_witness = (0..*arguments).any(|index| {
+                        java.reference_parameter(&symbol.name, symbol.line, symbol.java_site, index)
+                            .is_some_and(|formal| {
+                                matches!(formal, JavaReceiver::Parameterized { .. })
+                                    && Self::java_type_variable_matches(formal, &|name| name == parameter)
+                            })
+                    });
+                    if parameterized_witness || position
+                        .and_then(|position| call_java.invocation_arguments_at(position))
+                        .is_some_and(|inputs| inputs.iter().flatten().any(|input| {
+                            matches!(input, InvocationArgument::Lambda { .. }
+                                | InvocationArgument::MethodReference(_))
+                        }))
+                    {
+                        let template = JavaReceiver::Parameter(parameter.to_owned());
+                        if let Some(result) = self.java_inferred_result_slots(
+                            source, *target, *line, name, &template, None, receiver.as_deref(),
+                        ) {
+                            return Some((
+                                source,
+                                self.java_bind_result_identity(*target, source, result, 0),
+                            ));
+                        }
+                    }
                     // A scalar method variable is inferred at the invocation,
                     // rather than erased to its declaration bound. Conflicting
                     // witnesses expose only a verified declaration bound;
                     // this does not infer a more specific common superclass
                     // or a target-dependent type.
-                    let owner = &self.syms[source as usize];
-                    let call_java = self.files[owner.file as usize].java.as_ref()?;
                     if let (Some((formals, false)), Some(inputs)) = (
                         java.invocation_signature_at(
                             &symbol.name,
@@ -7231,10 +7988,11 @@ impl Builder {
                             for index in witnesses {
                                 let input = inputs[index].as_ref()?;
                                 let (context, ty) = self.java_invocation_argument(source, input)?;
-                                if Self::java_primitive(&ty) || ty.ends_with("[]") {
+                                let ty = Self::java_boxed_type(&ty).unwrap_or(&ty);
+                                if ty.ends_with("[]") {
                                     return None;
                                 }
-                                let key = self.java_invocation_identity(context, &ty, 0)?;
+                                let key = self.java_invocation_identity(context, ty, 0)?;
                                 let bound = java.type_bound(
                                     &symbol.name,
                                     symbol.line,
@@ -7243,7 +8001,7 @@ impl Builder {
                                 );
                                 if let Some(bound) = bound {
                                     if self.java_invocation_conversion_at(
-                                        (context, &ty, self.syms[context as usize].java_site),
+                                        (context, ty, self.syms[context as usize].java_site),
                                         (*target, bound, symbol.java_site),
                                         false,
                                         0,
@@ -7271,7 +8029,7 @@ impl Builder {
                                     continue;
                                 }
                                 identity = Some(key);
-                                inferred = Some((context, JavaReceiver::Type(ty)));
+                                inferred = Some((context, JavaReceiver::Type(ty.to_owned())));
                             }
                             return inferred;
                         }
@@ -7353,7 +8111,9 @@ impl Builder {
         }
         let class = self.class_scope(target)?;
         let (context, value) =
-            self.java_ancestor_receiver(source, receiver, class, depth + 1, &mut HashSet::new())?;
+            self.java_ancestor_receiver(
+                source, receiver, JavaAncestor::Indexed(class), depth + 1, &mut HashSet::new(),
+            )?;
         self.java_class_projection(context, &value, class, target, template, depth + 1)
     }
 
@@ -7363,7 +8123,7 @@ impl Builder {
         &self,
         source: u32,
         receiver: &JavaReceiver,
-        ancestor: u32,
+        ancestor: JavaAncestor<'_>,
         depth: usize,
         visiting: &mut HashSet<u32>,
     ) -> Option<(u32, JavaReceiver)> {
@@ -7387,11 +8147,37 @@ impl Builder {
         }
         let (context, value) = self.java_declared_receiver(source, receiver, depth + 1)?;
         let classes = self.java_receiver_classes(context, &value, depth + 1);
+        if classes.is_empty() {
+            if let (
+                JavaAncestor::External(parent),
+                JavaReceiver::Parameterized { path, arguments },
+            ) = (ancestor, &value)
+            {
+                let path = self.java_invocation_identity(context, path, 0)?;
+                let carries_element = matches!(
+                    (path.as_str(), parent),
+                    ("java::util::List" | "java::util::Set", "java::util::Collection")
+                        | (
+                            "java::util::List" | "java::util::Set" | "java::util::Collection",
+                            "java::lang::Iterable"
+                        )
+                );
+                if carries_element && arguments.len() == 1 {
+                    return Some((
+                        context,
+                        JavaReceiver::Parameterized {
+                            path: parent.to_owned(),
+                            arguments: arguments.clone(),
+                        },
+                    ));
+                }
+            }
+        }
         let [class] = classes.as_slice() else {
             return None;
         };
         let class = *class;
-        if class == ancestor {
+        if matches!(ancestor, JavaAncestor::Indexed(ancestor) if class == ancestor) {
             return Some((context, value));
         }
         if !visiting.insert(class) {
@@ -7408,15 +8194,21 @@ impl Builder {
                 Some(class),
                 Some(TypeReference::Position(site.position)),
             );
-            let [parent] = parents.as_slice() else {
-                continue;
+            let parent = match parents.as_slice() {
+                [parent] if self.parents_of(class).is_some_and(|known| known.contains(parent)) => {
+                    JavaAncestor::Indexed(*parent)
+                }
+                [] => match ancestor {
+                    JavaAncestor::External(path)
+                        if self.java_invocation_identity_at(class, &site.path, 0, Some(site.position))
+                            .as_deref() == Some(path) =>
+                    {
+                        JavaAncestor::External(path)
+                    }
+                    _ => continue,
+                },
+                _ => continue,
             };
-            if !self
-                .parents_of(class)
-                .is_some_and(|parents| parents.contains(parent))
-            {
-                continue;
-            }
             let (owner, projected) =
                 self.java_class_projection(context, &value, class, class, template, depth + 1)?;
             let arguments = match projected {
@@ -7433,13 +8225,17 @@ impl Builder {
                 JavaReceiver::Type(_) => None,
                 _ => continue,
             };
-            let parent_value = JavaReceiver::BoundType {
-                class: *parent,
-                arguments,
+            let candidate = match parent {
+                JavaAncestor::Indexed(parent) => {
+                    let value = JavaReceiver::BoundType { class: parent, arguments };
+                    self.java_ancestor_receiver(owner, &value, ancestor, depth + 1, visiting)
+                }
+                JavaAncestor::External(path) => arguments.map(|arguments| (
+                    owner,
+                    JavaReceiver::Parameterized { path: path.to_owned(), arguments },
+                )),
             };
-            if let Some(candidate) =
-                self.java_ancestor_receiver(owner, &parent_value, ancestor, depth + 1, visiting)
-            {
+            if let Some(candidate) = candidate {
                 if found
                     .as_ref()
                     .is_some_and(|previous| !Self::java_same_projection(previous, &candidate))
@@ -7536,6 +8332,11 @@ impl Builder {
             return None;
         }
         match template {
+            JavaReceiver::UpperBound(bound) => {
+                let (owner, bound) =
+                    self.java_class_projection(source, receiver, class, target, bound, depth + 1)?;
+                Some((owner, JavaReceiver::UpperBound(Box::new(bound))))
+            }
             JavaReceiver::ArrayOf(element) => {
                 let (context, value) = self.java_class_projection(
                     source,
@@ -8186,8 +8987,8 @@ impl Builder {
         inputs: usize,
         depth: usize,
     ) -> Option<(u32, JavaReceiver)> {
-        let (target, template) =
-            self.java_source_callback_template(source, callback, input, inputs, depth)?;
+        let (target, template, _) =
+            self.java_source_callback_template(source, callback, Some(input), Some(inputs), depth)?;
         self.java_member_projection(source, callback, target, template, depth + 1)
     }
 
@@ -8195,10 +8996,10 @@ impl Builder {
         &self,
         source: u32,
         callback: &JavaReceiver,
-        input: usize,
-        inputs: usize,
+        input: Option<usize>,
+        inputs: Option<usize>,
         depth: usize,
-    ) -> Option<(u32, &JavaReceiver)> {
+    ) -> Option<(u32, &JavaReceiver, usize)> {
         let classes = self.java_receiver_classes(source, callback, depth + 1);
         let [class] = classes.as_slice() else {
             return None;
@@ -8237,16 +9038,30 @@ impl Builder {
                 return None;
             }
             let parent = JavaReceiver::Type(site.path.clone());
-            if self.java_is_factory(*class, &parent, "java::util::function::Function")
-                && inputs == 1
-                && !members.clone().any(|member| {
-                    let symbol = &self.syms[member as usize];
-                    !java.is_static_method(&symbol.name, symbol.line, symbol.java_site)
-                        && (symbol.name == "apply" || java.bodyless_method(symbol.java_site))
-                })
-            {
-                let parameter = Self::java_functional_input(template, input)?;
-                return Some((*class, parameter));
+            let function_arity = [
+                ("java::util::function::Function", 1),
+                ("java::util::function::BiFunction", 2),
+            ]
+            .into_iter()
+            .find_map(|(path, arity)| self.java_is_factory(*class, &parent, path).then_some(arity));
+            if let Some(arity) = function_arity.filter(|&arity| {
+                inputs.is_none_or(|inputs| inputs == arity)
+                    && !members.clone().any(|member| {
+                        let symbol = &self.syms[member as usize];
+                        !java.is_static_method(&symbol.name, symbol.line, symbol.java_site)
+                            && (symbol.name == "apply" || java.bodyless_method(symbol.java_site))
+                    })
+            }) {
+                let parameter = match input {
+                    Some(input) => Self::java_functional_input(template, input)?,
+                    None => {
+                        let JavaReceiver::Parameterized { arguments, .. } = template else {
+                            return None;
+                        };
+                        arguments.last()?.as_ref()?
+                    }
+                };
+                return Some((*class, parameter, arity));
             }
             let library_method =
                 if self.java_is_factory(*class, &parent, "java::util::function::Predicate") {
@@ -8306,12 +9121,14 @@ impl Builder {
         }
         let (parameters, _) =
             java.invocation_signature_at(&symbol.name, symbol.line, symbol.java_callable_ordinal)?;
-        if parameters.len() != inputs {
+        if inputs.is_some_and(|inputs| parameters.len() != inputs) {
             return None;
         }
-        let template =
-            java.reference_parameter(&symbol.name, symbol.line, symbol.java_site, input)?;
-        Some((method, template))
+        let template = match input {
+            Some(input) => java.reference_parameter(&symbol.name, symbol.line, symbol.java_site, input)?,
+            None => java.return_receiver(&symbol.name, symbol.line, symbol.java_site)?,
+        };
+        Some((method, template, parameters.len()))
     }
 
     fn java_source_defaults_implement_parent(

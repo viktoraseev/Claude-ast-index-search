@@ -29,7 +29,7 @@ import tomllib
 from typing import Any
 
 from common import (
-    StreamableHttpMcpClient, ToolError, McpRemoteError, canonical_json, connect,
+    StreamableHttpMcpClient, ToolError, McpRemoteError, McpRequestTimeout, canonical_json, connect,
     discover_mcp_url, java_identifier_candidates, now_ms, source_snapshot, stable_id,
     java_code_without_literals, adapter_digest,
     file_sha256, is_archive_member_path, java_files, oracle_response_id, reject_invalid_adapter_snapshot,
@@ -201,6 +201,9 @@ def next_check(state: sqlite3.Connection):
         ORDER BY (feature='outline' OR feature GLOB 'outline:*'),feature,subject LIMIT 1""", parameters).fetchone()
     if check is None:
         return None
+    if check['feature'] == 'module-route':
+        if child := arc_module_contracts.pending_target_route(state):
+            return child
     acceptance = next((policy for policy in PARENT_POLICIES
                        if check['feature'] == policy.FEATURE), None)
     if acceptance is not None:
@@ -220,6 +223,7 @@ def next_check(state: sqlite3.Connection):
 class InvocationOracle:
     READ_ONLY = {"ide_find_class", "ide_find_symbol", "ide_find_file", "ide_find_definition", "ide_find_references",
                  "ide_find_implementations", "ide_type_hierarchy", "ide_search_text", "ide_call_hierarchy"}
+    INDEX_RETRY_DELAYS = (1, 2, 4, 8, 16, 30)
 
     def __init__(self, client: Any, state: sqlite3.Connection, *, metrics=None,
                  max_entries=256, max_bytes=16 * 1024 * 1024):
@@ -245,12 +249,20 @@ class InvocationOracle:
                 self.metrics.record('oracle.disk_decode', time.perf_counter() - started)
                 self.memory.put(key, cached)
                 return cached
-        try:
-            response = self._network_call(tool, arguments)
-        except McpRemoteError as error:
-            self._capture_failure(tool, arguments, error)
-            raise
+        response = self._request_with_index_wait(tool, arguments, self.INDEX_RETRY_DELAYS if reusable else ())
         return self._capture_reply(tool, arguments, response, key)
+
+    def _request_with_index_wait(self, tool, arguments, delays):
+        delays = iter(delays)
+        while True:
+            try:
+                return self._network_call(tool, arguments)
+            except (McpRemoteError, McpRequestTimeout) as error:
+                self._capture_failure(tool, arguments, error)
+                delay = next(delays, None) if isinstance(error, McpRemoteError) and error.index_not_ready() else None
+                if delay is None:
+                    raise
+                time.sleep(delay)
 
     def _capture_failure(self, tool, arguments, error):
         # This runs on the SQLite-owning thread, never on a network worker.
@@ -334,10 +346,17 @@ class InvocationOracle:
                         pending_keys.remove(key)
                         try:
                             network_reply = future.result()
-                        except McpRemoteError as error:
+                        except (McpRemoteError, McpRequestTimeout) as error:
                             self._capture_failure(tool, arguments, error)
-                            first_error = first_error or error
-                            continue
+                            if first_error is not None or not isinstance(error, McpRemoteError) or not error.index_not_ready():
+                                first_error = first_error or error
+                                continue
+                            time.sleep(self.INDEX_RETRY_DELAYS[0])
+                            try:
+                                network_reply = self._request_with_index_wait(tool, arguments, self.INDEX_RETRY_DELAYS[1:])
+                            except (ToolError, OSError, subprocess.TimeoutExpired) as retry_error:
+                                first_error = retry_error
+                                continue
                         except (ToolError, OSError, subprocess.TimeoutExpired) as error:
                             first_error = first_error or error
                             continue
@@ -590,6 +609,8 @@ class Fixture:
         self._injection_ready = False
         self._inventory_ready = False
         self._arc_module_graph = None
+        self._arc_module_results = None
+        self._arc_java_sources = None
         self._java_dependency_results = None
         self._java_on_demand_results = None
         self._android_dependency_results = None
@@ -684,6 +705,44 @@ class Fixture:
             self.state.execute("INSERT OR REPLACE INTO source_structures VALUES (?,?,?,?)",
                                (file, stat.st_mtime_ns, stat.st_size, encode_structure(entries)))
         return entries
+
+    def java_dependency_source_roots(self):
+        row = self.state.execute("SELECT value FROM metadata WHERE key='java_dependency_sources'").fetchone()
+        return {Path(path).resolve() for path, _ in json.loads(row[0])} if row else set()
+
+    def javac_source_methods(self, file: str, positions):
+        path = self.root / relative_path(file, self.root)
+        server = structure_server(self.database.parent)
+        document = server.read(path, document=True)
+        package = Path(*document['package'].split('.'))
+        roots = [self.root]
+        models = self.state.execute("SELECT value FROM metadata WHERE key='java_model_source_roots'").fetchone()
+        selected = self.java_dependency_source_roots()
+        roots.extend(sorted(selected))
+        if models:
+            roots.extend(Path(item) for item in json.loads(models[0])
+                         if Path(item).resolve().is_relative_to(self.root))
+        if package.parts and path.parent.parts[-len(package.parts):] == package.parts:
+            candidate = path.parents[len(package.parts)]
+            if candidate.is_relative_to(self.root):
+                roots.append(candidate)
+        roots = list(dict.fromkeys(root.resolve() for root in roots))
+        selected.update(root for root in roots if (root / package).is_dir())
+        for imported in document['imports']:
+            parts = imported.split('.')
+            if parts[-1] == '*':
+                selected.update(root for root in roots if root.joinpath(*parts[:-1]).is_dir())
+                parts.pop()
+            while len(parts) > 1:
+                suffix = Path(*parts).with_suffix('.java')
+                matches = [root for root in roots if (root / suffix).is_file()]
+                if len(matches) > 1:
+                    return []
+                if matches:
+                    selected.update(matches)
+                    break
+                parts.pop()
+        return server.source_methods(path, positions, sorted(selected))
 
     def javac_this_constructor(self, file: str, line: int, column: int):
         path = self.root / relative_path(file, self.root)
@@ -1967,8 +2026,19 @@ class Fixture:
         if not self._inventory_ready:
             mobile_contracts.inventory(self.state, self.root)
             self._inventory_ready = True
-        if check['feature'] == arc_module_contracts.FEATURE:
-            return arc_module_contracts.verify(self)
+        feature = check['feature']
+        if feature == 'module-route' and module_contracts.arc_primary_scope(self.state):
+            if self._arc_module_graph is None:
+                self._arc_module_graph = arc_module_contracts.load_graph(self)
+            if self._arc_module_graph[0]:
+                return arc_module_contracts.verify_target_routes(self, self._arc_module_graph[0])
+        if feature == arc_module_contracts.FEATURE or (
+                feature in module_contracts.ARC_PRIMARY_FEATURES and module_contracts.arc_primary_scope(self.state)):
+            if self._arc_module_results is None:
+                self._arc_module_results = arc_module_contracts.verify(self)
+            if feature == arc_module_contracts.FEATURE:
+                return self._arc_module_results
+            return arc_module_contracts.project_primary(self._arc_module_results, feature)
         if check['feature'] in {arc_module_contracts.ROUTE_FEATURE, arc_module_contracts.UNUSED_FEATURE}:
             if self._arc_module_graph is None:
                 self._arc_module_graph = arc_module_contracts.load_graph(self)

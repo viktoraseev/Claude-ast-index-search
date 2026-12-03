@@ -14,7 +14,7 @@ from audit import Fixture, InvocationOracle, SCHEMA, check_scope_filter
 from build_index import (build_ast_index, capture_binary, freeze_binary,
                          java_dependency_snapshots, prepare_java_dependency_graph)
 from common import (
-    McpRemoteError, StreamableHttpMcpClient, ToolError, adapter_digest, canonical_json,
+    McpRemoteError, McpRequestTimeout, StreamableHttpMcpClient, ToolError, adapter_digest, canonical_json,
     connect, discover_mcp_url, file_sha256, oracle_response_id, reject_invalid_adapter_snapshot, source_snapshot,
     stable_id, verify_adapter_snapshot,
 )
@@ -49,8 +49,9 @@ def replay_diagnostic(source, tool, arguments, destination=None):
         return
     if rows.fetchone() is not None:
         raise ToolError('recorded oracle diagnostics are ambiguous; live oracle required')
-    error = McpRemoteError('recorded MCP operation failed; inspect private oracle diagnostic',
-                           row['kind'], json.loads(row['response_json']))
+    error = (McpRequestTimeout('recorded MCP operation timed out') if row['kind'] == McpRequestTimeout.kind
+             else McpRemoteError('recorded MCP operation failed; inspect private oracle diagnostic',
+                                 row['kind'], json.loads(row['response_json'])))
     if destination is not None:
         with destination:
             OracleStore(destination).capture_failure(tool, arguments, error)

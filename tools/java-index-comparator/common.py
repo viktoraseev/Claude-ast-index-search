@@ -25,11 +25,24 @@ class ToolError(RuntimeError):
     pass
 
 
+class McpRequestTimeout(ToolError):
+    kind = 'timeout'
+    response = {}
+
+
 class McpRemoteError(ToolError):
     """Redacted public message; remote diagnostics belong only in artifacts."""
     def __init__(self, message: str, kind: str, response: Any):
         super().__init__(message)
         self.kind, self.response = kind, response
+
+    def index_not_ready(self) -> bool:
+        if self.kind != 'tool' or not isinstance(self.response, dict) or self.response.get('isError') is not True:
+            return False
+        content = self.response.get('content')
+        return isinstance(content, list) and len(content) == 1 and isinstance(content[0], dict) \
+            and content[0].get('type') == 'text' and isinstance(content[0].get('text'), str) \
+            and content[0]['text'].startswith('IDE index is not ready (dumb mode)')
 
 
 def canonical_json(value: Any) -> str:
@@ -337,6 +350,8 @@ class StreamableHttpMcpClient:
                     self.metrics.record('mcp.http', decode_started - started, size)
                     self.metrics.record('mcp.envelope_decode', time.perf_counter() - decode_started)
         except (HTTPError, URLError, TimeoutError) as error:
+            if isinstance(error, TimeoutError) or isinstance(getattr(error, 'reason', None), TimeoutError):
+                raise McpRequestTimeout(f"MCP HTTP request failed for {method}: TimeoutError") from None
             status = getattr(error, 'code', None)
             detail = f', status={status}' if type(status) is int else ''
             raise ToolError(f"MCP HTTP request failed for {method}: {type(error).__name__}{detail}") from None

@@ -62,6 +62,27 @@ def acceptance_complete(feature, expected, actual):
                and section.get('applicable-java') is True for section in (expected, actual))
 
 
+def publication_busy_diagnostic(runner):
+    lock = Path(runner.environment['AST_INDEX_DB_PATH']).with_suffix('.publish.lock')
+    return f'Error: index generation is being published or recovered; retry shortly ({lock})'
+
+
+def mutate_while_watching(runner, *arguments):
+    # The watcher can still hold a rebuild or publication lock after emitting an error.
+    deadline = time.monotonic() + 8
+    while True:
+        code, output = runner.command(*arguments, acceptable=(0, 1))
+        if code == 0:
+            return
+        stderr = runner.directory / f'{runner.sequence:03d}.stderr.log'
+        diagnostic = stderr.read_text().strip()
+        retry = ('Another rebuild is already running for this project' in diagnostic
+                 or (output == '' and diagnostic == publication_busy_diagnostic(runner)))
+        if not retry or time.monotonic() >= deadline:
+            raise ToolError('watch fixture mutation failed; see private fixture logs')
+        time.sleep(.05)
+
+
 def declarations_ready(runner, name):
     # Watch can publish a replacement after a clear. Its readiness poll must
     # defer the documented transient rejection without hiding other failures.
@@ -71,9 +92,7 @@ def declarations_ready(runner, name):
     if len(diagnostic) > runner.output_budget:
         raise ToolError('watch readiness diagnostic exceeded its budget')
     if code:
-        lock = Path(runner.environment['AST_INDEX_DB_PATH']).with_suffix('.publish.lock')
-        busy = f'Error: index generation is being published or recovered; retry shortly ({lock})'
-        if output == '' and diagnostic.strip() == busy.encode('utf-8'):
+        if output == '' and diagnostic.strip() == publication_busy_diagnostic(runner).encode('utf-8'):
             return False
         raise ToolError('watch readiness command failed; see private fixture logs')
     try:
@@ -347,20 +366,6 @@ def exercise(binary, base, features=FEATURES):
     def declarations(name):
         return declarations_ready(runner, name)
 
-    def mutate_while_watching(*arguments):
-        # The watcher can still be releasing its lock after emitting an error.
-        # Retry only contention from that watcher, while preserving other errors.
-        deadline = time.monotonic() + 8
-        while True:
-            code, _ = runner.command(*arguments, acceptable=(0, 1))
-            if code == 0:
-                return
-            stderr = runner.directory / f'{runner.sequence:03d}.stderr.log'
-            if ('Another rebuild is already running for this project' not in stderr.read_text()
-                    or time.monotonic() >= deadline):
-                raise ToolError('watch fixture mutation failed; see private fixture logs')
-            time.sleep(.05)
-
     for fmt in (FORMATS if WATCH in features else ()):
         for suffix in POSITIONS:
             stdout_path, stderr_path = runner.directory / 'watch.stdout.log', runner.directory / 'watch.stderr.log'
@@ -394,7 +399,7 @@ def exercise(binary, base, features=FEATURES):
                             with closing(sqlite3.connect(database)) as connection:
                                 connection.execute("CREATE TRIGGER reject_watch BEFORE INSERT ON symbols BEGIN SELECT RAISE(ABORT,'fixture watch error'); END"); connection.commit()
                         if case == 'cleared-index':
-                            mutate_while_watching('clear')
+                            mutate_while_watching(runner, 'clear')
                         context = held(database.with_suffix('.lock')) if case == 'mutation-busy' else closing(sqlite3.connect(':memory:'))
                         with context:
                             failed = touch_until('class Recovered {}\n',
@@ -402,7 +407,7 @@ def exercise(binary, base, features=FEATURES):
                         if case == 'sql-failure':
                             with closing(sqlite3.connect(database)) as connection:
                                 connection.execute('DROP TRIGGER reject_watch'); connection.commit()
-                        if case == 'cleared-index': mutate_while_watching('rebuild', '--force')
+                        if case == 'cleared-index': mutate_while_watching(runner, 'rebuild', '--force')
                         recovered = touch_until('class Recovered { int retried = 1; }\n',
                                                 lambda: declarations('Recovered'))
                         # Successful fresh events remain parseable after failed batches.

@@ -53,10 +53,12 @@ class ModuleContracts(unittest.TestCase):
         return check
 
     def test_literal_peerdir_compares_forward_and_reverse_cli_edges(self):
-        self.write('app/Probe.java', 'class Probe {}')
+        self.write('app/Probe.java', 'import library.Shared; class Probe {}')
         self.write('app/ya.make', 'JAVA_LIBRARY()\n# PEERDIR(fake)\nPEERDIR(\n lib # ) fake\n)\nEND()')
         self.write('lib/ya.make', 'JAVA_LIBRARY()\nEND()')
+        self.write('lib/Shared.java', 'package library; public class Shared {}')
         self.write('fake/ya.make', 'JAVA_LIBRARY()\nEND()')
+        self.write('unrelated/ya.make', 'JAVA_LIBRARY()\nEND()')
         self.prepare()
         plan(self.state, [{'path': 'app/Probe.java'}], '', root=self.root, java_only=True)
         check = self.evaluate(arc_module_contracts.FEATURE)
@@ -65,7 +67,13 @@ class ModuleContracts(unittest.TestCase):
         self.assertEqual(expected['edges'], [
             ['dependents', 'lib', 'app', 'peerdir'], ['deps', 'app', 'lib', 'peerdir'],
         ])
-        self.assertEqual(expected['selector_pages'], 30)
+        self.assertEqual(expected['selector_pages'], 36)
+        for feature in sorted(module_contracts.ARC_PRIMARY_FEATURES):
+            self.evaluate(feature)
+            self.assertEqual(self.state.execute(
+                'SELECT status FROM coverage WHERE feature=?', (feature,)).fetchone()[0], 'implemented')
+        self.assertEqual(self.state.execute(
+            "SELECT status FROM coverage WHERE feature='module-route'").fetchone()[0], 'implemented')
         cli = self.fixture.cli
 
         def incorrect_total(*args):
@@ -75,7 +83,8 @@ class ModuleContracts(unittest.TestCase):
             return output
 
         with patch.object(self.fixture, 'cli', side_effect=incorrect_total):
-            self.evaluate(arc_module_contracts.FEATURE, 'fail')
+            self.fixture._arc_module_results = None
+            self.evaluate('module', 'fail')
         text_cli = self.fixture.text_cli
 
         def incorrect_rendered_edge(*args):
@@ -85,15 +94,23 @@ class ModuleContracts(unittest.TestCase):
             return output
 
         with patch.object(self.fixture, 'text_cli', side_effect=incorrect_rendered_edge):
-            self.evaluate(arc_module_contracts.FEATURE, 'fail')
+            self.fixture._arc_module_results = None
+            self.evaluate('deps', 'fail')
         routes = self.state.execute('SELECT * FROM checks WHERE feature=? ORDER BY subject',
                                     (arc_module_contracts.ROUTE_FEATURE,)).fetchall()
-        self.assertEqual([route['subject'] for route in routes], ['app', 'fake', 'lib'])
+        self.assertEqual([route['subject'] for route in routes], ['app', 'fake', 'lib', 'unrelated'])
+        self.assertEqual(arc_module_contracts.pending_target_route(self.state)['id'], routes[0]['id'])
         for route in routes:
             self.fixture.evaluate(route)
         self.assertEqual(self.state.execute(
             'SELECT count(*) FROM checks WHERE feature=? AND verdict=?',
-            (arc_module_contracts.ROUTE_FEATURE, 'pass')).fetchone()[0], 3)
+            (arc_module_contracts.ROUTE_FEATURE, 'pass')).fetchone()[0], 4)
+        self.evaluate('module-route')
+        with self.state:
+            self.state.execute("UPDATE checks SET status='pending' WHERE id=?", (routes[-1]['id'],))
+        self.evaluate('module-route')
+        self.assertEqual(self.state.execute('SELECT verdict FROM checks WHERE id=?', (routes[-1]['id'],)).fetchone()[0],
+                         'pass')
 
         def incorrect_kind_filter(*args):
             output = cli(*args)
@@ -105,14 +122,38 @@ class ModuleContracts(unittest.TestCase):
             self.fixture.evaluate(routes[0])
         self.assertEqual(self.state.execute(
             'SELECT verdict FROM checks WHERE id=?', (routes[0]['id'],)).fetchone()[0], 'fail')
+
+        def drops_unreachable_reason(*args):
+            output = cli(*args)
+            if args[:5] == ('module-route', '--from', 'app', '--to', 'unrelated'):
+                output['empty_reason'] = 'self'
+            return output
+
+        with patch.object(self.fixture, 'cli', side_effect=drops_unreachable_reason):
+            self.fixture.evaluate(routes[0])
+        self.assertEqual(self.state.execute(
+            'SELECT verdict FROM checks WHERE id=?', (routes[0]['id'],)).fetchone()[0], 'fail')
+        self.evaluate('module-route', 'unsupported')
+
+        def ignores_zero_depth(*args):
+            if args[0] == 'module-route' and '--max-depth' in args:
+                depth = args.index('--max-depth') + 1
+                if args[depth] == '0':
+                    return cli(*args[:depth], '1', *args[depth + 1:])
+            return cli(*args)
+
+        with patch.object(self.fixture, 'cli', side_effect=ignores_zero_depth):
+            self.fixture.evaluate(routes[0])
+        self.assertEqual(self.state.execute(
+            'SELECT verdict FROM checks WHERE id=?', (routes[0]['id'],)).fetchone()[0], 'fail')
         unused = self.state.execute('SELECT * FROM checks WHERE feature=? ORDER BY subject',
                                     (arc_module_contracts.UNUSED_FEATURE,)).fetchall()
-        self.assertEqual([check['subject'] for check in unused], ['app', 'fake', 'lib'])
+        self.assertEqual([check['subject'] for check in unused], ['app', 'fake', 'lib', 'unrelated'])
         for check in unused:
             self.fixture.evaluate(check)
         self.assertEqual(self.state.execute(
             'SELECT count(*) FROM checks WHERE feature=? AND verdict=?',
-            (arc_module_contracts.UNUSED_FEATURE, 'pass')).fetchone()[0], 3)
+            (arc_module_contracts.UNUSED_FEATURE, 'pass')).fetchone()[0], 4)
 
         def incorrect_accounting(*args, **kwargs):
             output = cli(*args, **kwargs)
@@ -121,6 +162,20 @@ class ModuleContracts(unittest.TestCase):
 
         with patch.object(self.fixture, 'cli', side_effect=incorrect_accounting):
             self.evaluate(arc_module_contracts.UNUSED_FEATURE, 'fail')
+
+        def drops_import_but_keeps_accounting(*args, **kwargs):
+            output = cli(*args, **kwargs)
+            item, = output['items']
+            self.assertEqual(item['usage']['direct'], 1)
+            item['usage']['direct'] = 0
+            item['category'] = 'unused'
+            output['summary'].update(direct=0, used=0, unused=1)
+            return output
+
+        with patch.object(self.fixture, 'cli', side_effect=drops_import_but_keeps_accounting):
+            self.fixture.evaluate(unused[0])
+        self.assertEqual(self.state.execute(
+            'SELECT verdict FROM checks WHERE id=?', (unused[0]['id'],)).fetchone()[0], 'fail')
 
     def test_completed_edgeless_java_graph_is_not_unindexed(self):
         self.write('pom.xml', '''<project xmlns="http://maven.apache.org/POM/4.0.0">

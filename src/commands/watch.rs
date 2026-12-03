@@ -128,6 +128,11 @@ fn event_needs_update(root: &Path, path: &Path) -> bool {
     let Ok(relative) = path.strip_prefix(root) else {
         return false;
     };
+    // The marker itself controls whether the root honors .gitignore.
+    // Ignore traffic inside .git, which cannot change marker presence.
+    if relative == Path::new(".git") {
+        return true;
+    }
     if relative.components().any(|component| {
         if matches!(component, std::path::Component::ParentDir) {
             return true;
@@ -546,7 +551,12 @@ mod tests {
         std::fs::write(root.join("notes.txt"), "unrelated").unwrap();
         assert!(!event_needs_update(&root, &root.join("notes.txt")));
         assert!(!event_needs_update(&root, &root.join("target/Probe.java")));
+        let git_marker = root.join(".git");
+        std::fs::create_dir(&git_marker).unwrap();
+        assert!(event_needs_update(&root, &git_marker));
         assert!(!event_needs_update(&root, &root.join(".git/Probe.java")));
+        std::fs::remove_dir(&git_marker).unwrap();
+        assert!(event_needs_update(&root, &git_marker));
         assert!(!event_needs_update(&root, &root.join("../outside.java")));
         assert!(!event_needs_update(
             &root,

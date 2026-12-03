@@ -1411,6 +1411,96 @@ fn java_call_tree_keeps_calls_at_the_end_of_a_long_fluent_chain() {
 }
 
 #[test]
+fn long_java_chains_keep_an_unqualified_producer_with_arguments() {
+    let chain = "\n   .step()".repeat(20);
+    let source = format!(
+        "record Item(int leaf) {{}}\n\
+         class Chain {{\n Chain step() {{ return this; }}\n Item item() {{ return null; }}\n}}\n\
+         class Probe {{\n Chain start(int id) {{ return null; }}\n\
+         int read() {{ return start(1){chain}.item().leaf(); }}\n}}\n"
+    );
+    check_direct_callers(&source, "leaf", &[("read", 8)]);
+}
+
+#[test]
+fn mismatched_inherited_sam_arity_keeps_the_parent_overload() {
+    check_direct_callers(
+        r#"import java.util.function.BiFunction;
+import java.util.function.Function;
+record Item(int leaf) {}
+class Result<T> { T get() { return null; } }
+interface PairFn<A, B, R> extends BiFunction<A, B, R> {}
+class Parent<T> {
+ <R> Result<R> map(Function<T, R> function) { return null; }
+}
+class Child<T> extends Parent<T> {
+ <R> Result<R> map(PairFn<T, T, R> function) { return null; }
+}
+class Probe {
+ int read(Child<String> values) {
+   return values.map(value -> new Item(1)).get().leaf();
+ }
+}
+"#,
+        "leaf",
+        &[("read", 13)],
+    );
+}
+
+#[test]
+fn comparator_chaining_preserves_the_explicit_factory_element_type() {
+    check_direct_callers(
+        r#"import java.util.Comparator;
+record Item(String primary, int leaf) {}
+class Probe {
+ Comparator<Item> declared(Comparator<Item> order) {
+   return order.thenComparing(item -> item.leaf());
+ }
+ Comparator<Item> chained() {
+   return Comparator.<Item, String>comparing(item -> item.primary(), Comparator.naturalOrder())
+     .reversed().thenComparing(Item::primary)
+     .thenComparing(item -> item.leaf(), Comparator.reverseOrder());
+ }
+}
+"#,
+        "leaf",
+        &[("declared", 4), ("chained", 7)],
+    );
+}
+
+#[test]
+fn a_wildcard_cast_keeps_nominal_overload_evidence() {
+    check_direct_callers(
+        r#"record Item(int leaf) {}
+class Box<T> {}
+class Other {}
+class Probe {
+ Item pick(Box<?> value) { return null; }
+ String pick(Other value) { return null; }
+ <T> int read(Object value) { return pick((Box<? extends T>) value).leaf(); }
+}
+"#,
+        "leaf",
+        &[("read", 7)],
+    );
+}
+
+#[test]
+fn annotation_elements_resolve_as_zero_argument_methods() {
+    check_direct_callers(
+        r#"@interface Check { String value() default ""; }
+@interface Config { Check check(); }
+class Probe {
+ String direct(Check check) { return check.value(); }
+ String chained(Config config) { return config.check().value(); }
+}
+"#,
+        "value",
+        &[("direct", 4), ("chained", 5)],
+    );
+}
+
+#[test]
 fn unbound_method_reference_infers_the_factory_receiver_type() {
     let source = r#"import java.util.function.Function;
 interface Fluent<R, I> {
@@ -3234,6 +3324,162 @@ class Probe {
 }
 
 #[test]
+fn generic_factory_argument_disambiguates_var_initializer_result() {
+    check_direct_callers(
+        r#"record Item(int leaf) {}
+record Envelope(Item item) {}
+record Box<T>(T value) { static <T> Box<T> of(T value) { return new Box<>(value); } }
+class Probe {
+ Envelope create(Box<Integer> value) { return new Envelope(new Item(value.value())); }
+ String create(int value) { return ""; }
+ long create(long value) { return 0L; }
+ int combine(int a, int b) { return a + b; }
+ int read() {
+  var result = create(Box.of(combine(1, 2)));
+  return result.item().leaf();
+ }
+}
+"#,
+        "leaf",
+        &[("read", 9)],
+    );
+}
+
+#[test]
+fn custom_flat_map_uses_its_declared_callback_parameter() {
+    check_direct_callers(
+        r#"import java.util.function.Function;
+record Item(int leaf) {}
+class Flow<T> {
+ void flatMap(Function<T, Integer> callback) {}
+}
+class Probe {
+ void read(Flow<Item> input) { input.flatMap(item -> item.leaf()); }
+}
+"#,
+        "leaf",
+        &[("read", 7)],
+    );
+}
+
+#[test]
+fn conditional_factory_results_keep_the_same_generic_callback_type() {
+    check_direct_callers(
+        r#"import java.util.function.Function;
+record Item(int leaf) {}
+class Flow<T> {
+ static <T> Flow<T> of(T value) { return new Flow<>(); }
+ static <T> Flow<T> empty() { return new Flow<>(); }
+ <R> R project(Function<T, R> callback) { return null; }
+ void filter(java.util.function.Predicate<? super T> predicate) {}
+}
+class Probe {
+ void read(Flow<Object> input) {
+  input.project(raw -> raw instanceof Item item ? Flow.of(item) : Flow.<Item>empty())
+      .filter(value -> value.leaf() > 0);
+ }
+}
+"#,
+        "leaf",
+        &[("read", 10)],
+    );
+}
+
+#[test]
+fn source_functional_interfaces_supply_generic_results_from_abstract_methods() {
+    check_direct_callers(
+        r#"record Item(int leaf) {}
+interface Transform<A, B> { B apply(A value); }
+class Option<T> {
+ static <T> Option<T> of(T item) { return new Option<>(); }
+ static <T> Option<T> empty() { return new Option<>(); }
+ void filter(java.util.function.Predicate<? super T> predicate) {}
+}
+class Flow<T> {
+ <R> Flow<R> transform(Transform<? super T, Option<R>> callback) { return null; }
+ Option<T> toOption() { return null; }
+}
+class Probe {
+ void read(Flow<Object> input) {
+  input.transform(raw -> raw instanceof Item item ? Option.of(item) : Option.<Item>empty())
+      .toOption().filter(value -> value.leaf() > 0);
+ }
+}
+"#,
+        "leaf",
+        &[("read", 13)],
+    );
+}
+
+#[test]
+fn source_functional_interfaces_supply_generic_results_from_method_references() {
+    check_direct_callers(
+        r#"record Leaf(int value) {}
+record Item(Leaf leaf) {}
+interface Transform<A, B> { B apply(A value); }
+class Flow<T> {
+ <R> Flow<R> map(Transform<? super T, R> callback) { return null; }
+ boolean contains(java.util.function.Predicate<? super T> test) { return false; }
+}
+class Probe {
+ boolean read(Flow<Item> input) {
+  return input.map(Item::leaf).contains(leaf -> leaf.value() > 0);
+ }
+}
+"#,
+        "value",
+        &[("read", 9)],
+    );
+}
+
+#[test]
+fn parameterized_method_results_preserve_bounded_class_slots() {
+    check_direct_callers(
+        r#"class Base {}
+record Leaf(int value) {}
+class Item extends Base { Leaf leaf() { return null; } }
+class Flow<T> {
+ <R> Flow<R> map(java.util.function.Function<? super T, R> callback) { return null; }
+ boolean contains(java.util.function.Predicate<? super T> test) { return false; }
+}
+class Producer<T extends Base> { Flow<T> load(long id) { return null; } }
+class Probe {
+ boolean read(Producer<Item> producer, long id) {
+  return producer.load(id).map(Item::leaf).contains(leaf -> leaf.value() > 0);
+ }
+}
+"#,
+        "value",
+        &[("read", 10)],
+    );
+}
+
+#[test]
+fn iterator_factory_overloads_keep_the_callback_element() {
+    check_direct_callers(
+        r#"import java.util.Collection;
+import java.util.Enumeration;
+import java.util.Iterator;
+import java.util.Optional;
+record Item(int leaf) {}
+class Flow<T> {
+ static <T> Flow<T> from(Iterator<T> values) { return null; }
+ static <T> Flow<T> from(Enumeration<T> values) { return null; }
+ static <T> Flow<T> from(Collection<T> values) { return null; }
+ static <T> Flow<T> from(Optional<T> values) { return null; }
+ static <T> Flow<T> from(T[] values) { return null; }
+ void filter(java.util.function.Predicate<? super T> test) {}
+}
+class Probe {
+ void read(Iterator<Item> input) { Flow.from(input).filter(item -> item.leaf() > 0); }
+}
+"#,
+        "leaf",
+        &[("read", 15)],
+    );
+}
+
+#[test]
 fn enclosing_field_lookup_checks_inherited_shadowing() {
     let source = r#"class Item { int leaf() { return 1; } }
 class Other { int shadowedLeaf() { return 2; } }
@@ -3323,6 +3569,456 @@ fn generated_getter_type_arguments_keep_their_declaring_nested_scope() {
 }
 "#,
         )],
+    );
+}
+
+#[test]
+fn generic_collection_factory_beats_its_varargs_overload() {
+    check_direct_callers(
+        r#"import java.util.Collection;
+import java.util.LinkedHashMap;
+import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
+record Item(int leaf) {}
+class Sequence<T> {
+ static <E> Sequence<E> of(Collection<E> values) { return null; }
+ static <E> Sequence<E> of(Sequence<E> values) { return values; }
+ @SafeVarargs static <E> Sequence<E> of(E... values) { return null; }
+ static Sequence<Integer> of(int value) { return null; }
+ Sequence<T> filter(java.util.function.Predicate<? super T> predicate) { return this; }
+ T first() { return null; }
+}
+class Probe {
+ int fromMap(Map<String, Item> items) {
+  return Sequence.of(items.values()).filter(item -> item.leaf() > 0).first().leaf();
+ }
+ int fromCollection(Collection<Item> items) {
+  return Sequence.of(items).filter(item -> item.leaf() > 0).first().leaf();
+ }
+ int fromLinked(LinkedHashMap<String, Item> items) {
+  return Sequence.of(items.values()).filter(item -> item.leaf() > 0).first().leaf();
+ }
+ int fromConcurrent(ConcurrentHashMap<String, Item> items) {
+  return Sequence.of(items.values()).filter(item -> item.leaf() > 0).first().leaf();
+ }
+}
+"#,
+        "leaf",
+        &[("fromMap", 15), ("fromCollection", 18), ("fromLinked", 21), ("fromConcurrent", 24)],
+    );
+}
+
+#[test]
+fn generic_callback_parameters_bind_to_sibling_invocation_arguments() {
+    check_direct_callers(
+        r#"import java.util.function.BiFunction;
+record Item(int leaf) {}
+class Binder<V> {
+ <K, R> R bind(K key, BiFunction<? super K, ? super V, ? extends R> callback) { return null; }
+}
+class Probe {
+ int read(Binder<String> binder, Item item) {
+  return binder.bind(item, (key, value) -> key.leaf());
+ }
+ int typed(Binder<Item> binder, String key) {
+  return binder.bind(key, (name, value) -> value.leaf());
+ }
+ private final Item saved = new Item(0);
+ int field(Binder<String> binder) {
+  return binder.bind(this.saved, (key, value) -> key.leaf());
+ }
+ Item load() { return saved; }
+ int invocation(Binder<String> binder) {
+  return binder.bind(load(), (key, value) -> key.leaf());
+ }
+}
+record Page(Item saved) {
+ int component(Binder<String> binder) {
+  var result = binder.bind(saved, (key, value) -> key.leaf());
+  return result;
+ }
+}
+"#,
+        "leaf",
+        &[("read", 7), ("typed", 10), ("field", 14), ("invocation", 18), ("component", 23)],
+    );
+}
+
+#[test]
+fn generic_callback_parameters_follow_sibling_method_references() {
+    check_direct_callers(
+        r#"import java.util.function.Function;
+record First() { Second convert() { return new Second(); } }
+record Second() { Third finish() { return new Third(1); } }
+record Third(int leaf) {}
+class Probe {
+ static <A,B,C,R> R bind(A value, Function<A,B> first, Function<B,C> second, Function<C,R> result) {
+  return result.apply(second.apply(first.apply(value)));
+ }
+ First load() { return new First(); }
+ int read() {
+  return bind(load(), First::convert, Second::finish, value -> value.leaf());
+ }
+}
+"#,
+        "leaf",
+        &[("read", 10)],
+    );
+}
+
+#[test]
+fn generic_callback_parameters_follow_parameterized_source_interface_returns() {
+    check_direct_callers(
+        r#"import java.util.function.Function;
+record Box<T>(T value) {}
+record Leaf(int leaf) {}
+record First() { Box<Box<Leaf>> convert() { return null; } }
+interface Transform<A, B> { Box<Box<B>> apply(A value); }
+class Probe {
+ static <A,B,R> R bind(A item, Transform<A,B> transform, Function<B,R> result) { return null; }
+ int read(First item) {
+  return bind(item, First::convert, value -> value.leaf());
+ }
+}
+"#,
+        "leaf",
+        &[("read", 8)],
+    );
+}
+
+#[test]
+fn generic_method_references_bind_their_own_return_parameters() {
+    check_direct_callers(
+        r#"import java.util.function.Function;
+record Box<T>(T value) {}
+record Item(int leaf) {}
+interface Transform<A, B> { Box<Box<B>> apply(A value); }
+class Converter {
+ <T> Box<Box<T>> transform(T value) { return new Box<>(new Box<>(value)); }
+ <T> Box<Box<T>> transformBox(Box<T> value) { return new Box<>(value); }
+ Box<Box<String>> transformBox(int value) { return null; }
+}
+class Probe {
+ static <A,B,R> R bind(A item, Transform<A,B> transform, Function<B,R> result) { return null; }
+ static <A,B,R> R nested(Box<A> item, Transform<Box<A>,B> transform, Function<B,R> result) { return null; }
+ int read(Item item, Converter converter) {
+  return bind(item, converter::transform, value -> value.leaf());
+ }
+ int boxed(Box<Item> item, Converter converter) {
+  return nested(item, converter::transformBox, value -> value.leaf());
+ }
+}
+"#,
+        "leaf",
+        &[("read", 13), ("boxed", 16)],
+    );
+}
+
+#[test]
+fn generic_callbacks_infer_through_unindexed_library_ancestors() {
+    check_direct_callers(
+        r#"import java.util.function.Function;
+record Item(int leaf) {}
+interface Named<T> extends Function<String, T> {}
+interface Nested<T> extends Named<T> {}
+class Probe {
+ static <T> int bind(Function<String, T> produce, Function<T, Integer> use) { return 0; }
+ int read(Nested<Item> produce) {
+  return bind(produce, item -> item.leaf());
+ }
+}
+"#,
+        "leaf",
+        &[("read", 7)],
+    );
+}
+
+#[test]
+fn project_if_present_uses_its_declared_consumer_input() {
+    check_direct_callers(
+        r#"import java.util.function.Consumer;
+record Item(int leaf) {}
+class Choice<T> {
+ void ifPresent(Consumer<? super T> consumer) {}
+ void ifPresentOrElse(Consumer<? super T> consumer, Runnable empty) {}
+}
+class Probe {
+ void single(Choice<Item> choice) { choice.ifPresent(item -> item.leaf()); }
+ void paired(Choice<Item> choice) { choice.ifPresentOrElse(item -> item.leaf(), () -> {}); }
+}
+"#,
+        "leaf",
+        &[("single", 8), ("paired", 9)],
+    );
+}
+
+#[test]
+fn diamond_receivers_infer_class_arguments_from_constructors() {
+    check_direct_callers(
+        r#"import java.util.function.Function;
+record Item(int leaf) {}
+record Holder<T>(T value) {}
+class Choice<T> {
+ Choice(Holder<T> value) {}
+ void select(Function<T, Integer> callback) {}
+}
+class Probe {
+ void read(Holder<Item> value) { new Choice<>(value).select(item -> item.leaf()); }
+}
+"#,
+        "leaf",
+        &[("read", 9)],
+    );
+}
+
+#[test]
+fn generic_search_result_flows_through_local_initializer() {
+    check_direct_callers(
+        r#"import java.util.Collection;
+import java.util.function.Predicate;
+record Item(int leaf) {}
+class Search<T> {
+ static <E> Search<E> from(Collection<E> values) { return null; }
+ Result<T> find(Predicate<? super T> predicate) { return null; }
+}
+class Result<T> {
+ T get() { return null; }
+}
+class Probe {
+ int read(Collection<Item> items) {
+   var item = Search.from(items.stream().toList()).find(value -> true).get();
+   return item.leaf();
+ }
+}
+"#,
+        "leaf",
+        &[("read", 12)],
+    );
+}
+
+#[test]
+fn generic_varargs_results_infer_from_an_array_argument() {
+    check_direct_callers(
+        r#"import java.util.function.Predicate;
+enum Item { ONE; boolean leaf() { return true; } }
+class Search<T> {
+ static <E> Search<E> of(E... values) { return null; }
+ static <E> Search<E> of(E value) { return null; }
+ static <E> Search<E> of(java.util.Collection<E> values) { return null; }
+ void filter(Predicate<? super T> predicate) {}
+}
+class Probe {
+ void read() { Search.of(Item.values()).filter(item -> item.leaf()); }
+}
+"#,
+        "leaf",
+        &[("read", 10)],
+    );
+}
+
+#[test]
+fn explicitly_imported_enum_constant_receivers_create_graph_edges() {
+    let artifacts = Path::new(env!("CARGO_MANIFEST_DIR")).join(".artifacts/tests");
+    fs::create_dir_all(&artifacts).unwrap();
+    let project = tempfile::tempdir_in(&artifacts).unwrap();
+    let cache = tempfile::tempdir_in(&artifacts).unwrap();
+    fs::write(
+        project.path().join("Mode.java"),
+        "package fixture; public enum Mode { ENABLED; public int leaf() { return 1; } }",
+    )
+    .unwrap();
+    fs::write(
+        project.path().join("Probe.java"),
+        "package consumer; import static fixture.Mode.ENABLED; class Probe { int read() { return ENABLED.leaf(); } }",
+    )
+    .unwrap();
+    run(project.path(), cache.path(), &["rebuild", "--force"]);
+    run(project.path(), cache.path(), &["graph", "build"]);
+    let output = run(
+        project.path(),
+        cache.path(),
+        &["--format", "json", "graph", "dependencies", "Probe.read"],
+    );
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let edges = report["items"].as_array().unwrap();
+    assert_eq!(edges.len(), 1);
+    assert_eq!(edges[0]["other"]["name"], "leaf");
+    assert_eq!(edges[0]["other"]["path"], "Mode.java");
+    assert_eq!(edges[0]["confidence"], "scoped");
+}
+
+#[test]
+fn enhanced_for_infers_elements_through_iterable_parents() {
+    check_direct_callers(
+        r#"import java.util.Iterator;
+record Item(int leaf) {}
+class Batch<T> implements Iterable<T> {
+ public Iterator<T> iterator() { return null; }
+}
+class Probe {
+ int read(Batch<Item> values) {
+   for (var item : values) return item.leaf();
+   return 0;
+ }
+}
+"#,
+        "leaf",
+        &[("read", 7)],
+    );
+}
+
+#[test]
+fn iterator_callbacks_keep_the_element_type_through_source_subtypes() {
+    check_direct_callers(
+        r#"import java.util.*;
+record Item(int leaf) {}
+interface Items<T> extends Iterator<T> {}
+class Unrelated<T> {}
+class Probe {
+ void direct(List<Item> items) { items.iterator().forEachRemaining(item -> item.leaf()); }
+ void inherited(Items<Item> items) { items.forEachRemaining(item -> item.leaf()); }
+ void wrong(Unrelated<Item> items) { items.forEachRemaining(item -> item.leaf()); }
+ void split(Spliterator<Item> items) { items.forEachRemaining(item -> item.leaf()); }
+}
+"#,
+        "leaf",
+        &[("direct", 6), ("inherited", 7), ("split", 9)],
+    );
+}
+
+#[test]
+fn enclosing_constructor_types_a_lambda_in_a_generic_factory() {
+    check_direct_callers(
+        r#"import java.util.function.UnaryOperator;
+record Item(int leaf) {}
+class Box<T> {
+ static <T> Box<T> of(T value) { return null; }
+}
+class Wrapper { Wrapper(Box<UnaryOperator<Item>> callback) {} }
+record RecordWrapper(Box<UnaryOperator<Item>> callback) {}
+class Probe {
+ void read() { new Wrapper(Box.of(item -> { item.leaf(); return item; })); }
+ void record() { new RecordWrapper(Box.of(item -> { item.leaf(); return item; })); }
+}
+"#,
+        "leaf",
+        &[("read", 9), ("record", 10)],
+    );
+}
+
+#[test]
+fn scalar_generic_factory_uses_a_class_literal_argument() {
+    check_direct_callers(
+        r#"record Item(int leaf) {}
+class Factory {
+ static <T> T load(Class<T> type) { return null; }
+ static <T> T verify(T value) { return value; }
+}
+class Probe {
+ int read() {
+  var value = Factory.load(Item.class);
+  return Factory.verify(value).leaf();
+ }
+}
+"#,
+        "leaf",
+        &[("read", 7)],
+    );
+}
+
+#[test]
+fn generic_factory_results_keep_boxed_primitive_arguments() {
+    check_direct_callers(
+        r#"record Item(int leaf) {}
+class Other {}
+class Box<T> {
+ static <T> Box<T> of(T value) { return null; }
+ static <T> T scalar(T value) { return value; }
+ T get() { return null; }
+}
+class Probe {
+ Item make(Long value) { return new Item(0); }
+ Other make(String value) { return new Other(); }
+ int primitive() { return make(Box.of(1L).get()).leaf(); }
+ int boxed(Long value) { return make(Box.of(value).get()).leaf(); }
+ int scalar() { return make(Box.scalar(1L)).leaf(); }
+}
+"#,
+        "leaf",
+        &[("primitive", 11), ("boxed", 12), ("scalar", 13)],
+    );
+}
+
+#[test]
+fn reflective_constructor_instances_keep_their_declared_type() {
+    check_direct_callers(
+        r#"import java.lang.reflect.Constructor;
+record Item(int leaf) {}
+class Probe {
+ int direct(Constructor<Item> constructor) throws ReflectiveOperationException {
+  var value = constructor.newInstance(1);
+  return value.leaf();
+ }
+ int chained(Class<Item> kind) throws ReflectiveOperationException {
+  var value = kind.getDeclaredConstructor(int.class).newInstance(1);
+  return value.leaf();
+ }
+ int captured(Class<? extends Item> kind) throws ReflectiveOperationException {
+  var value = kind.getDeclaredConstructor(int.class).newInstance(1);
+  return value.leaf();
+ }
+ int restricted(Class<?> kind) throws ReflectiveOperationException {
+  var narrowed = kind.asSubclass(Item.class);
+  return narrowed.getDeclaredConstructor(int.class).newInstance(1).leaf();
+ }
+ int dynamic(String binaryName) throws ReflectiveOperationException {
+  var narrowed = Class.forName(binaryName, false, Item.class.getClassLoader()).asSubclass(Item.class);
+  return narrowed.getDeclaredConstructor(int.class).newInstance(1).leaf();
+ }
+}
+"#,
+        "leaf",
+        &[("direct", 4), ("chained", 8), ("captured", 12), ("restricted", 16), ("dynamic", 20)],
+    );
+}
+
+#[test]
+fn applying_jdk_functions_keeps_the_declared_result_type() {
+    check_direct_callers(
+        r#"import java.util.function.BinaryOperator;
+import java.util.function.BiFunction;
+import java.util.function.Function;
+import java.util.function.UnaryOperator;
+record Item(int leaf) {}
+class Probe {
+ int unary(UnaryOperator<Item> operation, Item item) { return operation.apply(item).leaf(); }
+ int binary(BinaryOperator<Item> operation, Item item) { return operation.apply(item, item).leaf(); }
+ int single(Function<String, Item> operation) { return operation.apply("key").leaf(); }
+ int pair(BiFunction<String, Integer, Item> operation) { return operation.apply("key", 1).leaf(); }
+}
+"#,
+        "leaf",
+        &[("unary", 7), ("binary", 8), ("single", 9), ("pair", 10)],
+    );
+}
+
+#[test]
+fn compute_if_absent_keeps_the_declared_map_value_type() {
+    check_direct_callers(
+        r#"import java.util.Map;
+record Item(int leaf) {}
+interface Items<K, V> extends Map<K, V> {}
+class Probe {
+ int direct(Map<String, Item> items) {
+  return items.computeIfAbsent("key", key -> new Item(0)).leaf();
+ }
+ int inherited(Items<String, Item> items) {
+  return items.computeIfAbsent("key", key -> new Item(0)).leaf();
+ }
+}
+"#,
+        "leaf",
+        &[("direct", 5), ("inherited", 8)],
     );
 }
 

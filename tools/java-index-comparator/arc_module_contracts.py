@@ -1,7 +1,9 @@
 """Compare the CLI's explicit PEERDIR projection of local ya.make files."""
 
 from pathlib import Path
+from collections import defaultdict
 import hashlib
+import json
 import re
 import shutil
 import subprocess
@@ -14,7 +16,9 @@ UNUSED_FEATURE = 'unused-deps:arc-strict-edges'
 SUBJECT = 'explicit-peerdir'
 REASON = ('independent ya.make inventory and literal PEERDIR declarations; '
           'JSON and text CLI module listing and forward/reverse edges')
-ROUTE_REASON = 'independent simple paths over literal PEERDIR edges, shortest routes, kind filters and CLI limits'
+ROUTE_REASON = ('independent simple paths over literal PEERDIR edges, shortest routes, '
+                'all unreachable pairs, kind filters and CLI limits')
+TARGET_ROUTE_REASON = 'executed route matrix for every module in the exact literal Arc graph'
 UNUSED_REASON = 'independent literal PEERDIR identities and strict-mode usage accounting'
 DESCRIPTORS = "path='ya.make' OR path LIKE '%/ya.make'"
 TOKEN = re.compile(r"""#[^\n]*|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[()]|[^()\s#'"]+""")
@@ -43,12 +47,52 @@ def plan(state, root):
             state.execute('INSERT OR IGNORE INTO checks(id,feature,subject) VALUES (?,?,?)',
                           (stable_id({'feature': FEATURE, 'subject': SUBJECT}), FEATURE, SUBJECT))
             if names:
+                from module_contracts import arc_primary_scope
+                if arc_primary_scope(state):
+                    state.execute('INSERT OR REPLACE INTO coverage VALUES (?,?,?)',
+                                  ('module-route', 'implemented', TARGET_ROUTE_REASON))
                 for feature, reason in ((ROUTE_FEATURE, ROUTE_REASON), (UNUSED_FEATURE, UNUSED_REASON)):
                     state.execute('INSERT OR REPLACE INTO coverage VALUES (?,?,?)',
                                   (feature, 'implemented', reason))
                     state.executemany('INSERT OR IGNORE INTO checks(id,feature,subject) VALUES (?,?,?)',
                                       ((stable_id({'feature': feature, 'subject': name}),
                                         feature, name) for name in names))
+
+
+def pending_target_route(state):
+    planned = state.execute("SELECT reason FROM coverage WHERE feature='module-route'").fetchone()
+    if planned is not None and planned[0] == TARGET_ROUTE_REASON:
+        return state.execute("SELECT * FROM checks WHERE feature=? AND status='pending' ORDER BY subject LIMIT 1",
+                             (ROUTE_FEATURE,)).fetchone()
+
+
+def verify_target_routes(fixture, modules):
+    from audit import Unsupported
+
+    proved = set()
+    for origin in sorted(modules):
+        case_id = stable_id({'feature': ROUTE_FEATURE, 'subject': origin})
+        row = fixture.state.execute('SELECT * FROM checks WHERE id=?', (case_id,)).fetchone()
+        if row is None:
+            with fixture.state:
+                fixture.state.execute('INSERT INTO checks(id,feature,subject) VALUES (?,?,?)',
+                                      (case_id, ROUTE_FEATURE, origin))
+            row = fixture.state.execute('SELECT * FROM checks WHERE id=?', (case_id,)).fetchone()
+        if row['status'] != 'complete':
+            # A standalone replay starts without the child verdicts.
+            fixture.evaluate(row)
+            row = fixture.state.execute('SELECT * FROM checks WHERE id=?', (case_id,)).fetchone()
+        if row['feature'] != ROUTE_FEATURE or row['subject'] != origin or row['verdict'] != 'pass' or row['error']:
+            raise Unsupported('Arc route matrix has unresolved module checks')
+        expected = json.loads(row['expected_json'] or '{}')
+        actual = json.loads(row['actual_json'] or '{}')
+        diff = json.loads(row['diff_json'] or '{}')
+        if expected.get('source') != ROUTE_REASON or actual.get('pairs') != len(modules) + 2 \
+                or diff != {'missing': [], 'unexpected': []}:
+            raise Unsupported('Arc route result does not prove all module pairs')
+        proved.add((origin, actual['pairs']))
+    expected = {(origin, len(modules) + 2) for origin in modules}
+    return {'source': TARGET_ROUTE_REASON, 'modules': len(modules)}, {'modules': len(proved)}, expected, proved
 
 
 def literal_peers(source):
@@ -129,13 +173,22 @@ def verify(fixture):
     actual = set()
     expected_text = {(command, source, name, modules[name], kind)
                      for command, source, name, kind in expected}
-    actual_text = set()
-    for name in sorted(modules):
+    actual_text, expected_envelopes, actual_envelopes = set(), set(), set()
+    absent = '__audit_absent_arc_module__'
+    while absent in modules:
+        absent += '_'
+    for name in [absent, *sorted(modules)]:
         for command in ('deps', 'dependents'):
             output = fixture.cli(command, name)
             items = complete_items(output, 'items')
-            if output.get('empty_reason') in {'no_index', 'not_indexed', 'missing_module'}:
+            if output.get('empty_reason') in {'no_index', 'not_indexed'}:
                 raise Unsupported('CLI dependency graph does not cover the selected ya.make module')
+            count = sum(key[:2] == (command, name) for key in expected)
+            reason = None if count else ('missing_module' if name == absent else
+                                        'no_dependencies' if command == 'deps' else 'no_dependents')
+            expected_envelopes.add((command, name, 'envelope', 2, name, count, reason))
+            actual_envelopes.add((command, name, 'envelope', output.get('schema_version'),
+                                  output.get('module'), output.get('count'), output.get('empty_reason')))
             keys = {(command, name, item['name'], item['kind']) for item in items}
             if len(keys) != len(items) or any(item['path'] and item['name'] in modules
                                              and item['path'] != modules[item['name']] for item in items):
@@ -177,8 +230,21 @@ def verify(fixture):
     return ({'source': REASON, 'edges': sorted(expected), 'text_edges': len(expected_text),
              'selector_pages': len(expected_pages)},
             {'edges': sorted(actual), 'text_edges': len(actual_text), 'selector_failures': selector_failures},
-            expected | expected_text | expected_pages | {('text', *key) for key in expected_pages},
-            actual | actual_text | actual_pages | actual_text_pages)
+            expected | expected_text | expected_envelopes | expected_pages | {('text', *key) for key in expected_pages},
+            actual | actual_text | actual_envelopes | actual_pages | actual_text_pages)
+
+
+def project_primary(result, feature):
+    """Reuse the executed literal graph matrix for one public command."""
+    _, _, expected, actual = result
+
+    def select(keys):
+        return {key for key in keys if (key[1] if key[0] == 'text' else key[0]) == feature}
+
+    expected, actual = select(expected), select(actual)
+    if not expected:
+        raise ToolError('Arc command has no executed matrix rows')
+    return {'source': REASON, 'command': feature, 'rows': len(expected)}, {'rows': len(actual)}, expected, actual
 
 
 def verify_unused(fixture, modules, edges, origin):
@@ -209,7 +275,53 @@ def verify_unused(fixture, modules, edges, origin):
                 and output.get('module') == origin and output.get('count') == len(items)
                 and output.get('empty_reason') == (None if items else 'no_dependencies')
                 and output.get('summary') == summary))
+    bounds = java_import_bounds(fixture, modules, {target for start, target in edges if start == origin}, origin)
+    usages = {item['name']: item['usage'].get('direct') for item in items}
+    for target, bound in bounds.items():
+        expected.add(('java-import-lower-bound', target, bound))
+        observed = usages.get(target)
+        actual.add(('java-import-lower-bound', target, min(observed, bound) if type(observed) is int else None))
     return {'source': UNUSED_REASON}, {'module': origin, 'items': len(items)}, expected, actual
+
+
+def java_import_bounds(fixture, modules, targets, origin):
+    """Prove positive usage for unique public types reached by single-type imports."""
+    from java_structure import structure_server
+
+    if not targets:
+        return {}
+    if fixture._arc_java_sources is None:
+        files = defaultdict(list)
+        declarations = {}
+        owners = {Path(path): name for name, path in modules.items()}
+        for count, (file,) in enumerate(fixture.state.execute(
+                "SELECT path FROM file_inventory WHERE extension='.java' AND kind='file' ORDER BY path")):
+            if count >= 100000:
+                raise ToolError('Java file ownership exceeds the Arc import evidence cap')
+            path = Path(file)
+            owner = next((owners[parent] for parent in path.parents if parent in owners), None)
+            if owner is not None:
+                files[owner].append(file)
+            for entry in fixture.structure(file):
+                qualified = entry.get('qualified_name')
+                if not entry.get('top_level') or not qualified:
+                    continue
+                if len(declarations) >= 100000 and qualified not in declarations:
+                    raise ToolError('Java type ownership exceeds the Arc import evidence cap')
+                declarations[qualified] = None if qualified in declarations else (
+                    owner, entry['name'], entry.get('public_api') is True)
+        fixture._arc_java_sources = files, declarations
+    files, declarations = fixture._arc_java_sources
+    names = defaultdict(set)
+    server = structure_server(fixture.database.parent)
+    for file in files.get(origin, ()):
+        document = server.read(fixture.root / file, document=True)
+        for imported in set(document['imports']) - set(document['static_imports']):
+            if declaration := declarations.get(imported):
+                target, name, public = declaration
+                if public and target in targets:
+                    names[target].add(name)
+    return {target: len(imports) for target, imports in names.items()}
 
 
 def verify_routes(fixture, modules, edges, origin):
@@ -235,18 +347,23 @@ def verify_routes(fixture, modules, edges, origin):
             route_count += 1
             if route_count > MAX_PATHS:
                 raise Unsupported('all literal PEERDIR routes from one module exceed the evidence cap')
-    if (unreachable := next((name for name in sorted(modules)
-                             if name != origin and name not in by_target), None)) is not None:
-        by_target[unreachable] = []
+    unreachable = sorted(set(modules) - by_target.keys() - {origin})
+    if unreachable:
+        by_target[unreachable[0]] = []
     by_target[origin] = [(origin,)] if (origin, origin) in edges else []
     route_count += len(by_target[origin])
+    absent = '__audit_absent_arc_module__'
+    while absent in modules:
+        absent += '_'
+    by_target[absent] = []
 
     expected, actual = set(), set()
     for target, routes in sorted(by_target.items()):
         routes.sort(key=lambda route: (len(route), route))
-        empty_reason = ('self' if target == origin else 'unreachable') if not routes else None
+        empty_reason = None if routes else ('missing_module_to' if target == absent else
+                                           'self' if target == origin else 'unreachable')
         shortest = [route for route in routes if len(route) == len(routes[0])]
-        filtered_reason = 'self' if target == origin else 'kind_filter' if routes else 'unreachable'
+        filtered_reason = 'self' if target == origin else 'kind_filter' if routes else empty_reason
         full_cap = len(routes) + 1
         cases = [
             ('all', ('--all', '--max-paths', str(full_cap)), routes, len(routes), False, empty_reason),
@@ -256,9 +373,17 @@ def verify_routes(fixture, modules, edges, origin):
         ]
         if len(routes) > 1:
             cases.append(('limited', ('--all', '--max-paths', '1'), routes, 1, True, None))
+        if routes:
+            cases.append(('zero-paths', ('--all', '--max-paths', '0'), [], 0, True, 'truncated_max_paths'))
+        for depth in (0, 1, 2):
+            limited = [route for route in routes if len(route) <= depth]
+            depth_reason = None if limited else (empty_reason or 'unreachable')
+            cases.append((f'depth-{depth}', ('--all', '--max-depth', str(depth),
+                                            '--max-paths', str(full_cap)),
+                          limited, len(limited), False, depth_reason))
         for mode, flags, candidates, count, bounded, reason in cases:
-            result = fixture.cli('module-route', '--from', origin, '--to', target,
-                                 '--max-depth', str(len(modules)), *flags)
+            default_depth = () if '--max-depth' in flags else ('--max-depth', str(len(modules)))
+            result = fixture.cli('module-route', '--from', origin, '--to', target, *default_depth, *flags)
             actual_paths = result.get('paths')
             if not isinstance(actual_paths, list):
                 raise Unsupported('invalid literal PEERDIR route response')
@@ -270,6 +395,7 @@ def verify_routes(fixture, modules, edges, origin):
                         result.get('truncation_reason'), result.get('empty_reason')))
             expected.add((*key, 'length', count))
             actual.add((*key, 'length', len(actual_paths)))
+            ordered = mode == 'all' or mode.startswith('depth-')
             for index, route in enumerate(actual_paths):
                 current = origin
                 seen = []
@@ -281,7 +407,17 @@ def verify_routes(fixture, modules, edges, origin):
                 if current != target or route['length'] != len(seen):
                     raise Unsupported('invalid CLI literal PEERDIR path length or destination')
                 path = tuple(seen)
-                actual.add((*key, 'path', index, path if mode == 'all' else path in candidates))
+                actual.add((*key, 'path', index, path if ordered else path in candidates))
             for index, route in enumerate(candidates[:count]):
-                expected.add((*key, 'path', index, route if mode == 'all' else True))
-    return {'source': ROUTE_REASON, 'simple_paths': route_count}, {'pairs': len(by_target)}, expected, actual
+                expected.add((*key, 'path', index, route if ordered else True))
+    absent_pairs = [(absent, origin, 'missing_module_from')]
+    absent_pairs.extend((origin, target, 'unreachable') for target in unreachable[1:])
+    for start, target, reason in absent_pairs:
+        result = fixture.cli('module-route', '--from', start, '--to', target,
+                             '--max-depth', str(len(modules)))
+        expected.add(('empty-route', start, target, 0, False, None, reason, True))
+        actual.add(('empty-route', result.get('from'), result.get('to'), result.get('count'),
+                    result.get('truncated'), result.get('truncation_reason'), result.get('empty_reason'),
+                    result.get('paths') == []))
+    return ({'source': ROUTE_REASON, 'simple_paths': route_count},
+            {'pairs': len(by_target) + len(absent_pairs)}, expected, actual)

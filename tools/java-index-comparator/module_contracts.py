@@ -1,4 +1,4 @@
-"""Independent Maven/Java module graph contracts; never MCP equivalence.
+"""Independent Java module graph contracts for Maven and literal Arc edges.
 
 The inventory is complete, but effective Maven models (profiles, inherited
 reactor dependencies and unresolved properties) stay pending. No DB rows are
@@ -15,6 +15,7 @@ from common import ToolError, canonical_json, file_sha256, stable_id
 import mobile_contracts
 
 FEATURES = {'module', 'deps', 'dependents', 'module-route'}
+ARC_PRIMARY_FEATURES = {'module', 'deps', 'dependents'}
 REASON = 'independent source/state: Maven descriptors and Java ownership; production module graph/navigation; not MCP equivalence'
 MAX_BYTES = 4 * 1024 * 1024
 MAX_MODULES = 256
@@ -158,14 +159,34 @@ def plan_modules(state, root):
     except Unresolved as error:
         status, reason = 'pending', str(error)
         modules = {}
+    arc_scope = arc_primary_scope(state)
     with state:
         state.execute('INSERT OR REPLACE INTO coverage VALUES (?,?,?)',
                       ('module-route:budgets', 'pending', 'Path-count truncation and wall-clock budgets require a separate disposable Java graph contract'))
         for feature in sorted(FEATURES):
-            state.execute('INSERT OR REPLACE INTO coverage VALUES (?,?,?)', (feature, status, reason))
+            if arc_scope and feature in ARC_PRIMARY_FEATURES:
+                from arc_module_contracts import REASON as arc_reason
+                state.execute('INSERT OR REPLACE INTO coverage VALUES (?,?,?)',
+                              (feature, 'implemented', arc_reason))
+            else:
+                state.execute('INSERT OR REPLACE INTO coverage VALUES (?,?,?)', (feature, status, reason))
             subject = 'source-module-graph'
             state.execute('INSERT OR IGNORE INTO checks(id,feature,subject) VALUES (?,?,?)',
                           (stable_id({'feature': feature, 'subject': subject}), feature, subject))
+
+
+def arc_primary_scope(state):
+    """Choose Arc only when a complete inventory establishes a single build family."""
+    from arc_module_contracts import applicable
+    if not state.execute("SELECT 1 FROM metadata WHERE key='inventory_sha256'").fetchone():
+        return False
+    if state.execute("SELECT 1 FROM file_inventory WHERE kind='link-directory' LIMIT 1").fetchone():
+        return False
+    for name in sorted((BUILD_NAMES | FOREIGN_BUILD_NAMES) - {'ya.make'}):
+        if state.execute("SELECT 1 FROM file_inventory WHERE path=? OR path LIKE ? LIMIT 1",
+                         (name, '%/' + name)).fetchone():
+            return False
+    return applicable(state)
 
 
 def module_rows(output):

@@ -180,6 +180,12 @@ pub(super) enum JavaReceiver {
         path: String,
         arguments: Vec<Option<JavaReceiver>>,
     },
+    Diamond {
+        path: String,
+        position: usize,
+        line: i64,
+    },
+    UpperBound(Box<JavaReceiver>),
     Array(Option<String>),
     /// Each dimension preserves its element's generic and lexical identity.
     ArrayOf(Box<JavaReceiver>),
@@ -197,6 +203,10 @@ pub(super) enum JavaReceiver {
         declaration: usize,
     },
     Super,
+    Conditional {
+        consequence: Box<JavaReceiver>,
+        alternative: Box<JavaReceiver>,
+    },
     Invocation {
         receiver: Option<Box<JavaReceiver>>,
         name: String,
@@ -238,7 +248,7 @@ pub(super) enum JavaReceiver {
         input: usize,
         inputs: usize,
         class_literals: Vec<Option<String>>,
-        enclosing_argument: Option<(Box<JavaReceiver>, usize)>,
+        enclosing_argument: Option<(Box<JavaReceiver>, usize, bool)>,
         context: Option<Box<JavaReceiver>>,
         library_input: Option<Box<JavaReceiver>>,
     },
@@ -1183,10 +1193,14 @@ fn generic_receiver_with_ground_target(
     let arguments = arguments
         .named_children(&mut cursor)
         .map(|argument| {
+            let mut retain_bound = false;
             let argument = if argument.kind() == "wildcard" {
+                retain_bound = !ground_target
+                    && matches!(path.rsplit("::").next(), Some("Class" | "Constructor"))
+                    && argument.children(&mut argument.walk()).any(|child| child.kind() == "extends");
                 // An implicitly typed lambda uses the non-wildcard
                 // parameterization of its target functional interface.
-                if !ground_target
+                if (!ground_target && !retain_bound)
                     || !argument
                         .children(&mut argument.walk())
                         .any(|child| matches!(child.kind(), "extends" | "super"))
@@ -1200,7 +1214,7 @@ fn generic_receiver_with_ground_target(
             } else {
                 argument
             };
-            generic_receiver_at(argument, owner, source, depth + 1, preserve_parameters).or_else(
+            let receiver = generic_receiver_at(argument, owner, source, depth + 1, preserve_parameters).or_else(
                 || {
                     type_name(argument, source)
                         .filter(|path| {
@@ -1212,7 +1226,12 @@ fn generic_receiver_with_ground_target(
                         })
                         .map(JavaReceiver::Type)
                 },
-            )
+            )?;
+            Some(if retain_bound {
+                JavaReceiver::UpperBound(Box::new(receiver))
+            } else {
+                receiver
+            })
         })
         .collect();
     Some(JavaReceiver::Parameterized { path, arguments })
@@ -1770,7 +1789,7 @@ fn invocation_argument_types(
                         invocation_argument_type(body, owner, source, scopes, 0)
                             .map(FunctionalResult::Typed)
                             .or_else(|| {
-                                (body.kind() == "method_invocation").then(|| {
+                                matches!(body.kind(), "method_invocation" | "ternary_expression").then(|| {
                                     FunctionalResult::Expression(expression_receiver(
                                         body, owner, source, scopes, 0,
                                     ))
@@ -2078,7 +2097,7 @@ fn enclosing_call_argument(
     source: &str,
     scopes: &VariableScopes,
     depth: usize,
-) -> Option<(Box<JavaReceiver>, usize)> {
+) -> Option<(Box<JavaReceiver>, usize, bool)> {
     if invocation.child_by_field_name("type_arguments").is_some() {
         return None;
     }
@@ -2091,29 +2110,40 @@ fn enclosing_call_argument(
     if parent.kind() != "argument_list" {
         return None;
     }
-    let outer = parent
-        .parent()
-        .filter(|node| node.kind() == "method_invocation")?;
-    let name = outer.child_by_field_name("name")?;
+    let outer = parent.parent()?;
+    let constructor = outer.kind() == "object_creation_expression";
+    if !constructor && outer.kind() != "method_invocation" {
+        return None;
+    }
+    let name = outer.child_by_field_name(if constructor { "type" } else { "name" })?;
     let mut cursor = parent.walk();
     let values: Vec<_> = parent
         .named_children(&mut cursor)
         .filter(|node| !node.is_extra())
         .collect();
     let index = values.iter().position(|value| value.id() == argument.id())?;
-    let receiver = outer.child_by_field_name("object").map(|node| {
-        Box::new(expression_receiver(node, owner, source, scopes, depth + 1))
-    });
+    let (receiver, invocation_name) = if constructor {
+        let path = type_name(name, source)?;
+        let receiver = generic_receiver(name, owner, source)
+            .unwrap_or_else(|| JavaReceiver::Type(path.clone()));
+        (Some(Box::new(receiver)), path.rsplit("::").next()?.to_owned())
+    } else {
+        let receiver = outer.child_by_field_name("object").map(|node| {
+            Box::new(expression_receiver(node, owner, source, scopes, depth + 1))
+        });
+        (receiver, text(name, source).to_owned())
+    };
     Some((
         Box::new(JavaReceiver::Invocation {
             receiver,
-            name: text(name, source).to_owned(),
+            name: invocation_name,
             line: name.start_position().row as i64 + 1,
             position: Some(name.start_byte()),
             arguments: values.len(),
             first_argument: None,
         }),
         index,
+        constructor,
     ))
 }
 
@@ -2403,6 +2433,7 @@ fn expression_receiver(
                             if !matches!(
                                 text(method, source),
                                 "forEach"
+                                    | "forEachRemaining"
                                     | "map"
                                     | "filter"
                                     | "flatMap"
@@ -2536,6 +2567,8 @@ fn expression_receiver(
                                             | "handleAsync"
                                     ) {
                                         "future-element"
+                                    } else if operation == "forEachRemaining" {
+                                        operation
                                     } else if operation != "forEach" || stream {
                                         "stream-element"
                                     } else {
@@ -2543,7 +2576,11 @@ fn expression_receiver(
                                     }
                                     .to_owned(),
                             };
-                            if matches!(operation, "filter" | "map" | "forEach") {
+                            if matches!(
+                                operation,
+                                "filter" | "map" | "flatMap" | "forEach" | "forEachRemaining"
+                                    | "ifPresent" | "ifPresentOrElse"
+                            ) {
                                 if let Some(arguments) = invocation.child_by_field_name("arguments")
                                 {
                                     let values: Vec<_> = arguments
@@ -2730,16 +2767,58 @@ fn expression_receiver(
                 dimensions,
             )
         }
+        "class_literal" => {
+            let Some(ty) = node.named_children(&mut node.walk()).find(|child| !child.is_extra()) else {
+                return JavaReceiver::Unknown;
+            };
+            if !matches!(ty.kind(), "type_identifier" | "scoped_type_identifier" | "array_type") {
+                return JavaReceiver::Unknown;
+            }
+            JavaReceiver::Parameterized {
+                path: "java::lang::Class".to_owned(),
+                arguments: vec![generic_receiver(ty, owner, source)
+                    .or_else(|| type_name(ty, source).map(JavaReceiver::Type))],
+            }
+        }
         "object_creation_expression" | "cast_expression" => node
             .child_by_field_name("type")
             .map(|ty| {
-                generic_receiver(ty, owner, source).unwrap_or_else(|| typed(type_name(ty, source)))
+                let declared = generic_receiver(ty, owner, source)
+                    .unwrap_or_else(|| typed(type_name(ty, source)));
+                match declared {
+                    JavaReceiver::Parameterized { path, arguments }
+                        if arguments.is_empty() && node.kind() == "object_creation_expression" =>
+                    {
+                        JavaReceiver::Diamond {
+                            path,
+                            position: ty.start_byte(),
+                            line: ty.start_position().row as i64 + 1,
+                        }
+                    }
+                    _ => declared,
+                }
             })
             .unwrap_or(JavaReceiver::Unknown),
         "parenthesized_expression" => node
             .named_child(0)
             .map(|child| expression_receiver(child, owner, source, scopes, depth + 1))
             .unwrap_or(JavaReceiver::Unknown),
+        "ternary_expression" => {
+            let (Some(consequence), Some(alternative)) = (
+                node.child_by_field_name("consequence"),
+                node.child_by_field_name("alternative"),
+            ) else {
+                return JavaReceiver::Unknown;
+            };
+            JavaReceiver::Conditional {
+                consequence: Box::new(expression_receiver(
+                    consequence, owner, source, scopes, depth + 1,
+                )),
+                alternative: Box::new(expression_receiver(
+                    alternative, owner, source, scopes, depth + 1,
+                )),
+            }
+        }
         "method_invocation" => {
             let (Some(name), Some(arguments)) =
                 (node.child_by_field_name("name"), argument_count(node))
@@ -4199,7 +4278,8 @@ impl JavaSource {
                         "enum_declaration" => Some("enum"),
                         "method_declaration"
                         | "constructor_declaration"
-                        | "compact_constructor_declaration" => Some("function"),
+                        | "compact_constructor_declaration"
+                        | "annotation_type_element_declaration" => Some("function"),
                         "enum_constant" => Some("constant"),
                         "variable_declarator"
                             if declaration.parent().is_some_and(|p| {
@@ -4639,7 +4719,7 @@ impl JavaSource {
             }
             if matches!(
                 node.kind(),
-                "method_declaration" | "constructor_declaration"
+                "method_declaration" | "constructor_declaration" | "annotation_type_element_declaration"
             ) {
                 if let Some(name) = node.child_by_field_name("name") {
                     if node.child_by_field_name("type_parameters").is_some() {
@@ -4659,7 +4739,10 @@ impl JavaSource {
                     }
                     if let Some(receiver) = node
                         .child_by_field_name("type")
-                        .and_then(|ty| declared_receiver(ty, node, source, false))
+                        .and_then(|ty| {
+                            // Parameterized results keep their slots for receiver substitution.
+                            declared_receiver(ty, node, source, ty.kind() == "generic_type")
+                        })
                     {
                         result.return_receivers.insert(
                             (
@@ -4712,6 +4795,13 @@ impl JavaSource {
                         ))
                         .and_modify(|previous| *previous = None)
                         .or_insert(declared);
+                    if node.kind() == "annotation_type_element_declaration" {
+                        let key = (text(name, source).to_owned(), name.start_position().row as i64 + 1);
+                        result.invocation_signatures.entry(key.clone()).or_default()
+                            .push((Vec::new(), false));
+                        result.parameters.entry(key).and_modify(|previous| *previous = None)
+                            .or_insert(Some((0, false)));
+                    }
                 }
                 if let (Some(name), Some(parameters)) = (
                     node.child_by_field_name("name"),
@@ -4994,6 +5084,14 @@ impl JavaSource {
                             variants.push(variant);
                         }
                         let argument_types = argument_types.map(Arc::from);
+                        if creation && ty.kind() == "generic_type"
+                            && ty.named_child(ty.named_child_count().saturating_sub(1) as u32)
+                                .is_some_and(|args| args.kind() == "type_arguments" && args.named_child_count() == 0)
+                        {
+                            if let Some(types) = &argument_types {
+                                result.invocation_sites.insert(ty.start_byte(), Arc::clone(types));
+                            }
+                        }
                         let call = Some(call);
                         result
                             .invocation_types

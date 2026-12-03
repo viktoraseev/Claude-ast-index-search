@@ -8,7 +8,7 @@ under --output-dir. Children always defer PR creation to this coordinator.
 from __future__ import annotations
 
 import argparse
-from contextlib import ExitStack
+from contextlib import ExitStack, closing
 import fcntl
 import json
 from pathlib import Path
@@ -59,7 +59,7 @@ stopped cycle releases it; its durable checkpoint can then be resumed normally.
                 time.sleep(0.5)
 
 
-def proof(repository, target, head, logs):
+def proof(repository, target, head, logs, options=None):
     """Read the latest durable child result, then run the current gate afresh.
 
 Do not import audit into this long-lived process: coding-agent repairs can
@@ -91,6 +91,8 @@ change its required features while another project is being processed.
             raise ToolError('child evidence escaped its artifact directory')
     finally:
         state.close()
+    if options and not evidence_matches_target(evidence, options):
+        return None
     result = cycle.command_summary([
         sys.executable, str(Path(__file__).with_name('completion.py')),
         '--evidence', str(evidence), '--project-root', str(root),
@@ -107,6 +109,61 @@ change its required features while another project is being processed.
     return {'evidence': str(evidence), 'head': head, 'checks': result['checks']}
 
 
+def evidence_matches_target(evidence, options):
+    with closing(connect(evidence, read_only=True)) as state:
+        metadata = dict(state.execute('SELECT key,value FROM metadata'))
+    if 'mcp_idea_model' in options and metadata.get('mcp_idea_model') != options['mcp_idea_model']:
+        return False
+    if 'java_dependency_roots' in options:
+        actual = {root for root, _ in json.loads(metadata.get('java_dependency_sources', '[]'))}
+        if actual != set(options['java_dependency_roots']):
+            return False
+    return True
+
+
+def target_options(config_path, roots):
+    if config_path is None:
+        return {}
+    config = Path(config_path).expanduser().resolve()
+    with config.open('rb') as stream:
+        data = stream.read(1024 * 1024 + 1)
+    if len(data) > 1024 * 1024:
+        raise ToolError('target configuration exceeds its size limit')
+    mapping = json.loads(data)
+    if not isinstance(mapping, dict):
+        raise ToolError('target configuration must map project roots to options')
+
+    def path(value, directory):
+        if not isinstance(value, str) or not value:
+            raise ToolError('target option must name a path')
+        candidate = (config.parent / Path(value).expanduser()).resolve()
+        if not (candidate.is_dir() if directory else candidate.is_file()):
+            raise ToolError('target option path does not exist')
+        return str(candidate)
+
+    settings = {}
+    for root, options in mapping.items():
+        root = path(root, True)
+        if root not in {str(target) for target in roots} or root in settings:
+            raise ToolError('configuration must use a distinct requested project root')
+        if not isinstance(options, dict) or set(options) - {
+                'mcp_idea_model', 'java_dependency_roots', 'oracle_evidence', 'text_evidence'}:
+            raise ToolError('invalid per-target option')
+        options = dict(options)
+        if 'java_dependency_roots' in options:
+            dependencies = options['java_dependency_roots']
+            if not isinstance(dependencies, list):
+                raise ToolError('java_dependency_roots must be a list of directories')
+            options['java_dependency_roots'] = [path(item, True) for item in dependencies]
+            if len(set(options['java_dependency_roots'])) != len(dependencies):
+                raise ToolError('java_dependency_roots must be distinct')
+        for key in ('mcp_idea_model', 'oracle_evidence', 'text_evidence'):
+            if key in options:
+                options[key] = path(options[key], key == 'mcp_idea_model')
+        settings[root] = options
+    return settings
+
+
 def child_command(arguments, target):
     root, output = target
     command = [sys.executable, str(Path(__file__).with_name('cycle.py')),
@@ -117,6 +174,12 @@ def child_command(arguments, target):
         command += ['--mcp-url', arguments.mcp_url]
     if arguments.agent_timeout is not None:
         command += ['--agent-timeout', str(arguments.agent_timeout)]
+    options = getattr(arguments, 'target_options', {}).get(str(root), {})
+    for key in ('mcp_idea_model', 'oracle_evidence', 'text_evidence'):
+        if key in options:
+            command.extend(['--' + key.replace('_', '-'), options[key]])
+    for dependency in options.get('java_dependency_roots', ()):
+        command.extend(['--java-dependency-root', dependency])
     return command
 
 
@@ -156,6 +219,12 @@ def run(arguments):
     roots = [Path(root).expanduser().resolve() for root in arguments.project_root]
     if not roots or len(set(roots)) != len(roots) or any(not root.is_dir() for root in roots):
         raise ToolError('provide distinct existing project folders')
+    arguments.target_options = target_options(getattr(arguments, 'target_config', None), roots)
+
+    def current_proof(ordinal, target, head):
+        options = arguments.target_options.get(str(target[0]))
+        args = repository, target, head, output / 'logs' / str(ordinal)
+        return proof(*args, options=options) if options else proof(*args)
     outputs = ([Path(path).expanduser().resolve() for path in arguments.target_output]
                if arguments.target_output else [output / 'projects' / stable_id(str(root))[:20] for root in roots])
     if len(outputs) != len(roots) or len(set(outputs)) != len(outputs):
@@ -176,8 +245,12 @@ def run(arguments):
         state = connect(output / 'projects.sqlite')
         stack.callback(state.close)
         state.executescript(SCHEMA)
+        scopes = {root: {key: options[key] for key in ('mcp_idea_model', 'java_dependency_roots') if key in options}
+                  for root, options in arguments.target_options.items()
+                  if {'mcp_idea_model', 'java_dependency_roots'}.intersection(options)}
         identity = canonical_json({'repository': str(repository), 'branch': branch,
-                                   'targets': [[str(root), str(child)] for root, child in targets]})
+                                   'targets': [[str(root), str(child)] for root, child in targets],
+                                   **({'target_scopes': scopes} if scopes else {})})
         old = state.execute("SELECT value FROM configuration WHERE key='identity'").fetchone()
         if old and old[0] != identity:
             raise ToolError('coordinator journal belongs to another target list or branch')
@@ -194,7 +267,7 @@ def run(arguments):
                 if cycle.git(repository, 'rev-parse', 'HEAD') != head:
                     refreshed = True
                     break
-                result = proof(repository, target, head, output / 'logs' / str(ordinal))
+                result = current_proof(ordinal, target, head)
                 if result is None:
                     with state:
                         state.execute("UPDATE targets SET status='repairing',error=NULL,updated_at=? WHERE ordinal=?",
@@ -210,7 +283,7 @@ def run(arguments):
                     # An exit code is not proof of completion. Start with a
                     # fresh HEAD and recheck *all* earlier projects as well.
                     new_head = cycle.git(repository, 'rev-parse', 'HEAD')
-                    result = proof(repository, target, new_head, output / 'logs' / str(ordinal))
+                    result = current_proof(ordinal, target, new_head)
                     if result is None:
                         raise ToolError('child exited without current complete evidence')
                     refreshed = True
@@ -227,14 +300,14 @@ def run(arguments):
                     lock_directory(child, final_locks)
                 if cycle.git(repository, 'rev-parse', 'HEAD') != head or cycle.changed_files(repository):
                     raise ToolError('HEAD or worktree changed before final multi-project verification')
-                if any(proof(repository, target, head, output / 'logs' / str(i)) is None
+                if any(current_proof(i, target, head) is None
                        for i, target in enumerate(targets, 1)):
                     continue
                 cycle.logged(['cargo', 'test', '--release', '--workspace'], repository, output / 'logs', 'final-tests')
                 cycle.logged(['git', 'push', 'origin', branch], repository, output / 'logs', 'final-push')
                 if cycle.git(repository, 'rev-parse', 'HEAD') != head or cycle.changed_files(repository):
                     raise ToolError('HEAD or worktree changed during final multi-project verification')
-                if any(proof(repository, target, head, output / 'logs' / str(i)) is None
+                if any(current_proof(i, target, head) is None
                        for i, target in enumerate(targets, 1)):
                     continue
                 url = None if arguments.defer_pr else cycle.create_or_find_pr(repository, arguments.pr_repo, branch, output / 'logs')
@@ -251,6 +324,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--project-root', action='append', required=True)
     parser.add_argument('--target-output', action='append')
+    parser.add_argument('--target-config', type=Path, help='JSON map of project roots to model, dependency and archive paths')
     parser.add_argument('--output-dir', required=True)
     parser.add_argument('--mcp-url')
     parser.add_argument('--mcp-name', default='intellij-index')

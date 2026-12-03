@@ -50,6 +50,50 @@ class OracleFailureTests(unittest.TestCase):
         finally:
             reopened.close()
 
+    def test_indexing_retries_only_reusable_requests_and_preserves_diagnostics(self):
+        private = {'isError': True, 'content': [
+            {'type': 'text', 'text': 'IDE index is not ready (dumb mode) — private diagnostic'}]}
+        error = McpRemoteError('MCP tool reported an error', 'tool', private)
+        client = Mock()
+        client.call.side_effect = [error, error, {'results': []}]
+        oracle = InvocationOracle(client, self.state)
+        request = {'query': 'import'}
+        with patch('audit.time.sleep') as waiting:
+            self.assertEqual(oracle.call('ide_search_text', request), {'results': []})
+        self.assertEqual([call.args for call in waiting.call_args_list], [(1,), (2,)])
+        self.assertEqual([call.args for call in client.call.call_args_list], [('ide_search_text', request)] * 3)
+        self.assertEqual(self.state.execute('SELECT attempts FROM oracle_failures').fetchone()[0], 2)
+        self.assertEqual(self.state.execute('SELECT count(*) FROM oracle_cache').fetchone()[0], 1)
+
+        client.call.side_effect = error
+        with patch('audit.time.sleep') as waiting, self.assertRaises(McpRemoteError):
+            oracle.call('ide_search_text', {'cursor': 'snapshot-bound'})
+        waiting.assert_not_called()
+        self.assertEqual(self.state.execute('SELECT count(*) FROM oracle_cache').fetchone()[0], 1)
+
+        with patch('audit.time.sleep') as waiting, self.assertRaises(McpRemoteError):
+            oracle.call('ide_search_text', {'query': 'still indexing'})
+        self.assertEqual([call.args[0] for call in waiting.call_args_list], list(oracle.INDEX_RETRY_DELAYS))
+        attempts = self.state.execute(
+            "SELECT attempts FROM oracle_failures WHERE json_extract(request_json,'$.query')='still indexing'").fetchone()[0]
+        self.assertEqual(attempts, len(oracle.INDEX_RETRY_DELAYS) + 1)
+
+    def test_prefetch_retries_indexing_on_owner_thread_and_caches_only_success(self):
+        private = {'isError': True, 'content': [
+            {'type': 'text', 'text': 'IDE index is not ready (dumb mode)'}]}
+        error = McpRemoteError('MCP tool reported an error', 'tool', private)
+        client = Mock()
+        client.parallel_safe = True
+        client.call.side_effect = [error, error, {'classes': []}]
+        oracle = InvocationOracle(client, self.state)
+        with patch('audit.time.sleep') as waiting:
+            oracle.prefetch('ide_find_class', [{'query': 'Example'}], workers=2)
+        self.assertEqual([call.args[0] for call in waiting.call_args_list], [1, 2])
+        self.assertEqual(self.state.execute('SELECT attempts FROM oracle_failures').fetchone()[0], 2)
+        self.assertEqual(self.state.execute('SELECT count(*) FROM oracle_cache').fetchone()[0], 1)
+        self.assertEqual(oracle.call('ide_find_class', {'query': 'Example'}), {'classes': []})
+        self.assertEqual(client.call.call_count, 3)
+
     def test_parallel_failures_are_captured_on_the_owner_thread_not_as_truth(self):
         client = Mock()
         client.parallel_safe = True
