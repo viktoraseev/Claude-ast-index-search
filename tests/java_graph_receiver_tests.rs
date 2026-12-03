@@ -3613,6 +3613,27 @@ class Probe {
 }
 
 #[test]
+fn unbound_method_reference_preserves_the_instantiated_receiver_in_its_result() {
+    check_direct_callers(
+        r#"import java.util.function.Function;
+interface Maybe<T> {
+ <R> Maybe<R> flatMap(Function<? super T, Maybe<R>> fn);
+ <R> Maybe<R> map(Function<? super T, R> fn);
+}
+class Payload<T> { int action() { return 1; } }
+class Source<T> { Maybe<Payload<T>> read() { return null; } }
+class Probe {
+ Maybe<Integer> caller(Maybe<Source<String>> input) {
+  return input.flatMap(Source::read).map(value -> value.action());
+ }
+}
+"#,
+        "action",
+        &[("caller", 9)],
+    );
+}
+
+#[test]
 fn iterator_factory_overloads_keep_the_callback_element() {
     check_direct_callers(
         r#"import java.util.Collection;

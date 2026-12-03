@@ -3664,6 +3664,7 @@ impl Builder {
             return None;
         }
         let mut inferred_receiver = None;
+        let mut unbound_receiver = None;
         let mut method_bindings = JavaResultBindings {
             types: HashMap::new(),
             explicit: false,
@@ -3710,6 +3711,9 @@ impl Builder {
                 self.java_receiver_invocation_type(input_scope, &value)?
             };
             let mut projected_parameter = None;
+            if unbound && index == 0 {
+                unbound_receiver = Some((context, Self::java_receiver_from_signature(&input, 0)?));
+            }
             if !(unbound && index == 0) {
                 let argument = index - usize::from(unbound);
                 if let Some(template) = java.reference_parameter(
@@ -3764,8 +3768,12 @@ impl Builder {
                     if self.java_has_method_variable(*target, result) {
                         return None;
                     }
+                    // The callback's first argument supplies the actual
+                    // instance type of an unbound method reference.
+                    let (context, receiver) = unbound_receiver.as_ref()
+                        .map_or((source, &reference.receiver), |(context, receiver)| (*context, receiver));
                     let (owner, projected) =
-                        self.java_member_projection(source, &reference.receiver, *target, result, 0)?;
+                        self.java_member_projection(context, receiver, *target, result, 0)?;
                     let (owner, ty) = self.java_receiver_invocation_type(owner, &projected)?;
                     return Some((owner, self.java_invocation_identity(owner, &ty, 0)?));
                 }
