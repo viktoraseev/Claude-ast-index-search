@@ -578,6 +578,8 @@ class Client {
         self.assertTrue(all(b['file'] == (package / 'Item.java').as_uri() for b in bindings))
         with patch.object(server, 'source_methods', side_effect=AssertionError('unexpected compiler rerun')):
             self.assertEqual(self.fixture.javac_source_methods('Client.java', sites), bindings)
+            subset = {(bindings[1]['line'], bindings[1]['column'])}
+            self.assertEqual(self.fixture.javac_source_methods('Client.java', subset), [bindings[1]])
 
     def test_method_positions_confirm_exact_targets_and_identify_enclosing_fallback(self):
         (self.root / 'Probe.java').write_text('class Target {\n'

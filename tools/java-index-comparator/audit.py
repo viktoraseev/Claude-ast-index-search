@@ -752,24 +752,37 @@ class Fixture:
                     break
                 parts.pop()
         source_roots = sorted(selected)
-        positions = sorted(set(positions))
+        requested = set(positions)
+        positions = sorted(requested)
         # Audit and replay databases already pin the source snapshot, dependency
         # roots, adapter and JDK. Fixtures without that identity remain live.
         checkpoint = self.state.execute(
             "SELECT 1 FROM metadata WHERE key='jdk_fingerprint'").fetchone()
         if checkpoint:
+            # Javac analyzes the entire file even when asked about one site.
+            # Capture nearby sites in the same attribution, bounded by argv size.
+            kinds = ({'call', 'method_reference'} if attribution == 'source_methods'
+                     else {'constructor_call', 'constructor_reference'})
+            file_sites = {(entry['line'], entry['column']) for entry in document['entries']
+                          if entry.get('usage_kind') in kinds}
+            if requested <= file_sites and len(file_sites) <= 2048:
+                positions = sorted(file_sites)
             request_key = stable_id([attribution, str(path), positions, list(map(str, source_roots))])
             cached = self.state.execute(
                 'SELECT bindings_json FROM java_call_attribution WHERE request_key=?',
                 (request_key,)).fetchone()
             if cached is not None:
-                return json.loads(cached[0])
-        bindings = getattr(server, attribution)(path, positions, source_roots)
-        if checkpoint and bindings is not None:
-            with self.state:
-                self.state.execute('INSERT OR REPLACE INTO java_call_attribution VALUES (?,?)',
-                                   (request_key, canonical_json(bindings)))
-        return bindings if bindings is not None else []
+                bindings = json.loads(cached[0])
+            else:
+                bindings = getattr(server, attribution)(path, positions, source_roots)
+                if bindings is not None:
+                    with self.state:
+                        self.state.execute('INSERT OR REPLACE INTO java_call_attribution VALUES (?,?)',
+                                           (request_key, canonical_json(bindings)))
+        else:
+            bindings = getattr(server, attribution)(path, positions, source_roots)
+        return [binding for binding in bindings or []
+                if (binding['line'], binding['column']) in requested]
 
     def javac_this_constructor(self, file: str, line: int, column: int):
         path = self.root / relative_path(file, self.root)
