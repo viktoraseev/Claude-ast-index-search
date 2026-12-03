@@ -2140,7 +2140,9 @@ fn enclosing_call_argument(
     scopes: &VariableScopes,
     depth: usize,
 ) -> Option<(Box<JavaReceiver>, usize, bool)> {
-    if invocation.child_by_field_name("type_arguments").is_some() {
+    if invocation.kind() == "method_invocation"
+        && invocation.child_by_field_name("type_arguments").is_some()
+    {
         return None;
     }
     let mut argument = invocation;
@@ -2153,18 +2155,31 @@ fn enclosing_call_argument(
         return None;
     }
     let outer = parent.parent()?;
-    let constructor = outer.kind() == "object_creation_expression";
+    let delegation = outer.kind() == "explicit_constructor_invocation";
+    let constructor = delegation || outer.kind() == "object_creation_expression";
     if !constructor && outer.kind() != "method_invocation" {
         return None;
     }
-    let name = outer.child_by_field_name(if constructor { "type" } else { "name" })?;
+    let name = outer.child_by_field_name(match outer.kind() {
+        "explicit_constructor_invocation" => "constructor",
+        "object_creation_expression" => "type",
+        _ => "name",
+    })?;
     let mut cursor = parent.walk();
     let values: Vec<_> = parent
         .named_children(&mut cursor)
         .filter(|node| !node.is_extra())
         .collect();
     let index = values.iter().position(|value| value.id() == argument.id())?;
-    let (receiver, invocation_name) = if constructor {
+    let (receiver, invocation_name) = if delegation {
+        let spelling = text(name, source);
+        let receiver = match spelling {
+            "super" if outer.child_by_field_name("object").is_none() => JavaReceiver::Super,
+            "this" => JavaReceiver::This,
+            _ => return None,
+        };
+        (Some(Box::new(receiver)), spelling.to_owned())
+    } else if constructor {
         let path = type_name(name, source)?;
         let receiver = generic_receiver(name, owner, source)
             .unwrap_or_else(|| JavaReceiver::Type(path.clone()));
@@ -2369,7 +2384,9 @@ fn expression_receiver(
                                     input: index,
                                     inputs: bindings.len(),
                                     class_literals: class_literal_arguments(creation, source),
-                                    enclosing_argument: None,
+                                    enclosing_argument: enclosing_call_argument(
+                                        creation, owner, source, scopes, depth + 1,
+                                    ),
                                     context: None,
                                     library_input: None,
                                 };

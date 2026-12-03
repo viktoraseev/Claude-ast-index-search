@@ -6755,7 +6755,7 @@ impl Builder {
             let receiver = receiver.as_deref()?;
             let classes = self.java_receiver_classes(source, receiver, depth + 1);
             let [class] = classes.as_slice() else { return None; };
-            let targets = self.java_constructors(source, *class, Some(*arguments));
+            let mut targets = self.java_constructors(source, *class, Some(*arguments));
             if targets.is_empty() {
                 let symbol = &self.syms[*class as usize];
                 let formal = self.files[symbol.file as usize]
@@ -6765,6 +6765,10 @@ impl Builder {
                 return self.java_class_projection(
                     source, receiver, *class, *class, formal, depth + 1,
                 );
+            }
+            if matches!(receiver, JavaReceiver::This | JavaReceiver::Super) {
+                targets.retain(|&target| self.java_invocation_compatible(source, target, name, *line));
+                self.java_narrow_invocation_targets(source, name, *line, &mut targets);
             }
             targets
         } else {
@@ -6800,6 +6804,64 @@ impl Builder {
                 self.java_qualified_receiver(*target, formal, depth + 1),
             ))
         }
+    }
+
+    fn java_contextual_diamond_receiver(
+        &self,
+        class: u32,
+        scope: u32,
+        expected: &JavaReceiver,
+        depth: usize,
+    ) -> Option<JavaReceiver> {
+        let classes = self.java_receiver_classes(scope, expected, depth + 1);
+        let [ancestor] = classes.as_slice() else {
+            return None;
+        };
+        if *ancestor == class {
+            return Some(self.java_qualified_receiver(scope, expected, depth + 1));
+        }
+        let (scope, expected) = self.java_declared_receiver(scope, expected, depth + 1)?;
+        let arguments = match expected {
+            JavaReceiver::Parameterized { arguments, .. }
+            | JavaReceiver::BoundType { arguments: Some(arguments), .. } => arguments,
+            _ => return None,
+        };
+        let symbol = &self.syms[class as usize];
+        let java = self.files[symbol.file as usize].java.as_ref()?;
+        let slots = java.method_type_parameters(&symbol.name, symbol.line, symbol.java_site);
+        // Follow the same inheritance path as receiver projection while keeping
+        // the diamond's slots distinct from type parameters on its ancestors.
+        let symbolic = JavaReceiver::BoundType {
+            class,
+            arguments: Some(slots.iter().map(|name| Some(JavaReceiver::BoundVariable {
+                declaration: class, name: name.to_string(),
+            })).collect()),
+        };
+        let (_, projected) = self.java_ancestor_receiver(
+            class, &symbolic, JavaAncestor::Indexed(*ancestor), depth + 1, &mut HashSet::new(),
+        )?;
+        let JavaReceiver::BoundType { arguments: Some(projected), .. } = projected else {
+            return None;
+        };
+        if projected.len() != arguments.len() {
+            return None;
+        }
+        let mut inferred = vec![None; slots.len()];
+        for (symbolic, actual) in projected.iter().zip(arguments) {
+            let Some(JavaReceiver::BoundVariable { declaration, name }) = symbolic else {
+                return None;
+            };
+            if *declaration != class {
+                return None;
+            }
+            let index = slots.iter().position(|slot| slot == name)?;
+            let actual = self.java_qualified_receiver(scope, &actual?, depth + 1);
+            if inferred[index].as_ref().is_some_and(|earlier| earlier != &actual) {
+                return None;
+            }
+            inferred[index] = Some(actual);
+        }
+        Some(JavaReceiver::BoundType { class, arguments: Some(inferred) })
     }
 
     fn java_value_receiver_uncached(
@@ -7103,6 +7165,25 @@ impl Builder {
                         }
                     }
                 }
+                let constructor_receiver = (|| {
+                    if !constructor {
+                        return None;
+                    }
+                    let JavaReceiver::Parameterized { arguments, .. } = receiver.as_deref()? else {
+                        return None;
+                    };
+                    if !arguments.is_empty() {
+                        return None;
+                    }
+                    let classes = self.java_receiver_classes(source, receiver.as_deref()?, depth + 1);
+                    let [class] = classes.as_slice() else { return None; };
+                    let (invocation, index, outer_constructor) = enclosing_argument.as_ref()?;
+                    let (scope, expected) = self.java_enclosing_argument_type(
+                        source, invocation, *index, *outer_constructor, depth + 1,
+                    )?;
+                    self.java_contextual_diamond_receiver(*class, scope, &expected, depth + 1)
+                })();
+                let receiver = constructor_receiver.as_ref().or(receiver.as_deref());
                 let candidates = if *constructor {
                     let receiver = receiver.as_deref()?;
                     let classes = self.java_receiver_classes(source, receiver, depth + 1);

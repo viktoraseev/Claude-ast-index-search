@@ -4020,6 +4020,25 @@ class Probe {
 }
 
 #[test]
+fn diamond_callback_projects_the_parameter_of_a_super_constructor() {
+    check_direct_callers(
+        r#"import java.util.function.Function;
+class Item { String leaf() { return ""; } }
+interface Handler<T> {}
+class Wrapper<T, R> implements Handler<T> {
+ Wrapper(Function<T, R> callback) {}
+}
+class Parent { Parent(Handler<Item> handler) {} }
+class Probe extends Parent {
+ Probe() { super(new Wrapper<>(item -> item.leaf())); }
+}
+"#,
+        "leaf",
+        &[("Probe", 9)],
+    );
+}
+
+#[test]
 fn explicitly_imported_enum_constant_receivers_create_graph_edges() {
     let artifacts = Path::new(env!("CARGO_MANIFEST_DIR")).join(".artifacts/tests");
     fs::create_dir_all(&artifacts).unwrap();
