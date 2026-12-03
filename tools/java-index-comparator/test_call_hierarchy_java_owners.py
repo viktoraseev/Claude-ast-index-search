@@ -253,6 +253,22 @@ class Unrelated { MissingDependency value; }
         self.assertEqual([(line, arity) for line, _, arity in proof['constructors']], [(3, 2)])
         self.assertEqual(owners, contracts.native_callers(self.fixture, check))
 
+    def test_javac_this_binding_requires_clean_signatures_but_allows_unrelated_body_errors(self):
+        source = self.root / 'Probe.java'
+        source.write_text('class Item {\n'
+            ' Item() { this("value"); }\n'
+            ' Item(String value) {}\n'
+            ' Item(Object value) {}\n'
+            ' void unrelated() { Missing other = null; }\n'
+            '}\n')
+        site = next(entry for entry in self.fixture.structure('Probe.java')
+                    if entry.get('usage_kind') == 'constructor_call' and entry['name'] == 'this')
+        binding = self.fixture.javac_this_constructor('Probe.java', site['line'], site['column'])
+        self.assertIsNotNone(binding)
+        self.assertEqual(binding['first'][0], 3)
+        source.write_text(source.read_text().replace('Item(Object value)', 'Item(Missing value)'))
+        self.assertIsNone(self.fixture.javac_this_constructor('Probe.java', site['line'], site['column']))
+
     def test_constructor_probe_retries_with_roots_used_by_enclosing_type(self):
         dependency = self.root / 'dependency'
         api = dependency / 'api'

@@ -3,7 +3,13 @@ import com.sun.source.doctree.DocCommentTree;
 import com.sun.source.doctree.ReferenceTree;
 import com.sun.source.util.*;
 import javax.lang.model.element.*;
+import javax.lang.model.type.ArrayType;
+import javax.lang.model.type.DeclaredType;
+import javax.lang.model.type.IntersectionType;
 import javax.lang.model.type.TypeKind;
+import javax.lang.model.type.TypeMirror;
+import javax.lang.model.type.TypeVariable;
+import javax.lang.model.type.WildcardType;
 import javax.tools.*;
 import java.io.*;
 import java.nio.file.*;
@@ -547,6 +553,48 @@ public class JavaStructure {
             SourcePositions positions = trees.getSourcePositions();
             List<String> matches = new ArrayList<>();
             new TreePathScanner<Void, Void>() {
+                boolean errorsIn(long start, long end) {
+                    return start < 0 || end <= start || errors.stream().anyMatch(d ->
+                        d.getSource().toUri().equals(unit.getSourceFile().toUri())
+                        && start <= d.getPosition() && d.getPosition() < end);
+                }
+
+                boolean unresolved(TypeMirror type) {
+                    return unresolved(type, new HashSet<>());
+                }
+
+                boolean unresolved(TypeMirror type, Set<Element> variables) {
+                    if (type == null || type.getKind() == TypeKind.ERROR) return true;
+                    if (type instanceof DeclaredType declared)
+                        return unresolved(declared.getEnclosingType(), variables)
+                            || declared.getTypeArguments().stream().anyMatch(arg -> unresolved(arg, variables));
+                    if (type instanceof ArrayType array) return unresolved(array.getComponentType(), variables);
+                    if (type instanceof WildcardType wildcard)
+                        return wildcard.getExtendsBound() != null && unresolved(wildcard.getExtendsBound(), variables)
+                            || wildcard.getSuperBound() != null && unresolved(wildcard.getSuperBound(), variables);
+                    if (type instanceof TypeVariable variable && variables.add(variable.asElement()))
+                        return unresolved(variable.getUpperBound(), variables);
+                    if (type instanceof IntersectionType intersection)
+                        return intersection.getBounds().stream().anyMatch(bound -> unresolved(bound, variables));
+                    return false;
+                }
+
+                boolean constructorSignaturesResolved(TreePath ownerPath, ClassTree owner, long ownerStart) {
+                    long headerEnd = Long.MAX_VALUE;
+                    for (Tree member : owner.getMembers()) {
+                        long start = positions.getStartPosition(unit, member);
+                        if (start <= ownerStart) continue;
+                        headerEnd = Math.min(headerEnd, start);
+                        if (!(member instanceof MethodTree declaration) || declaration.getReturnType() != null) continue;
+                        if (declaration.getBody() == null
+                            || errorsIn(start, positions.getStartPosition(unit, declaration.getBody()))
+                            || !(trees.getElement(new TreePath(ownerPath, declaration)) instanceof ExecutableElement method)
+                            || method.getParameters().stream().anyMatch(parameter -> unresolved(parameter.asType())))
+                            return false;
+                    }
+                    return headerEnd != Long.MAX_VALUE && !errorsIn(ownerStart, headerEnd);
+                }
+
                 @Override public Void visitMethodInvocation(MethodInvocationTree call, Void unused) {
                     if (!(call.getMethodSelect() instanceof IdentifierTree select)
                         || !select.getName().contentEquals("this")) return super.visitMethodInvocation(call, unused);
@@ -557,21 +605,21 @@ public class JavaStructure {
                         var target = element == null ? null : trees.getPath(element);
                         if (target != null && target.getCompilationUnit() == unit
                             && target.getLeaf() instanceof MethodTree constructor
-                            && constructor.getReturnType() == null) {
+                            && constructor.getReturnType() == null
+                            && target.getParentPath().getLeaf() instanceof ClassTree owner) {
                             long start = positions.getStartPosition(unit, constructor);
                             long end = positions.getEndPosition(unit, constructor);
-                            Tree owner = target.getParentPath().getLeaf();
                             long ownerStart = positions.getStartPosition(unit, owner);
                             long ownerEnd = positions.getEndPosition(unit, owner);
-                            boolean ownerError = errors.stream().anyMatch(d ->
-                                d.getSource().toUri().equals(unit.getSourceFile().toUri())
-                                && d.getPosition() >= ownerStart && d.getPosition() < ownerEnd);
-                            boolean unknownArgument = call.getArguments().stream().anyMatch(argument -> {
-                                var type = trees.getTypeMirror(new TreePath(getCurrentPath(), argument));
-                                return type == null || type.getKind() == javax.lang.model.type.TypeKind.ERROR;
-                            });
+                            TreePath caller = getCurrentPath();
+                            while (caller != null && !(caller.getLeaf() instanceof MethodTree))
+                                caller = caller.getParentPath();
+                            boolean unknownArgument = call.getArguments().stream().anyMatch(argument ->
+                                unresolved(trees.getTypeMirror(new TreePath(getCurrentPath(), argument))));
                             if (start >= 0 && end > start && ownerStart >= 0 && ownerEnd > end
-                                && !ownerError && !unknownArgument) {
+                                && caller != null && caller.getParentPath().getLeaf() == owner
+                                && !errorsIn(positions.getStartPosition(unit, caller.getLeaf()), positions.getEndPosition(unit, call))
+                                && !unknownArgument && constructorSignaturesResolved(target.getParentPath(), owner, ownerStart)) {
                                 var locations = unit.getLineMap();
                                 matches.add("{\"start\":" + start + ",\"end\":" + end
                                     + ",\"first\":[" + locations.getLineNumber(start) + ","
