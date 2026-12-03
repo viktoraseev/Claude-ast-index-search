@@ -2081,7 +2081,11 @@ impl Builder {
             return Some(false);
         }
         if input.contains('<') || parameter.contains('<') {
-            if input.contains('<') && Self::java_primitive(parameter) {
+            if input.contains('<')
+                && (Self::java_primitive(parameter)
+                    || self.java_lang_type_at(parameter_owner, parameter, parameter_position)
+                        .as_deref().is_some_and(Self::java_lang_self_comparable))
+            {
                 return Some(false);
             }
             let split = |ty: &str| ty.split('<').next().unwrap_or(ty).to_owned();
@@ -2125,6 +2129,24 @@ impl Builder {
             let inputs = self.java_invocation_classes(input_owner, &input_raw, input_position);
             let parameters =
                 self.java_invocation_classes(parameter_owner, &parameter_raw, parameter_position);
+            if inputs.len() == 1 && parameters.is_empty() {
+                if let Some(ancestor) = self.java_invocation_identity_at(
+                    parameter_owner, &parameter_raw, 0, parameter_position,
+                ).filter(|path| matches!(path.as_str(),
+                    "java::util::List" | "java::util::Set" | "java::util::Collection" | "java::lang::Iterable"))
+                {
+                    if let Some((owner, projection)) = Self::java_receiver_from_signature(input, 0)
+                        .and_then(|receiver| self.java_ancestor_receiver(input_owner, &receiver,
+                            JavaAncestor::External(&ancestor), 0, &mut HashSet::new()))
+                    {
+                        let (owner, projected) = self.java_receiver_invocation_type(owner, &projection)?;
+                        return self.java_invocation_conversion_at(
+                            (owner, &projected, None), (parameter_owner, parameter, parameter_position),
+                            loose, depth + 1,
+                        );
+                    }
+                }
+            }
             if parameters.len() == 1
                 && self
                     .java_lang_type_at(input_owner, &input_raw, input_position)
@@ -8196,6 +8218,17 @@ impl Builder {
 
     /// Carry class arguments along proven parent identities, never by ordinal
     /// position in a subclass's unrelated parameter list.
+    fn java_jdk_collection_preserves_element(path: &str, parent: &str) -> bool {
+        matches!(
+            (path, parent),
+            ("java::util::List" | "java::util::Set", "java::util::Collection")
+                | (
+                    "java::util::List" | "java::util::Set" | "java::util::Collection",
+                    "java::lang::Iterable"
+                )
+        )
+    }
+
     fn java_ancestor_receiver(
         &self,
         source: u32,
@@ -8227,15 +8260,7 @@ impl Builder {
             ) = (ancestor, &value)
             {
                 let path = self.java_invocation_identity(context, path, 0)?;
-                let carries_element = matches!(
-                    (path.as_str(), parent),
-                    ("java::util::List" | "java::util::Set", "java::util::Collection")
-                        | (
-                            "java::util::List" | "java::util::Set" | "java::util::Collection",
-                            "java::lang::Iterable"
-                        )
-                );
-                if carries_element && arguments.len() == 1 {
+                if Self::java_jdk_collection_preserves_element(&path, parent) && arguments.len() == 1 {
                     return Some((
                         context,
                         JavaReceiver::Parameterized {
@@ -8274,7 +8299,9 @@ impl Builder {
                 [] => match ancestor {
                     JavaAncestor::External(path)
                         if self.java_invocation_identity_at(class, &site.path, 0, Some(site.position))
-                            .as_deref() == Some(path) =>
+                            .is_some_and(|parent| {
+                                parent == path || Self::java_jdk_collection_preserves_element(&parent, path)
+                            }) =>
                     {
                         JavaAncestor::External(path)
                     }

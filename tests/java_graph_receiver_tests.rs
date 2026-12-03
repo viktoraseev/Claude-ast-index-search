@@ -3534,6 +3534,29 @@ class Probe {
 }
 
 #[test]
+fn generic_callers_follow_collection_types_through_indexed_and_platform_ancestors() {
+    check_direct_callers(
+        r#"import java.util.Collection;
+import java.util.List;
+interface Source<T> extends List<T> {}
+interface Items<T> extends Source<T> {}
+interface Sequence<T> extends Iterable<T> {}
+class Hit { void action() {} }
+class Probe {
+ Items<Hit> values() { return null; }
+ <T> Sequence<T> select(Collection<T> values) { return null; }
+ Sequence<Long> select(Long value) { return null; }
+ void caller() {
+  select(values()).forEach(value -> value.action());
+ }
+}
+"#,
+        "action",
+        &[("caller", 11)],
+    );
+}
+
+#[test]
 fn iterator_factory_overloads_keep_the_callback_element() {
     check_direct_callers(
         r#"import java.util.Collection;
