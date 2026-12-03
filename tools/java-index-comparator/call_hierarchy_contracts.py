@@ -206,9 +206,13 @@ def accessor_response(fixture, check, anchor, page, probes=None):
                        direction='callers', depth=1, scope='project_files', includeGenerated=True)
         try:
             response = fixture.client.call('ide_call_hierarchy', request)
-        except McpRemoteError:
+        except McpRemoteError as error:
             # InvocationOracle durably captures the remote failure. An error
             # is not a negative result; only a successful exact anchor binds.
+            if probes is not None and error.kind == 'tool' and isinstance(error.response, dict) \
+                    and error.response.get('content') == [
+                        {'type': 'text', 'text': 'No method/function found at position'}]:
+                probes[position] = None, None
             continue
         fixture.oracle_store.page(check['id'], page, 'ide_call_hierarchy', request, response)
         page += 1

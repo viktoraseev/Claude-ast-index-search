@@ -7,7 +7,7 @@ from unittest.mock import Mock, patch
 
 from audit import Fixture, SCHEMA, run_command
 import call_hierarchy_contracts as contracts
-from common import adapter_digest, connect
+from common import McpRemoteError, adapter_digest, connect
 
 
 class GraphBuildDeadlineTests(unittest.TestCase):
@@ -217,15 +217,24 @@ class CallHierarchyContractsTests(unittest.TestCase):
     def test_same_named_accessors_share_exact_alias_probes(self):
         (self.root / 'Leaf.java').write_text('record Leaf(int leaf) {}\n')
         (self.root / 'Other.java').write_text('record Other(int leaf) {}\n')
-        (self.root / 'Use.java').write_text('class Use { int read(Leaf a, Other b) { return a.leaf() + b.leaf(); } }\n')
+        (self.root / 'Use.java').write_text(
+            'class Use { int read(Leaf a, Other b, Missing c) { return c.leaf() + a.leaf() + b.leaf(); } }\n')
         self.fixture.text_cli('rebuild', '--force')
         self.plan()
         anchors = self.state.execute("SELECT * FROM call_hierarchy_anchors WHERE kind='accessor' ORDER BY path").fetchall()
         self.state.execute("DELETE FROM call_hierarchy_usage_anchors WHERE path<>'Use.java'")
         sites = self.state.execute("SELECT * FROM call_hierarchy_usage_anchors WHERE name='leaf' AND path='Use.java' ORDER BY column").fetchall()
         selections = {site['column']: dict(file=anchor['path'], line=anchor['line'], column=anchor['column'])
-                      for site, anchor in zip(sites, anchors, strict=True)}
-        self.oracle.call.side_effect = lambda _, request: {'element': selections[request['column']], 'calls': []}
+                      for site, anchor in zip(sites[1:], anchors, strict=True)}
+
+        def hierarchy(_, request):
+            position = request['column']
+            if position == sites[0]['column']:
+                raise McpRemoteError('position has no callable', 'tool', {'isError': True, 'content': [
+                    {'type': 'text', 'text': 'No method/function found at position'}]})
+            return {'element': selections[position], 'calls': []}
+
+        self.oracle.call.side_effect = hierarchy
         check = self.state.execute('SELECT * FROM checks WHERE feature=? AND subject=?', (contracts.FEATURE, 'leaf')).fetchone()
         probes = {}
         page = 0
@@ -234,7 +243,7 @@ class CallHierarchyContractsTests(unittest.TestCase):
             self.assertEqual(response['element']['file'], anchor['path'])
         response, page = contracts.accessor_response(self.fixture, check, anchors[0], page, probes)
         self.assertEqual(response['element']['file'], anchors[0]['path'])
-        self.assertEqual(self.oracle.call.call_count, 2)
+        self.assertEqual(self.oracle.call.call_count, 3)
         self.assertEqual(page, 2)
 
     def test_accessor_method_reference_in_field_initializer_supplements_a_successful_hierarchy(self):
