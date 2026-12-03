@@ -775,7 +775,11 @@ class Fixture:
                 bindings = json.loads(cached[0])
             else:
                 bindings = getattr(server, attribution)(path, positions, source_roots)
-                if bindings is not None:
+                if bindings is None and len(positions) > len(requested):
+                    # Sampling the full file is an optimization. If it exceeds
+                    # javac's bound, still attempt the exact requested sites.
+                    bindings = getattr(server, attribution)(path, sorted(requested), source_roots)
+                elif bindings is not None:
                     with self.state:
                         self.state.execute('INSERT OR REPLACE INTO java_call_attribution VALUES (?,?)',
                                            (request_key, canonical_json(bindings)))

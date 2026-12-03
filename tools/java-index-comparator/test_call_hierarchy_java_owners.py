@@ -580,6 +580,12 @@ class Client {
             self.assertEqual(self.fixture.javac_source_methods('Client.java', sites), bindings)
             subset = {(bindings[1]['line'], bindings[1]['column'])}
             self.assertEqual(self.fixture.javac_source_methods('Client.java', subset), [bindings[1]])
+        with self.state:
+            self.state.execute('DELETE FROM java_call_attribution')
+        with patch.object(server, 'source_methods', side_effect=[None, [bindings[1]]]) as attribute:
+            self.assertEqual(self.fixture.javac_source_methods('Client.java', subset), [bindings[1]])
+            self.assertEqual([len(call.args[1]) for call in attribute.call_args_list], [4, 1])
+        self.assertEqual(self.state.execute('SELECT count(*) FROM java_call_attribution').fetchone()[0], 0)
 
     def test_javac_outer_fields_require_resolved_intervening_hierarchy(self):
         source = self.root / 'Probe.java'
