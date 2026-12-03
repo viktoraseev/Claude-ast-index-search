@@ -672,7 +672,45 @@ public class JavaStructure {
 
                 boolean unresolved(TreePath path) {
                     var type = trees.getTypeMirror(path);
-                    return type == null || type.getKind() == TypeKind.ERROR;
+                    return type == null || type.getKind() == TypeKind.ERROR || uncertainOuterField(path);
+                }
+
+                boolean uncertainOuterField(TreePath path) {
+                    if (!(path.getLeaf() instanceof IdentifierTree)
+                        || !(trees.getElement(path) instanceof VariableElement field)
+                        || field.getKind() != ElementKind.FIELD) return false;
+                    List<TypeElement> intervening = new ArrayList<>();
+                    for (TreePath scope = path.getParentPath(); scope != null; scope = scope.getParentPath()) {
+                        if (!(scope.getLeaf() instanceof ClassTree)
+                            || !(trees.getElement(scope) instanceof TypeElement type)) continue;
+                        if (type.equals(field.getEnclosingElement())) {
+                            // An unresolved supertype of a nested class can
+                            // supply an inherited field that shadows this one.
+                            return intervening.stream().anyMatch(typeBetween -> !completeHierarchy(typeBetween));
+                        }
+                        intervening.add(type);
+                    }
+                    return false;
+                }
+
+                boolean completeHierarchy(TypeElement type) {
+                    Deque<TypeElement> pending = new ArrayDeque<>();
+                    Set<TypeElement> visited = new HashSet<>();
+                    pending.add(type);
+                    while (!pending.isEmpty()) {
+                        var current = pending.remove();
+                        if (!visited.add(current)) continue;
+                        if (visited.size() > 1024) return false;
+                        List<TypeMirror> parents = new ArrayList<>(current.getInterfaces());
+                        parents.add(current.getSuperclass());
+                        for (var parent : parents) {
+                            if (parent.getKind() == TypeKind.NONE) continue;
+                            if (parent.getKind() == TypeKind.ERROR
+                                || !(task.getTypes().asElement(parent) instanceof TypeElement declaration)) return false;
+                            pending.add(declaration);
+                        }
+                    }
+                    return true;
                 }
 
                 void record(Tree call, long caret, List<TreePath> operands) {

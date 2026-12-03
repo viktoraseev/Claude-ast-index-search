@@ -581,6 +581,28 @@ class Client {
             subset = {(bindings[1]['line'], bindings[1]['column'])}
             self.assertEqual(self.fixture.javac_source_methods('Client.java', subset), [bindings[1]])
 
+    def test_javac_outer_fields_require_resolved_intervening_hierarchy(self):
+        source = self.root / 'Probe.java'
+        source.write_text('''class Service {
+    int action() { return 1; }
+}
+class Outer {
+    Service service;
+    class Nested extends MissingParent {
+        int implicit() { return service.action(); }
+        int explicit() { return Outer.this.service.action(); }
+    }
+}
+''')
+        sites = {(e['line'], e['column']) for e in self.fixture.structure('Probe.java')
+                 if e.get('name') == 'action' and e.get('usage_kind') == 'call'}
+        self.assertEqual(len(sites), 2)
+        bindings = self.fixture.javac_source_methods('Probe.java', sites)
+        self.assertEqual([binding['line'] for binding in bindings], [8])
+        (self.root / 'MissingParent.java').write_text('class MissingParent {}')
+        bindings = self.fixture.javac_source_methods('Probe.java', sites)
+        self.assertEqual([binding['line'] for binding in bindings], [7, 8])
+
     def test_method_positions_confirm_exact_targets_and_identify_enclosing_fallback(self):
         (self.root / 'Probe.java').write_text('class Target {\n'
             ' int leaf() { return 1; } int different() { return 0; }\n'
