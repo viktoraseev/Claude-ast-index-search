@@ -301,6 +301,7 @@ def constructor_source_correction(state, check, current):
             return None
         proof_kinds = {
             call_hierarchy_contracts.TYPE_REFERENCE_SOURCE: {'constructor_call', 'constructor_reference'},
+            call_hierarchy_contracts.SOURCE_CONSTRUCTION: {'compiler_constructor'},
             call_hierarchy_contracts.DELEGATION_SOURCE: {'this_delegation'},
             call_hierarchy_contracts.SUPER_SOURCE: {'super_constructor'},
             call_hierarchy_contracts.ENUM_SOURCE: {'enum_constant'},
@@ -326,7 +327,10 @@ def constructor_source_correction(state, check, current):
             if proof['syntax'] not in syntax:
                 return None
             bindings.append({'item': list(owner), **proof})
-        return {'source': 'exact-mcp-position+jdk-construction', 'bindings': bindings}
+        proof_source = ('mcp-declaring-type+javac-construction'
+                        if call_hierarchy_contracts.SOURCE_CONSTRUCTION in sources
+                        else 'exact-mcp-position+jdk-construction')
+        return {'source': proof_source, 'bindings': bindings}
     except (KeyError, IndexError, TypeError, ValueError, sqlite3.Error):
         return None
 

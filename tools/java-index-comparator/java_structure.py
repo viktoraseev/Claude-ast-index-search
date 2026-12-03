@@ -99,8 +99,14 @@ class JavaStructure:
         return value if isinstance(value, dict) else None
 
     def source_methods(self, path: Path, positions, source_roots):
+        return self._source_calls('--source-methods', path, positions, source_roots)
+
+    def source_constructors(self, path: Path, positions, source_roots):
+        return self._source_calls('--source-constructors', path, positions, source_roots)
+
+    def _source_calls(self, mode, path: Path, positions, source_roots):
         anchors = ','.join(f'{line}:{column}' for line, column in sorted(set(positions)))
-        command = ['java', '-cp', str(self.classes), 'JavaStructure', '--source-methods',
+        command = ['java', '-cp', str(self.classes), 'JavaStructure', mode,
                    str(path), anchors, os.pathsep.join(map(str, source_roots))]
         try:
             result = subprocess.run(command, capture_output=True, text=True, timeout=30)

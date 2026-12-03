@@ -375,6 +375,43 @@ class Probe {
         self.assertEqual(json.loads(result['expected_json'])['items'],
                          [['Probe.java', 6, 'make'], ['Probe.java', 7, 'factory']])
 
+    def test_javac_recovers_a_creation_omitted_from_mcp_incoming_searches(self):
+        (self.root / 'Probe.java').write_text('class Item {\n'
+            ' Item(int value) {}\n'
+            ' Item(String value) {}\n'
+            '}\n'
+            'class Use {\n'
+            ' Item make() { return new Item(1); }\n'
+            '}\n')
+        self.fixture.text_cli('rebuild', '--force')
+        self.plan()
+
+        def response(tool, request):
+            if tool == 'ide_find_definition':
+                return {'file': 'Probe.java', 'line': 1, 'symbolName': 'Item'}
+            if tool == 'ide_call_hierarchy':
+                return {'element': {'file': 'Probe.java', 'line': request['line']}, 'calls': []}
+            self.assertEqual(tool, 'ide_find_references')
+            return {'resolvedSymbol': {'kind': 'class' if request['line'] == 1 else 'constructor',
+                                      'name': 'Item', 'file': 'Probe.java', 'line': request['line']},
+                    'usages': [], 'totalIsExact': True}
+
+        self.oracle.call.side_effect = response
+        with patch.object(contracts, 'compiler_constructor_owners', return_value=0):
+            baseline = self.check_name('Item')
+        self.assertEqual(baseline['verdict'], 'fail')
+        result = self.check_name('Item')
+        self.assertEqual(result['verdict'], 'pass', (result['error'], result['diff_json']))
+        expected = json.loads(result['expected_json'])
+        self.assertIn(contracts.SOURCE_CONSTRUCTION, expected['source'])
+        correction = constructor_source_correction(self.state, baseline, result)
+        self.assertEqual(correction['source'], 'mcp-declaring-type+javac-construction')
+        self.assertEqual(expected['items'], [['Probe.java', 6, 'make']])
+        proof, = self.state.execute(
+            'SELECT proof_json FROM call_hierarchy_constructor_proofs WHERE check_id=?', (result['id'],)
+        ).fetchone()
+        self.assertEqual(json.loads(proof)['constructors'][0][0], 2)
+
     def test_constructor_arity_rejects_a_false_incoming_owner_and_keeps_varargs(self):
         (self.root / 'Probe.java').write_text('class Item {\n'
             ' Item(int first, int... rest) {}\n'

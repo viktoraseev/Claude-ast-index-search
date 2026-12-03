@@ -711,6 +711,12 @@ class Fixture:
         return {Path(path).resolve() for path, _ in json.loads(row[0])} if row else set()
 
     def javac_source_methods(self, file: str, positions):
+        return self._javac_source_calls(file, positions, 'source_methods')
+
+    def javac_source_constructors(self, file: str, positions):
+        return self._javac_source_calls(file, positions, 'source_constructors')
+
+    def _javac_source_calls(self, file: str, positions, attribution):
         path = self.root / relative_path(file, self.root)
         server = structure_server(self.database.parent)
         document = server.read(path, document=True)
@@ -742,7 +748,7 @@ class Fixture:
                     selected.update(matches)
                     break
                 parts.pop()
-        return server.source_methods(path, positions, sorted(selected))
+        return getattr(server, attribution)(path, positions, sorted(selected))
 
     def javac_this_constructor(self, file: str, line: int, column: int):
         path = self.root / relative_path(file, self.root)

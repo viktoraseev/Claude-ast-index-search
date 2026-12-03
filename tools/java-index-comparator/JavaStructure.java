@@ -496,8 +496,9 @@ public class JavaStructure {
     }
 
     public static void main(String[] args) throws Exception {
-        if (args.length == 4 && args[0].equals("--source-methods")) {
-            System.out.println(sourceMethods(Path.of(args[1]), Set.of(args[2].split(",")), args[3]));
+        if (args.length == 4 && (args[0].equals("--source-methods") || args[0].equals("--source-constructors"))) {
+            System.out.println(sourceCalls(Path.of(args[1]), Set.of(args[2].split(",")), args[3],
+                args[0].equals("--source-constructors")));
             return;
         }
         if (args.length == 6 && args[0].equals("--this-constructor")) {
@@ -592,7 +593,7 @@ public class JavaStructure {
     }
 
     /** Attribute requested Java call sites in one compilation of the caller. */
-    static String sourceMethods(Path file, Set<String> sites, String sourcePath) throws IOException {
+    static String sourceCalls(Path file, Set<String> sites, String sourcePath, boolean constructors) throws IOException {
         final int maxErrors = 20000;
         var compiler = ToolProvider.getSystemJavaCompiler();
         var diagnostics = new DiagnosticCollector<JavaFileObject>();
@@ -634,13 +635,13 @@ public class JavaStructure {
                         || erroneousSpan(unit, positions.getStartPosition(unit, call), positions.getEndPosition(unit, call))
                         || operands.stream().anyMatch(this::unresolved)) return;
                     if (!(trees.getElement(getCurrentPath()) instanceof ExecutableElement method)
-                        || method.getKind() != ElementKind.METHOD
+                        || method.getKind() != (constructors ? ElementKind.CONSTRUCTOR : ElementKind.METHOD)
                         || !(method.getEnclosingElement() instanceof TypeElement owner)
                         || owner.asType().getKind() == TypeKind.ERROR
                         || method.getReturnType().getKind() == TypeKind.ERROR
                         || method.getParameters().stream().anyMatch(p -> p.asType().getKind() == TypeKind.ERROR)) return;
                     var target = trees.getPath(method);
-                    if (target == null && owner.getKind() == ElementKind.RECORD
+                    if (!constructors && target == null && owner.getKind() == ElementKind.RECORD
                         && trees.getPath(owner) instanceof TreePath record
                         && record.getLeaf() instanceof ClassTree declaration) {
                         for (var component : owner.getRecordComponents()) {
@@ -654,6 +655,8 @@ public class JavaStructure {
                             }
                         }
                     }
+                    if (constructors && (target == null || !(target.getLeaf() instanceof MethodTree declaration)
+                        || declaration.getBody() == null)) return;
                     if (target == null) {
                         var module = task.getElements().getModuleOf(owner);
                         if (module != null && !module.isUnnamed()) {
@@ -684,7 +687,7 @@ public class JavaStructure {
                         return;
                     }
                     matches.add("{\"line\":" + line + ",\"column\":" + column
-                        + ",\"name\":" + quote(method.getSimpleName().toString())
+                        + ",\"name\":" + quote((constructors ? owner.getSimpleName() : method.getSimpleName()).toString())
                         + ",\"file\":" + quote(targetSource.toUri().toString())
                         + ",\"first\":[" + input.getLineMap().getLineNumber(start) + ","
                         + sourceColumn(content, start) + "],\"last\":["
@@ -693,6 +696,7 @@ public class JavaStructure {
                 }
 
                 @Override public Void visitMethodInvocation(MethodInvocationTree call, Void unused) {
+                    if (constructors) return super.visitMethodInvocation(call, unused);
                     Tree select = call.getMethodSelect();
                     long caret = positions.getStartPosition(unit, select);
                     List<TreePath> operands = new ArrayList<>();
@@ -706,10 +710,25 @@ public class JavaStructure {
                 }
 
                 @Override public Void visitMemberReference(MemberReferenceTree call, Void unused) {
-                    if (call.getMode() == MemberReferenceTree.ReferenceMode.INVOKE)
+                    if (!constructors && call.getMode() == MemberReferenceTree.ReferenceMode.INVOKE)
                         record(call, positions.getEndPosition(unit, call) - call.getName().length(),
                             List.of(new TreePath(getCurrentPath(), call.getQualifierExpression())));
                     return super.visitMemberReference(call, unused);
+                }
+
+                @Override public Void visitNewClass(NewClassTree call, Void unused) {
+                    if (constructors && call.getClassBody() == null) {
+                        Tree type = call.getIdentifier();
+                        while (type instanceof ParameterizedTypeTree parameterized) type = parameterized.getType();
+                        long caret = type instanceof MemberSelectTree member
+                            ? positions.getEndPosition(unit, type) - member.getIdentifier().length()
+                            : positions.getStartPosition(unit, type);
+                        List<TreePath> operands = new ArrayList<>();
+                        for (var argument : call.getArguments()) operands.add(new TreePath(getCurrentPath(), argument));
+                        operands.add(new TreePath(getCurrentPath(), call.getIdentifier()));
+                        record(call, caret, operands);
+                    }
+                    return super.visitNewClass(call, unused);
                 }
             }.scan(unit, null);
             return "[" + String.join(",", matches) + "]";

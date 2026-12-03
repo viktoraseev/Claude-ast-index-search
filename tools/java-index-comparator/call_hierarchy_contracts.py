@@ -26,6 +26,7 @@ CALLABLE_KINDS = {'method', 'constructor', 'accessor'}
 MAX_CALLERS = 100000
 TYPE_REFERENCE_SOURCE = ('construction syntax matched against exact MCP type references for classes '
                          'and records with explicit canonical constructors')
+SOURCE_CONSTRUCTION = 'javac-selected explicit constructor inside an MCP-confirmed declaring type'
 DELEGATION_SOURCE = 'explicit this(...) syntax bound to a distinct source overload by positional MCP definition'
 SUPER_SOURCE = 'super constructor syntax bound by positional MCP definition of the extends type'
 ENUM_SOURCE = 'enum constant creation syntax confirmed by exact MCP constant definitions'
@@ -1052,6 +1053,78 @@ def constructor_type_reference_owners(fixture, check, known, types=None):
     return len(known) - before
 
 
+def compiler_constructor_owners(fixture, check, known, types):
+    """Recover omitted creations using independently selected source constructors."""
+    attribute = getattr(fixture, 'javac_source_constructors', None)
+    if not types or not attribute:
+        return 0
+    scoped = {(path, line, column) for path, line, column in fixture.state.execute(
+        "SELECT path,line,column FROM call_hierarchy_source_scopes WHERE check_id=? AND status='confirmed'",
+        (check['id'],))}
+    targets = {}
+    for location, (declaring_type, constructors) in types.items():
+        for constructor in constructors:
+            path = location[0]
+            if (path, constructor['line'], constructor['column']) in scoped and type(constructor.get('arity')) is int:
+                targets.setdefault(path, []).append((location, declaring_type, constructor))
+    if not targets:
+        return 0
+    before = len(known)
+    name = check['subject']
+    scanned = 0
+    candidate_paths = fixture.state.execute(
+        'SELECT DISTINCT path FROM call_hierarchy_usage_anchors WHERE name=? ORDER BY path', (name,))
+    for (path,) in candidate_paths:
+        entries = fixture.structure(path)
+        sites = {}
+        for entry in entries:
+            if (entry.get('usage_kind') != 'constructor_call' or entry['name'] != name
+                    or entry.get('implicit') or type(entry.get('arguments')) is not int):
+                continue
+            if not any(accepts_source_arity(constructor, entry)
+                       for group in targets.values() for _, _, constructor in group):
+                continue
+            try:
+                owner = invocation_owner(path, entry['line'], entries)
+            except UnsupportedHierarchy:
+                continue
+            if owner not in known:
+                sites[entry['line'], entry['column']] = (owner, entry['arguments'])
+        scanned += len(sites)
+        if scanned > MAX_CALLERS:
+            raise UnsupportedHierarchy('compiler constructor sites exceed bounded contract')
+        if not sites:
+            continue
+        for binding in attribute(path, sites):
+            position = binding['line'], binding['column']
+            if position not in sites or binding['name'] != name or 'file' not in binding:
+                continue
+            uri = urlparse(binding['file'])
+            if uri.scheme != 'file' or uri.netloc:
+                continue
+            declaration = Path(unquote(uri.path)).resolve()
+            if not declaration.is_relative_to(fixture.root):
+                continue
+            target = declaration.relative_to(fixture.root).as_posix()
+            first, last = tuple(binding['first']), tuple(binding['last'])
+            owner, arity = sites[position]
+            matches = [(location, declaring_type, constructor)
+                       for location, declaring_type, constructor in targets.get(target, ())
+                       if first <= (constructor['line'], constructor['column']) <= last
+                       and accepts_source_arity(constructor, {'arguments': arity})]
+            if len(matches) != 1 or owner in known:
+                continue
+            location, declaring_type, constructor = matches[0]
+            record_constructor_proof(
+                fixture, check, owner, target=[*location, declaring_type['type_kind']],
+                syntax='compiler_constructor', position=[path, *position],
+                arguments=arity, constructors=[constructor])
+            known.add(owner)
+            if len(known) > MAX_CALLERS:
+                raise UnsupportedHierarchy('MCP caller union exceeds bounded contract')
+    return len(known) - before
+
+
 def super_type_outside_lexical_scope(path, call, types, document):
     """Exclude types that an unqualified extends cannot bring into scope."""
     if call.get('parent_simple') is not True:
@@ -1264,6 +1337,7 @@ def exercise(fixture, check):
     queries = caller_query_count(fixture.state, check['id'])
     constructor_types = constructor_declaring_types(fixture, check['subject'], 'CLASS')
     type_reference_owners = constructor_type_reference_owners(fixture, check, expected, constructor_types)
+    compiler_owners = compiler_constructor_owners(fixture, check, expected, constructor_types)
     super_owners, unresolved_super = constructor_super_owners(fixture, check, expected, constructor_types)
     enum_owners, unresolved_enum = enum_constructor_owners(fixture, check, expected)
     if not declarations:
@@ -1316,5 +1390,7 @@ def exercise(fixture, check):
         source += '; ' + SUPER_SOURCE
     if enum_owners:
         source += '; ' + ENUM_SOURCE
+    if compiler_owners:
+        source += '; ' + SOURCE_CONSTRUCTION
     return {'source': source, 'queries': queries, 'declarations': declarations, 'items': sorted(expected)}, \
            {'items': sorted(actual)}, expected, actual
