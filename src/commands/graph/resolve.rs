@@ -31,8 +31,9 @@ use crate::db::{self, SymbolEdgeRow};
 /// and a cap keeps a malformed cyclic `inheritance` table from looping.
 const MAX_ANCESTOR_DEPTH: usize = 8;
 
-// A fluent call consumes depth in both declaration and value resolution.
-const JAVA_RECEIVER_RESOLUTION_DEPTH: usize = 64;
+// Resolving each fluent step consumes depth in both declaration and value
+// resolution. Leave room for the syntax walk and its initial receiver binding.
+const JAVA_RECEIVER_RESOLUTION_DEPTH: usize = 112;
 
 type JavaValueCache = HashMap<(u32, JavaReceiver, usize), Option<(u32, JavaReceiver)>>;
 type JavaInvocationSites = HashSet<(u32, i64, Option<usize>, String)>;

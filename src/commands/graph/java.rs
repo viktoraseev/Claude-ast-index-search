@@ -11,6 +11,8 @@ use crate::parsers::treesitter::{parse_tree, walk_tree_preorder, WalkControl};
 
 static LANGUAGE: LazyLock<Language> = LazyLock::new(|| tree_sitter_java::LANGUAGE.into());
 
+const JAVA_EXPRESSION_RECEIVER_DEPTH: usize = 48;
+
 #[derive(Clone, Copy)]
 pub(super) enum TypeAccess {
     Public,
@@ -2196,7 +2198,7 @@ fn expression_receiver(
 ) -> JavaReceiver {
     // Fluent call receivers can contain many ordinary invocation nodes.
     // Bound the expression walk without losing common builder chains.
-    if depth >= 32 || node.has_error() {
+    if depth >= JAVA_EXPRESSION_RECEIVER_DEPTH || node.has_error() {
         return JavaReceiver::Unknown;
     }
     let typed = |name: Option<String>| {
