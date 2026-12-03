@@ -2658,7 +2658,7 @@ impl Builder {
         match argument {
             InvocationArgument::Type(ty) => Some((source, ty.clone())),
             InvocationArgument::Field(field @ JavaReceiver::Field { receiver, name }) => {
-                if let Some(projected) = self.java_receiver_invocation_type_with_arrays(source, field, true) {
+                if let Some(projected) = self.java_receiver_invocation_type(source, field) {
                     return Some(projected);
                 }
                 let targets = self.java_field_targets(source, receiver, name, 0);
@@ -2674,7 +2674,7 @@ impl Builder {
             }
             InvocationArgument::Field(_) => None,
             InvocationArgument::Value(receiver) => {
-                self.java_receiver_invocation_type_with_arrays(source, receiver, true)
+                self.java_receiver_invocation_type(source, receiver)
             }
             InvocationArgument::Lambda { .. }
             | InvocationArgument::MethodReference(_)
@@ -3441,7 +3441,12 @@ impl Builder {
                 callbacks.push((callback, result.as_ref(), Some(*arity)));
                 continue;
             }
-            let (context, ty) = self.java_invocation_argument(source, input)?;
+            let (context, ty) = if matches!(formal, JavaReceiver::ArrayOf(_)) {
+                let (owner, component) = self.java_array_invocation_component(source, input)?;
+                (owner, format!("{component}[]"))
+            } else {
+                self.java_invocation_argument(source, input)?
+            };
             let ty = if matches!(formal, JavaReceiver::Parameter(_)) {
                 Self::java_boxed_type(&ty).unwrap_or(&ty)
             } else {
@@ -4074,8 +4079,13 @@ impl Builder {
                             && self.java_has_method_variable(target, template)
                     })
                     .and_then(|template| {
-                        let (input_owner, ty) =
-                            self.java_invocation_argument(source, input.as_ref()?)?;
+                        let input = input.as_ref()?;
+                        let (input_owner, ty) = if matches!(template, JavaReceiver::ArrayOf(_)) {
+                            let (owner, component) = self.java_array_invocation_component(source, input)?;
+                            (owner, format!("{component}[]"))
+                        } else {
+                            self.java_invocation_argument(source, input)?
+                        };
                         if let JavaReceiver::Parameterized { path, .. } = template {
                             if self.java_invocation_conversion_at(
                                 (input_owner, &ty, None),
