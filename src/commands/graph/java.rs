@@ -321,6 +321,7 @@ pub(super) struct ConstructorSite {
 struct VariableBinding {
     position: usize,
     field: bool,
+    static_field: bool,
     declared: Option<String>,
     inferred: Option<JavaReceiver>,
     invocation_type: Option<InvocationArgument>,
@@ -367,6 +368,7 @@ fn variable_scopes(
                     .push(VariableBinding {
                         position: name.start_byte(),
                         field: false,
+                        static_field: false,
                         invocation_type: declared.clone().map(InvocationArgument::Type),
                         declared,
                         inferred: None,
@@ -394,6 +396,7 @@ fn variable_scopes(
                         .push(VariableBinding {
                             position: name.start_byte(),
                             field: false,
+                            static_field: false,
                             invocation_type: declared_variable_argument(ty, declaration, source),
                             declared: (text(ty, source) != "var")
                                 .then(|| type_name(ty, source))
@@ -429,6 +432,7 @@ fn variable_scopes(
                         .push(VariableBinding {
                             position: name.start_byte(),
                             field: false,
+                            static_field: false,
                             invocation_type: declared_variable_argument(ty, declaration, source),
                             declared: type_name(ty, source),
                             inferred: declared_receiver(ty, declaration, source, false),
@@ -451,6 +455,7 @@ fn variable_scopes(
                         .push(VariableBinding {
                             position,
                             field: false,
+                            static_field: false,
                             invocation_type: declared_variable_argument(ty, declaration, source),
                             declared: type_name(ty, source),
                             inferred: generic_receiver(ty, declaration, source),
@@ -474,6 +479,7 @@ fn variable_scopes(
                             .push(VariableBinding {
                                 position: name.start_byte(),
                                 field: false,
+                                static_field: false,
                                 invocation_type: declared_variable_argument(
                                     *ty,
                                     declaration,
@@ -502,6 +508,7 @@ fn variable_scopes(
                     .push(VariableBinding {
                         position: name.start_byte(),
                         field: false,
+                        static_field: false,
                         invocation_type: declaration
                             .child_by_field_name("type")
                             .and_then(|ty| declared_variable_argument(ty, declaration, source)),
@@ -533,6 +540,7 @@ fn variable_scopes(
                             .push(VariableBinding {
                                 position: name.start_byte(),
                                 field: true,
+                                static_field: false,
                                 invocation_type: component.child_by_field_name("type").and_then(
                                     |ty| declared_variable_argument(ty, component, source),
                                 ),
@@ -606,6 +614,8 @@ fn variable_scopes(
                 .push(VariableBinding {
                     position: name.start_byte(),
                     field,
+                    static_field: declaration.kind() == "constant_declaration"
+                        || is_static(declaration, source),
                     invocation_type: declared_variable_argument(declared_type, variable, source),
                     declared,
                     inferred: declared_receiver(declared_type, variable, source, false),
@@ -706,6 +716,42 @@ fn blocks_enclosing_fields(node: Node<'_>, source: &str) -> bool {
     blocked
 }
 
+#[derive(Clone, Copy)]
+enum EnclosingFields {
+    All,
+    StaticOnly,
+    Hidden,
+}
+
+impl EnclosingFields {
+    fn allows(self, binding: &VariableBinding) -> bool {
+        !binding.field
+            || match self {
+                Self::All => true,
+                Self::StaticOnly => binding.static_field,
+                Self::Hidden => false,
+            }
+    }
+
+    fn outside(self, scope: Node<'_>, source: &str, fields_only: bool) -> Self {
+        if !blocks_enclosing_fields(scope, source) {
+            return self;
+        }
+        if !fields_only
+            && !matches!(self, Self::Hidden)
+            && scope.parent().is_some_and(|class| {
+                class.kind() == "class_declaration"
+                    && class.child_by_field_name("superclass").is_none()
+                    && class.child_by_field_name("interfaces").is_none()
+                    && is_static(class, source)
+            })
+        {
+            return Self::StaticOnly;
+        }
+        Self::Hidden
+    }
+}
+
 fn variable_binding<'a>(
     call: Node<'_>,
     name: &str,
@@ -714,14 +760,14 @@ fn variable_binding<'a>(
     source: &str,
 ) -> Option<&'a VariableBinding> {
     let mut ancestor = Some(call);
-    let mut fields_blocked = false;
+    let mut enclosing_fields = EnclosingFields::All;
     while let Some(node) = ancestor {
         if let Some(bindings) = scopes.get(&node.id()).and_then(|scope| scope.get(name)) {
             if let Some(binding) = bindings
                 .iter()
                 .filter(|binding| {
                     (!fields_only || binding.field)
-                        && (!fields_blocked || !binding.field)
+                        && enclosing_fields.allows(binding)
                         && (binding.field || binding.position < call.start_byte())
                 })
                 .max_by_key(|binding| binding.position)
@@ -729,9 +775,7 @@ fn variable_binding<'a>(
                 return Some(binding);
             }
         }
-        if blocks_enclosing_fields(node, source) {
-            fields_blocked = true;
-        }
+        enclosing_fields = enclosing_fields.outside(node, source, fields_only);
         ancestor = node.parent();
     }
     None
@@ -862,7 +906,7 @@ fn expression_receiver_site(
         _ => return None,
     };
     let mut ancestor = Some(call);
-    let mut fields_blocked = false;
+    let mut enclosing_fields = EnclosingFields::All;
     while let Some(node) = ancestor {
         // An untyped lambda binding must not borrow an outer variable's site.
         if !fields_only && node.kind() == "lambda_expression" {
@@ -882,7 +926,7 @@ fn expression_receiver_site(
                 .iter()
                 .filter(|binding| {
                     (!fields_only || binding.field)
-                        && (!fields_blocked || !binding.field)
+                        && enclosing_fields.allows(binding)
                         && (binding.field || binding.position < call.start_byte())
                 })
                 .max_by_key(|binding| binding.position)
@@ -890,9 +934,7 @@ fn expression_receiver_site(
                 return binding.site.clone();
             }
         }
-        if blocks_enclosing_fields(node, source) {
-            fields_blocked = true;
-        }
+        enclosing_fields = enclosing_fields.outside(node, source, fields_only);
         ancestor = node.parent();
     }
     None
@@ -1669,7 +1711,7 @@ fn variable_invocation_type(
     source: &str,
 ) -> Option<Option<InvocationArgument>> {
     let mut ancestor = Some(call);
-    let mut fields_blocked = false;
+    let mut enclosing_fields = EnclosingFields::All;
     while let Some(node) = ancestor {
         if !fields_only && node.kind() == "lambda_expression" {
             if let Some(parameters) = node.child_by_field_name("parameters") {
@@ -1698,7 +1740,7 @@ fn variable_invocation_type(
                 .iter()
                 .filter(|binding| {
                     (!fields_only || binding.field)
-                        && (!fields_blocked || !binding.field)
+                        && enclosing_fields.allows(binding)
                         && (binding.field || binding.position < call.start_byte())
                 })
                 .max_by_key(|binding| binding.position)
@@ -1706,9 +1748,7 @@ fn variable_invocation_type(
                 return Some(binding.invocation_type.clone());
             }
         }
-        if blocks_enclosing_fields(node, source) {
-            fields_blocked = true;
-        }
+        enclosing_fields = enclosing_fields.outside(node, source, fields_only);
         ancestor = node.parent();
     }
     None

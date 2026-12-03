@@ -4062,6 +4062,27 @@ class Probe {
 }
 
 #[test]
+fn static_nested_classes_can_use_enclosing_static_field_receivers() {
+    check_direct_callers(
+        r#"record Item(int leaf) {}
+class Outer {
+ static Item shared;
+ Item instance;
+ static class Nested {
+  int read() { return shared.leaf(); }
+  int invalid() { return instance.leaf(); }
+ }
+ static class Inherited implements Unindexed {
+  int uncertain() { return shared.leaf(); }
+ }
+}
+"#,
+        "leaf",
+        &[("read", 6)],
+    );
+}
+
+#[test]
 fn map_collector_static_factory_references_keep_the_returned_record_type() {
     check_direct_callers(
         r#"import java.util.*;
