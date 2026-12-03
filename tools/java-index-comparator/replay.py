@@ -147,9 +147,21 @@ class ArchiveOracle:
         return self.live.call(tool, arguments)
 
 
-def problem_batch(source, limit: int):
+def problem_batch(source, limit: int, case_ids: tuple[str, ...] = ()):
     """Stream the bounded failure batch and every recorded contract error."""
     scope, parameters = check_scope_filter(source)
+    if case_ids:
+        selected = []
+        for case_id in case_ids:
+            row = source.execute(
+                f"SELECT * FROM checks WHERE id=? AND verdict IN ('fail','unsupported','error') AND {scope}",
+                (case_id, *parameters),
+            ).fetchone()
+            if row is None:
+                raise ToolError(f"case is absent or not a recorded problem: {case_id}")
+            selected.append(row)
+        yield from selected
+        return
     yield from source.execute(
         f"SELECT * FROM checks WHERE verdict='fail' AND {scope} ORDER BY rowid LIMIT ?", (*parameters, limit))
     yield from source.execute(
@@ -518,7 +530,8 @@ def preserve_expected_truth(state, check, source=None):
 
 def replay(evidence: Path, root: Path, binary: Path, output: Path, limit: int = 100, *,
            mcp_url: str | None = None, oracle_evidence: Path | None = None,
-           java_dependency_roots: tuple[Path, ...] = ()) -> dict:
+           java_dependency_roots: tuple[Path, ...] = (), case_ids: tuple[str, ...] = ()) -> dict:
+    case_ids = tuple(sorted(set(case_ids)))
     root, binary, output = root.resolve(), binary.resolve(), output.resolve()
     if output == root or root in output.parents:
         raise ToolError("replay artifacts must be outside the target project")
@@ -555,7 +568,8 @@ def replay(evidence: Path, root: Path, binary: Path, output: Path, limit: int = 
         epoch = stable_id({"evidence": str(evidence.resolve()), "snapshot": snapshot, "inventory": inventory_hash, "binary": binary_hash, "limit": limit,
                            "fixture": contract, "mcp_url": mcp_url, "jdk": jdk,
                            "java_dependency_sources": dependency_snapshots,
-                           "oracle_evidence": str(oracle_evidence.resolve()) if oracle_evidence else None})[:20]
+                           "oracle_evidence": str(oracle_evidence.resolve()) if oracle_evidence else None,
+                           **({"case_ids": case_ids} if case_ids else {})})[:20]
         directory = output / epoch
         directory.mkdir(parents=True, exist_ok=True)
         lock = (directory / 'replay.lock').open('a')
@@ -623,7 +637,7 @@ def replay(evidence: Path, root: Path, binary: Path, output: Path, limit: int = 
             # The streamed cursor must use a separate connection so refreshing a
             # case can create and drop temporary request indexes on source.
             batch_source = connect(evidence, read_only=True)
-            for processed, check in enumerate(problem_batch(batch_source, limit), 1):
+            for processed, check in enumerate(problem_batch(batch_source, limit, case_ids), 1):
                 if processed % 128 == 0:
                     verify_adapter_snapshot(state, contract, adapter_digest())
                 if state.execute("SELECT 1 FROM replay_finished WHERE check_id=?", (check["id"],)).fetchone():
@@ -765,6 +779,8 @@ def main(argv=None):
     parser.add_argument("--ast-index", default="target/release/ast-index", type=Path)
     parser.add_argument("--output-dir", required=True, type=Path)
     parser.add_argument("--limit", type=int, default=100)
+    parser.add_argument("--case-id", action="append", default=[],
+                        help="Replay only this exact recorded problem ID. Repeat to select more cases.")
     parser.add_argument("--oracle-evidence", type=Path, help="Supplemental captured operations from the identical target snapshot")
     parser.add_argument("--java-dependency-root", type=Path, action='append', default=[],
                         help="Attach an explicit Java source directory to the replay graph")
@@ -778,7 +794,7 @@ def main(argv=None):
         mcp_url = discover_mcp_url(args.mcp_name) if args.mcp_name else args.mcp_url
         result = replay(args.evidence, args.project_root, args.ast_index, args.output_dir, args.limit,
                         mcp_url=mcp_url, oracle_evidence=args.oracle_evidence,
-                        java_dependency_roots=tuple(args.java_dependency_root))
+                        java_dependency_roots=tuple(args.java_dependency_root), case_ids=tuple(args.case_id))
         print(canonical_json(result))
         return 0 if result["verified"] else 1
     except (ToolError, OSError) as error:

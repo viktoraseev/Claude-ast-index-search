@@ -165,6 +165,12 @@ class ReplayTests(unittest.TestCase):
                 self.source.execute("INSERT INTO checks(id,feature,subject,status,verdict) VALUES (?,'symbol',?,'complete',?)",
                                     (subject, subject, verdict))
         self.assertEqual([row["id"] for row in problem_batch(self.source, 1)], ["case", "unknown", "broken"])
+        self.assertEqual(
+            [row["id"] for row in problem_batch(self.source, 1, ("second", "unknown"))],
+            ["second", "unknown"],
+        )
+        with self.assertRaisesRegex(ToolError, "not a recorded problem"):
+            list(problem_batch(self.source, 1, ("second", "missing")))
 
     def test_call_hierarchy_replay_replans_source_anchors_without_new_checks(self):
         from common import stable_id
