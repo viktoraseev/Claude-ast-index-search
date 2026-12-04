@@ -4457,6 +4457,22 @@ class Outer {
 }
 
 #[test]
+fn objects_require_non_null_keeps_the_argument_receiver_type() {
+    check_direct_callers(
+        r#"import java.util.Objects;
+record Item(int leaf) {}
+class Probe {
+ int plain(Item item) { return Objects.requireNonNull(item).leaf(); }
+ int message(Item item) { return Objects.requireNonNull(item, "missing").leaf(); }
+ int supplier(Item item) { return Objects.requireNonNull(item, () -> "missing").leaf(); }
+}
+"#,
+        "leaf",
+        &[("plain", 4), ("message", 5), ("supplier", 6)],
+    );
+}
+
+#[test]
 fn primitive_stream_mappers_keep_the_reference_element_type() {
     check_direct_callers(
         r#"import java.util.List;

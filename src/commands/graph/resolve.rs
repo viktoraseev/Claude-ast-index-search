@@ -7730,6 +7730,14 @@ impl Builder {
                 arguments,
                 first_argument,
             } => {
+                if name == "requireNonNull"
+                    && matches!(*arguments, 1 | 2)
+                    && receiver.as_deref().is_some_and(|receiver| {
+                        self.java_is_factory(source, receiver, "java::util::Objects")
+                    })
+                {
+                    return self.java_value_receiver(source, first_argument.as_deref()?, depth + 1);
+                }
                 let bound = receiver
                     .as_deref()
                     .and_then(|receiver| self.java_declared_receiver(source, receiver, depth + 1));
