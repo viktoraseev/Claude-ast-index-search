@@ -549,6 +549,29 @@ class Probe {
 }
 
 #[test]
+fn identity_flatmap_preserves_the_element_across_equivalent_collection_parents() {
+    check_direct_callers(
+        r#"import java.util.Collection;
+import java.util.List;
+import java.util.function.Function;
+interface Values<T> extends Collection<T> {
+ <R> Items<R> flatMap(Function<? super T, ? extends Collection<R>> mapper);
+ <R> Items<R> map(Function<? super T, R> mapper);
+}
+interface Items<T> extends Values<T>, List<T> {}
+record Item(int value) { int leaf() { return value; } }
+class Probe {
+ Items<Integer> entry(Values<Items<Item>> groups) {
+  return groups.flatMap(group -> group).map(item -> item.leaf());
+ }
+}
+"#,
+        "leaf",
+        &[("entry", 11)],
+    );
+}
+
+#[test]
 fn incompatible_local_overload_keeps_the_inherited_initializer() {
     check_direct_callers(
         r#"record Item(int leaf) {}

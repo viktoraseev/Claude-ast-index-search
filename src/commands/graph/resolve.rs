@@ -8605,6 +8605,9 @@ impl Builder {
                 .iter()
                 .flatten()
                 .all(Self::java_projection_is_bound),
+            JavaReceiver::Parameterized { path, arguments } if path.starts_with("java::") => {
+                arguments.iter().flatten().all(Self::java_projection_is_bound)
+            }
             JavaReceiver::ArrayOf(element) => Self::java_projection_is_bound(element),
             _ => false,
         }
