@@ -4457,6 +4457,28 @@ class Outer {
 }
 
 #[test]
+fn nested_callback_input_infers_its_generic_argument_from_a_sibling() {
+    check_direct_callers(
+        r#"import java.util.Optional;
+import java.util.function.Function;
+record Item(int leaf) {}
+class Box<T> {}
+class Probe {
+ static <T> void update(Box<T> box, Function<Optional<T>, Integer> action) {}
+ void read(Box<Item> box) {
+  update(box, current -> current.map(item -> item.leaf()).orElse(0));
+ }
+ void wrong(Box<String> box) {
+  update(box, current -> current.map(item -> item.leaf()).orElse(0));
+ }
+}
+"#,
+        "leaf",
+        &[("read", 7)],
+    );
+}
+
+#[test]
 fn map_collector_static_factory_references_keep_the_returned_record_type() {
     check_direct_callers(
         r#"import java.util.*;

@@ -2850,7 +2850,7 @@ impl Builder {
         call_line: i64,
         call_name: &str,
         callback: usize,
-        parameter: &str,
+        template: &JavaReceiver,
         receiver: Option<&JavaReceiver>,
     ) -> Option<(u32, JavaReceiver)> {
         let owner = &self.syms[source as usize];
@@ -2865,7 +2865,7 @@ impl Builder {
             }
             let result = self.java_inferred_result_slots(
                 source, target, call_line, call_name,
-                &JavaReceiver::Parameter(parameter.to_owned()), None, receiver,
+                template, None, receiver,
             );
             JAVA_ACTIVE_CALLBACKS.with(|active| active.borrow_mut().remove(&site));
             if let Some(value) = result {
@@ -2887,11 +2887,17 @@ impl Builder {
             if variables.len() != witnesses.len() {
                 return None;
             }
-            let slot = variables.iter().position(|name| name == parameter)?;
-            let identity = self.java_invocation_identity(source, &witnesses[slot], 0)?;
-            return self.java_result_bound_accepts(target, parameter, (source, &identity))
-                .then(|| Self::java_receiver_from_signature(&identity, 0).map(|value| (source, value)))
-                .flatten();
+            let mut bindings = HashMap::new();
+            for (parameter, witness) in variables.iter().zip(witnesses) {
+                if Self::java_type_variable_matches(template, &|name| name == parameter) {
+                    let identity = self.java_invocation_identity(source, witness, 0)?;
+                    if !self.java_result_bound_accepts(target, parameter, (source, &identity)) {
+                        return None;
+                    }
+                    bindings.insert(parameter.clone(), (source, identity));
+                }
+            }
+            return self.java_bound_callback_input(target, template, &bindings);
         }
         let mut bindings = JavaResultBindings {
             types: HashMap::new(),
@@ -2902,7 +2908,9 @@ impl Builder {
                 continue;
             }
             let formal = java.reference_parameter(&symbol.name, symbol.line, symbol.java_site, index)?;
-            if !Self::java_type_variable_matches(formal, &|name| name == parameter) {
+            if !Self::java_type_variable_matches(formal, &|name| {
+                Self::java_type_variable_matches(template, &|slot| slot == name)
+            }) {
                 continue;
             }
             let actual = actual.as_ref()?;
@@ -2931,8 +2939,24 @@ impl Builder {
             let identity = self.java_invocation_identity(owner, ty, 0)?;
             self.java_match_result_slot(target, formal, (owner, &identity), &mut bindings, false, 0)?;
         }
-        let (owner, spelling) = bindings.types.remove(parameter)?;
-        Some((owner, Self::java_receiver_from_signature(&spelling, 0)?))
+        self.java_bound_callback_input(target, template, &bindings.types)
+    }
+
+    fn java_bound_callback_input(
+        &self,
+        target: u32,
+        template: &JavaReceiver,
+        bindings: &HashMap<String, (u32, String)>,
+    ) -> Option<(u32, JavaReceiver)> {
+        if let JavaReceiver::Parameter(parameter) = template {
+            let (scope, spelling) = bindings.get(parameter)?;
+            return Some((*scope, Self::java_receiver_from_signature(spelling, 0)?));
+        }
+        if Self::java_type_variable_matches(template, &|slot| !bindings.contains_key(slot)) {
+            return None;
+        }
+        let value = self.java_substitute_result_slots(target, template, bindings, 0)?;
+        Some((target, value))
     }
 
     /// Bind invariant slots recursively. Unknown/raw inputs and conflicting
@@ -7453,6 +7477,16 @@ impl Builder {
                 }
                 let symbol = &self.syms[*target as usize];
                 let callback_parameter = *parameter;
+                if matches!(result.1, JavaReceiver::Parameterized { .. })
+                    && self.java_has_method_variable(*target, &result.1)
+                {
+                    if let Some(value) = self.java_callback_sibling_input(
+                        source, *target, *line, name, callback_parameter, &result.1,
+                        receiver,
+                    ) {
+                        return Some(value);
+                    }
+                }
                 if let JavaReceiver::Parameter(parameter) = &result.1 {
                     let java = self.files[symbol.file as usize].java.as_ref()?;
                     let method_parameter = java
@@ -7533,7 +7567,7 @@ impl Builder {
                     if inferred.is_none() {
                         if method_parameter {
                             if let Some(value) = self.java_callback_sibling_input(
-                                source, *target, *line, name, callback_parameter, parameter,
+                                source, *target, *line, name, callback_parameter, &result.1,
                                 receiver.as_deref(),
                             ) {
                                 return Some(value);
