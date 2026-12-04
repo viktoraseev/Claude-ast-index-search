@@ -5426,6 +5426,10 @@ impl Builder {
         self.walk_hierarchy_matching(*class, source, name, include_source, |target| {
             let symbol = &self.syms[target as usize];
             symbol.kind == "function"
+                && !self.files[symbol.file as usize]
+                    .java
+                    .as_ref()
+                    .is_some_and(|java| java.anonymous_class_method(symbol.java_site))
                 && arguments.is_none_or(|count| {
                     self.files[symbol.file as usize]
                         .java

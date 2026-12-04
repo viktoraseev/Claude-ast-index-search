@@ -507,6 +507,31 @@ class Probe {
 }
 
 #[test]
+fn iterator_wildcard_from_unqualified_method_preserves_element_type() {
+    check_direct_callers(
+        r#"interface Cursor<T> extends java.util.Iterator<T> {
+ default Cursor<List<T>> batches() {
+  return new Cursor<List<T>>() {
+   public List<T> next() { return null; }
+   public boolean hasNext() { return false; }
+  };
+ }
+}
+class List<T> {}
+interface Probe {
+ interface Row { String json(); }
+ interface Stats extends Probe {
+  Cursor<? extends Row> rows();
+  default String entry() { return rows().next().json(); }
+ }
+}
+"#,
+        "json",
+        &[("entry", 14)],
+    );
+}
+
+#[test]
 fn incompatible_local_overload_keeps_the_inherited_initializer() {
     check_direct_callers(
         r#"record Item(int leaf) {}
