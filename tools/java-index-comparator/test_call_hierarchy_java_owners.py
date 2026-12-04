@@ -689,6 +689,26 @@ class Client {
             self.assertEqual(attribute.call_args.kwargs,
                              {'lombok': str(jar), 'processor_sources': [owner]})
 
+    def test_lombok_fallback_explicitly_compiles_referenced_same_package_source(self):
+        package = self.root / 'model'
+        package.mkdir()
+        owner = package / 'Entry.java'
+        owner.write_text('package model; import lombok.With; public record Entry(@With int n) {}')
+        (package / 'Unused.java').write_text('package model; import lombok.With; record Unused(@With int n) {}')
+        source = package / 'Probe.java'
+        source.write_text('package model; class Probe { void read(Entry entry) { entry.withN(1); } }')
+        jar = self.root / 'lombok.jar'
+        jar.write_bytes(b'processor identity for mocked compiler')
+        self.fixture.lombok = lombok_snapshot(jar)
+        sites = {(e['line'], e['column']) for e in self.fixture.structure('model/Probe.java')
+                 if e.get('usage_kind') == 'call'}
+        binding = dict(zip(('line', 'column'), next(iter(sites))))
+        server = structure_server(self.fixture.database.parent)
+        with patch.object(server, 'source_methods', side_effect=[[], [], [binding]]) as attribute:
+            self.assertEqual(self.fixture.javac_source_methods('model/Probe.java', sites), [binding])
+            self.assertEqual(attribute.call_args.kwargs,
+                             {'lombok': str(jar), 'processor_sources': [owner]})
+
     def test_javac_classpath_resolves_binary_return_type_and_pins_cache(self):
         dependency = self.root / 'BinaryType.java'
         dependency.write_text('package deps; public class BinaryType {}')

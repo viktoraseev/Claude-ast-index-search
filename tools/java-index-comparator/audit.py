@@ -844,11 +844,19 @@ class Fixture:
             if missing:
                 # Lombok visits explicitly compiled units. A source loaded on
                 # demand by javac can expose declarations but omit generated members.
-                for imported in sorted(imported_sources - {path}):
-                    with imported.open('rb') as stream:
+                referenced_sources = imported_sources.copy()
+                if not package.parts or path.parent.parts[-len(package.parts):] == package.parts:
+                    names = {entry['name'] for entry in document['entries']
+                             if entry.get('usage_kind') in {'value', 'constructor_call', 'constructor_reference'}
+                             and re.fullmatch(r'[A-Za-z_$][\w$]*', entry['name'])}
+                    referenced_sources.update(candidate for candidate in path.parent.iterdir()
+                                              if candidate.suffix == '.java'
+                                              and candidate.stem in names and candidate.is_file())
+                for referenced in sorted(referenced_sources - {path}):
+                    with referenced.open('rb') as stream:
                         header = stream.read(65536)
                     if re.search(rb'\bimport\s+lombok\.|@lombok\.', header):
-                        processor_sources.append(imported)
+                        processor_sources.append(referenced)
                         if len(processor_sources) > 16:
                             processor_sources.clear()
                             break
