@@ -4457,6 +4457,47 @@ class Outer {
 }
 
 #[test]
+fn generic_iterable_subtype_selects_only_the_iterable_overload() {
+    let artifacts = Path::new(env!("CARGO_MANIFEST_DIR")).join(".artifacts/tests");
+    fs::create_dir_all(&artifacts).unwrap();
+    let project = tempfile::tempdir_in(&artifacts).unwrap();
+    let cache = tempfile::tempdir_in(&artifacts).unwrap();
+    fs::create_dir(project.path().join(".git")).unwrap();
+    fs::write(
+        project.path().join("Probe.java"),
+        r#"import java.util.Iterator;
+import java.util.stream.Stream;
+interface BaseRows<T> {}
+interface Rows<T> extends BaseRows<T>, Iterable<T> {}
+class Builder<T> {
+ int build(Iterable<T> rows) { return 1; }
+ int build(Iterator<T> rows) { return 2; }
+ int build(Stream<T> rows) { return 3; }
+}
+class Probe {
+ int insert(Builder<String> b, Rows<String> rows) { return b.build(rows); }
+}
+"#,
+    )
+    .unwrap();
+    run(project.path(), cache.path(), &["rebuild", "--force"]);
+    run(project.path(), cache.path(), &["graph", "build"]);
+    let output = run(
+        project.path(),
+        cache.path(),
+        &[
+            "query",
+            "SELECT target.line AS callee FROM symbol_edges e \
+             JOIN symbols source ON source.id=e.source_id \
+             JOIN symbols target ON target.id=e.target_id \
+             WHERE source.name='insert' AND target.name='build' ORDER BY callee",
+        ],
+    );
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["rows"], serde_json::json!([{"callee": 6}]));
+}
+
+#[test]
 fn generic_builder_chains_keep_void_as_a_reference_type_argument() {
     check_direct_callers(
         r#"import java.util.function.Supplier;

@@ -1919,6 +1919,7 @@ impl Builder {
             "Double",
             "Void",
             "Cloneable",
+            "Iterable",
             "Class",
             "Comparable",
         ];
@@ -2130,6 +2131,19 @@ impl Builder {
             let inputs = self.java_invocation_classes(input_owner, &input_raw, input_position);
             let parameters =
                 self.java_invocation_classes(parameter_owner, &parameter_raw, parameter_position);
+            // Iterable has no superinterfaces. A fully known input hierarchy
+            // ending at Iterable or Object cannot also widen to Iterator or Stream.
+            if let [input_class] = inputs.as_slice() {
+                if parameters.is_empty()
+                    && self.java_invocation_identity_at(
+                        parameter_owner, &parameter_raw, 0, parameter_position,
+                    ).is_some_and(|path| matches!(path.as_str(),
+                        "java::util::Iterator" | "java::util::stream::Stream"))
+                    && self.java_hierarchy_is_known_with_root(*input_class, Some("java::lang::Iterable"))
+                {
+                    return Some(false);
+                }
+            }
             if inputs.len() == 1 && parameters.is_empty() {
                 if let Some(ancestor) = self.java_invocation_identity_at(
                     parameter_owner, &parameter_raw, 0, parameter_position,
@@ -6493,6 +6507,10 @@ impl Builder {
     }
 
     fn java_hierarchy_is_known(&self, class: u32) -> bool {
+        self.java_hierarchy_is_known_with_root(class, None)
+    }
+
+    fn java_hierarchy_is_known_with_root(&self, class: u32, external_root: Option<&str>) -> bool {
         let mut pending = vec![class];
         let mut visited = HashSet::new();
         while let Some(class) = pending.pop() {
@@ -6516,8 +6534,9 @@ impl Builder {
                     .as_slice()
                 {
                     [parent] => pending.push(*parent),
-                    [] if self.java_lang_type(class, parent).as_deref()
-                        == Some("java::lang::Object") => {}
+                    [] if self.java_lang_type(class, parent).is_some_and(|path| {
+                        path == "java::lang::Object" || external_root == Some(path.as_str())
+                    }) => {}
                     _ => return false,
                 }
             }
