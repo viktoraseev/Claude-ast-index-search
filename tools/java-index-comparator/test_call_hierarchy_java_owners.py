@@ -690,22 +690,27 @@ class Client {
                              {'lombok': str(jar), 'processor_sources': [owner]})
 
     def test_lombok_fallback_explicitly_compiles_referenced_same_package_source(self):
-        package = self.root / 'model'
-        package.mkdir()
+        main_root = self.root / 'main'
+        package = main_root / 'model'
+        package.mkdir(parents=True)
         owner = package / 'Entry.java'
         owner.write_text('package model; import lombok.With; public record Entry(@With int n) {}')
         (package / 'Unused.java').write_text('package model; import lombok.With; record Unused(@With int n) {}')
-        source = package / 'Probe.java'
+        source = self.root / 'test/model/Probe.java'
+        source.parent.mkdir(parents=True)
         source.write_text('package model; class Probe { void read(Entry entry) { entry.withN(1); } }')
         jar = self.root / 'lombok.jar'
         jar.write_bytes(b'processor identity for mocked compiler')
         self.fixture.lombok = lombok_snapshot(jar)
-        sites = {(e['line'], e['column']) for e in self.fixture.structure('model/Probe.java')
+        with self.state:
+            self.state.execute('INSERT INTO metadata VALUES (?,?)',
+                               ('java_model_source_roots', canonical_json([str(main_root)])))
+        sites = {(e['line'], e['column']) for e in self.fixture.structure('test/model/Probe.java')
                  if e.get('usage_kind') == 'call'}
         binding = dict(zip(('line', 'column'), next(iter(sites))))
         server = structure_server(self.fixture.database.parent)
         with patch.object(server, 'source_methods', side_effect=[[], [], [binding]]) as attribute:
-            self.assertEqual(self.fixture.javac_source_methods('model/Probe.java', sites), [binding])
+            self.assertEqual(self.fixture.javac_source_methods('test/model/Probe.java', sites), [binding])
             self.assertEqual(attribute.call_args.kwargs,
                              {'lombok': str(jar), 'processor_sources': [owner]})
 

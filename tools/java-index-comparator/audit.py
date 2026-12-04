@@ -849,9 +849,15 @@ class Fixture:
                     names = {entry['name'] for entry in document['entries']
                              if entry.get('usage_kind') in {'value', 'constructor_call', 'constructor_reference'}
                              and re.fullmatch(r'[A-Za-z_$][\w$]*', entry['name'])}
-                    referenced_sources.update(candidate for candidate in path.parent.iterdir()
-                                              if candidate.suffix == '.java'
-                                              and candidate.stem in names and candidate.is_file())
+                    package_dirs = {root / package for root in selected if (root / package).is_dir()}
+                    package_dirs.add(path.parent)
+                    same_package = {}
+                    for directory in sorted(package_dirs):
+                        for candidate in directory.iterdir():
+                            if candidate.suffix == '.java' and candidate.stem in names and candidate.is_file():
+                                same_package.setdefault(candidate.stem, set()).add(candidate)
+                    referenced_sources.update(next(iter(candidates)) for candidates in same_package.values()
+                                              if len(candidates) == 1)
                 for referenced in sorted(referenced_sources - {path}):
                     with referenced.open('rb') as stream:
                         header = stream.read(65536)
