@@ -2247,6 +2247,11 @@ impl Builder {
                         depth + 1,
                     );
                 }
+                if self.syms[*parameter_class as usize].kind == "class"
+                    && self.java_class_widens(*input_class, *parameter_class) == Some(false)
+                {
+                    return Some(false);
+                }
                 let receiver = Self::java_receiver_from_signature(input, 0)?;
                 let ancestry = self.java_ancestor_receiver(
                     input_owner,

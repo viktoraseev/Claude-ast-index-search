@@ -4457,6 +4457,47 @@ class Outer {
 }
 
 #[test]
+fn generic_class_overloads_use_the_known_superclass_chain() {
+    let artifacts = Path::new(env!("CARGO_MANIFEST_DIR")).join(".artifacts/tests");
+    fs::create_dir_all(&artifacts).unwrap();
+    let project = tempfile::tempdir_in(&artifacts).unwrap();
+    let cache = tempfile::tempdir_in(&artifacts).unwrap();
+    fs::create_dir(project.path().join(".git")).unwrap();
+    fs::write(
+        project.path().join("Probe.java"),
+        r#"abstract class Option<T> {}
+abstract class Base {}
+abstract class Child extends Base implements Unindexed {}
+class Probe {
+ static int diff(Option<Base> value, Base next) { return 1; }
+ static int diff(Base value, Base next) { return 2; }
+ int typed(Child value, Child next) { return diff(value, next); }
+ int casted(Object value, Object next) { return diff((Child) value, (Child) next); }
+}
+"#,
+    )
+    .unwrap();
+    run(project.path(), cache.path(), &["rebuild", "--force"]);
+    run(project.path(), cache.path(), &["graph", "build"]);
+    let output = run(
+        project.path(),
+        cache.path(),
+        &[
+            "query",
+            "SELECT source.name AS caller, target.line AS callee FROM symbol_edges e \
+             JOIN symbols source ON source.id=e.source_id \
+             JOIN symbols target ON target.id=e.target_id \
+             WHERE target.name='diff' ORDER BY caller, callee",
+        ],
+    );
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(
+        report["rows"],
+        serde_json::json!([{"caller": "casted", "callee": 6}, {"caller": "typed", "callee": 6}])
+    );
+}
+
+#[test]
 fn generic_iterable_subtype_selects_only_the_iterable_overload() {
     let artifacts = Path::new(env!("CARGO_MANIFEST_DIR")).join(".artifacts/tests");
     fs::create_dir_all(&artifacts).unwrap();
