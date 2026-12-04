@@ -4457,6 +4457,29 @@ class Outer {
 }
 
 #[test]
+fn generic_builder_chains_keep_void_as_a_reference_type_argument() {
+    check_direct_callers(
+        r#"import java.util.function.Supplier;
+class Processor<R, S> {
+    static <T> Builder<Void, T> get(Class<T> type) { return new Builder<>(); }
+    static class Builder<R, S> {
+        Builder<R, S> headers(Supplier<String> provider) { return this; }
+        Processor<R, S> finish() { return new Processor<>(); }
+    }
+}
+class Probe {
+    static class Reply {}
+    Processor<Void, Reply> read() {
+        return Processor.get(Reply.class).headers(() -> "header").finish();
+    }
+}
+"#,
+        "finish",
+        &[("read", 11)],
+    );
+}
+
+#[test]
 fn objects_require_non_null_keeps_the_argument_receiver_type() {
     check_direct_callers(
         r#"import java.util.Objects;

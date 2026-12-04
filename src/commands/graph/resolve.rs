@@ -1917,6 +1917,7 @@ impl Builder {
             "Long",
             "Float",
             "Double",
+            "Void",
             "Cloneable",
             "Class",
             "Comparable",
