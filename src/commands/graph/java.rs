@@ -2092,6 +2092,26 @@ fn instance_context(mut node: Node<'_>, source: &str) -> bool {
     }
 }
 
+fn enum_constant_super(mut node: Node<'_>, source: &str) -> Option<JavaReceiver> {
+    loop {
+        node = node.parent()?;
+        match node.kind() {
+            "class_body" => {
+                let constant = node.parent().filter(|parent| parent.kind() == "enum_constant")?;
+                let enumeration = constant.parent()?.parent()?;
+                let name = enumeration.child_by_field_name("name")?;
+                // The constant's anonymous class directly extends the enum.
+                return Some(JavaReceiver::EnclosingThis {
+                    qualifier: text(name, source).to_owned(),
+                    declaration: name.start_byte(),
+                });
+            }
+            "enum_body" | "interface_body" => return None,
+            _ => {}
+        }
+    }
+}
+
 fn enclosing_this(node: Node<'_>, object: Node<'_>, source: &str) -> Option<JavaReceiver> {
     let qualifier = type_name(object, source)?;
     let simple = qualifier.rsplit("::").next()?;
@@ -2238,7 +2258,7 @@ fn expression_receiver(
         }
         "super" => {
             if instance_context(node, source) {
-                JavaReceiver::Super
+                enum_constant_super(node, source).unwrap_or(JavaReceiver::Super)
             } else {
                 JavaReceiver::Unknown
             }

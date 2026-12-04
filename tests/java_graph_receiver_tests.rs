@@ -4457,6 +4457,50 @@ class Outer {
 }
 
 #[test]
+fn super_in_an_enum_constant_body_resolves_to_the_declaring_enum() {
+    let artifacts = Path::new(env!("CARGO_MANIFEST_DIR")).join(".artifacts/tests");
+    fs::create_dir_all(&artifacts).unwrap();
+    let project = tempfile::tempdir_in(&artifacts).unwrap();
+    let cache = tempfile::tempdir_in(&artifacts).unwrap();
+    fs::create_dir(project.path().join(".git")).unwrap();
+    fs::write(
+        project.path().join("Flavor.java"),
+        r#"class Parent {
+ int score() { return 1; }
+}
+enum Flavor {
+ SPECIAL {
+  @Override int score() { return super.score(); }
+  class Nested extends Parent {
+   int nested() { return super.score(); }
+  }
+ };
+ int score() { return 2; }
+}
+"#,
+    )
+    .unwrap();
+    run(project.path(), cache.path(), &["rebuild", "--force"]);
+    run(project.path(), cache.path(), &["graph", "build"]);
+    let output = run(
+        project.path(),
+        cache.path(),
+        &[
+            "query",
+            "SELECT source.line AS caller, target.line AS callee FROM symbol_edges e \
+             JOIN symbols source ON source.id=e.source_id \
+             JOIN symbols target ON target.id=e.target_id \
+             WHERE target.name='score' AND source.line IN (6, 8) ORDER BY caller, callee",
+        ],
+    );
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(
+        report["rows"],
+        serde_json::json!([{"caller": 6, "callee": 11}, {"caller": 8, "callee": 2}])
+    );
+}
+
+#[test]
 fn generic_class_overloads_use_the_known_superclass_chain() {
     let artifacts = Path::new(env!("CARGO_MANIFEST_DIR")).join(".artifacts/tests");
     fs::create_dir_all(&artifacts).unwrap();
