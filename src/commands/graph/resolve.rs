@@ -2595,8 +2595,8 @@ impl Builder {
         include_arrays: bool,
     ) -> Option<(u32, String)> {
         let (owner, value) = self.java_declared_receiver(source, receiver, 0)?;
-        // Most callers use nominal types only. Fixed-arity varargs
-        // inference also needs the type of an array expression.
+        // Nominal projections omit arrays. Some invocation arguments
+        // have a known array type without relying on overload selection.
         if !include_arrays && matches!(&value, JavaReceiver::Array(_) | JavaReceiver::ArrayOf(_))
             || matches!(&value, JavaReceiver::Type(path) if Self::java_primitive(path)
                 || self.java_lang_type(owner, path).as_deref() == Some("java::lang::Object"))
@@ -2674,7 +2674,19 @@ impl Builder {
             }
             InvocationArgument::Field(_) => None,
             InvocationArgument::Value(receiver) => {
-                self.java_receiver_invocation_type(source, receiver)
+                let enum_values = match receiver {
+                    JavaReceiver::Invocation {
+                        receiver: Some(owner),
+                        name,
+                        arguments: 0,
+                        ..
+                    } if name == "values" => {
+                        let classes = self.java_receiver_classes(source, owner, 0);
+                        matches!(classes.as_slice(), [class] if self.syms[*class as usize].kind == "enum")
+                    }
+                    _ => false,
+                };
+                self.java_receiver_invocation_type_with_arrays(source, receiver, enum_values)
             }
             InvocationArgument::Lambda { .. }
             | InvocationArgument::MethodReference(_)

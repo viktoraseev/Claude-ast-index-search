@@ -467,6 +467,31 @@ class Probe {
 }
 
 #[test]
+fn nested_enum_values_select_the_generic_array_overload() {
+    check_direct_callers(
+        r#"import java.util.List;
+class Factory {
+ static <T> List<T> list(T[] values) { return List.of(values); }
+ static java.util.Map<String, String> list(java.util.Properties properties) { return null; }
+}
+class Flight {
+ enum Runnable {
+  SAMPLE;
+  Flight asFlight() { return new Flight(); }
+ }
+}
+class Probe {
+ void entry() {
+  Factory.list(Flight.Runnable.values()).forEach(type -> type.asFlight());
+ }
+}
+"#,
+        "asFlight",
+        &[("entry", 13)],
+    );
+}
+
+#[test]
 fn incompatible_local_overload_keeps_the_inherited_initializer() {
     check_direct_callers(
         r#"record Item(int leaf) {}
