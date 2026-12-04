@@ -741,6 +741,7 @@ class Fixture:
                 roots.append(candidate)
         roots = list(dict.fromkeys(root.resolve() for root in roots))
         selected.update(root for root in roots if (root / package).is_dir())
+        imported_sources = set()
         for imported in document['imports']:
             parts = imported.split('.')
             if parts[-1] == '*':
@@ -753,6 +754,7 @@ class Fixture:
                     return []
                 if matches:
                     selected.update(matches)
+                    imported_sources.add(matches[0] / suffix)
                     break
                 parts.pop()
         source_roots = sorted(selected)
@@ -764,7 +766,7 @@ class Fixture:
         checkpoint = self.state.execute(
             "SELECT 1 FROM metadata WHERE key='jdk_fingerprint'").fetchone()
 
-        def attributed(attempts, roots, *, sparse=False, processor=None):
+        def attributed(attempts, roots, *, sparse=False, processor=None, processor_sources=()):
             attribute = getattr(server, attribution)
             extra = {}
             if processor is not None:
@@ -772,6 +774,8 @@ class Fixture:
                 if lombok_snapshot(jar) != processor:
                     raise ToolError('Lombok processor changed during Java attribution')
                 extra['lombok'] = jar
+                if processor_sources:
+                    extra['processor_sources'] = processor_sources
             if not checkpoint:
                 return attribute(path, attempts[-1], roots, **extra)
             root_keys = list(map(str, roots))
@@ -780,6 +784,8 @@ class Fixture:
                 identity = [attribution, str(path), sites, root_keys]
                 if processor is not None:
                     identity.append(processor)
+                    if processor_sources:
+                        identity.append(list(map(str, processor_sources)))
                 requests.append((sites, stable_id(identity)))
             for _, request_key in requests:
                 cached = self.state.execute(
@@ -822,14 +828,30 @@ class Fixture:
             found.extend(binding for binding in expanded or []
                          if (binding['line'], binding['column']) in missing)
         if self.lombok:
+            processor_sources = []
             processor_roots = [source_roots]
             if expanded_roots != source_roots:
                 processor_roots.append(expanded_roots)
-            for roots in processor_roots:
+            if missing:
+                # Lombok visits explicitly compiled units. A source loaded on
+                # demand by javac can expose declarations but omit generated members.
+                for imported in sorted(imported_sources - {path}):
+                    with imported.open('rb') as stream:
+                        header = stream.read(65536)
+                    if re.search(rb'\bimport\s+lombok\.|@lombok\.', header):
+                        processor_sources.append(imported)
+                        if len(processor_sources) > 16:
+                            processor_sources.clear()
+                            break
+            processor_attempts = [(roots, ()) for roots in processor_roots]
+            if processor_sources:
+                processor_attempts.extend((roots, processor_sources) for roots in processor_roots)
+            for roots, sources in processor_attempts:
                 missing = requested - {(binding['line'], binding['column']) for binding in found}
                 if not missing:
                     break
-                generated = attributed([sorted(missing)], roots, processor=self.lombok)
+                generated = attributed([sorted(missing)], roots, processor=self.lombok,
+                                       processor_sources=sources)
                 found.extend(binding for binding in generated or []
                              if (binding['line'], binding['column']) in missing)
         return sorted(found, key=lambda binding: (binding['line'], binding['column']))

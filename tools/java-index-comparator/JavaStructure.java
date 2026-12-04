@@ -502,10 +502,11 @@ public class JavaStructure {
     }
 
     public static void main(String[] args) throws Exception {
-        if ((args.length == 4 || args.length == 5)
+        if ((args.length >= 4 && args.length <= 6)
                 && (args[0].equals("--source-methods") || args[0].equals("--source-constructors"))) {
             System.out.println(sourceCalls(Path.of(args[1]), Set.of(args[2].split(",")), args[3],
-                args[0].equals("--source-constructors"), args.length == 5 ? args[4] : null));
+                args[0].equals("--source-constructors"), args.length >= 5 ? args[4] : null,
+                args.length == 6 ? args[5] : ""));
             return;
         }
         if (args.length == 6 && args[0].equals("--this-constructor")) {
@@ -642,7 +643,8 @@ public class JavaStructure {
     }
 
     /** Attribute requested Java call sites in one compilation of the caller. */
-    static String sourceCalls(Path file, Set<String> sites, String sourcePath, boolean constructors, String lombok) throws IOException {
+    static String sourceCalls(Path file, Set<String> sites, String sourcePath, boolean constructors,
+                              String lombok, String processorSources) throws IOException {
         final int maxErrors = 20000;
         var compiler = ToolProvider.getSystemJavaCompiler();
         var diagnostics = new DiagnosticCollector<JavaFileObject>();
@@ -658,8 +660,13 @@ public class JavaStructure {
                     "-processor", "lombok.launch.AnnotationProcessorHider$AnnotationProcessor"));
             }
             if (!sourcePath.isEmpty()) options.addAll(List.of("-sourcepath", sourcePath));
+            var compiledSources = new ArrayList<Path>(List.of(file));
+            if (!processorSources.isEmpty()) {
+                for (String source : processorSources.split(java.util.regex.Pattern.quote(java.io.File.pathSeparator)))
+                    compiledSources.add(Path.of(source));
+            }
             var task = (JavacTask) compiler.getTask(null, manager, diagnostics,
-                options, null, manager.getJavaFileObjects(file));
+                options, null, manager.getJavaFileObjectsFromPaths(compiledSources));
             var unit = task.parse().iterator().next();
             task.analyze();
             var trees = Trees.instance(task);

@@ -663,6 +663,30 @@ class Client {
         with self.assertRaisesRegex(ToolError, 'Lombok processor changed'):
             self.fixture.javac_source_methods('Probe.java', sites)
 
+    def test_lombok_fallback_explicitly_compiles_imported_annotated_source(self):
+        dependency = self.root / 'model'
+        dependency.mkdir()
+        owner = dependency / 'Entry.java'
+        owner.write_text('package model; import lombok.With; public record Entry(@With int n) {}')
+        (dependency / 'Other.java').write_text('package model; public class Other {}')
+        source = self.root / 'Probe.java'
+        source.write_text(
+            'import model.Entry; import model.Other; '
+            'class Probe { void read(Entry entry) { entry.withN(1); } }'
+        )
+        jar = self.root / 'lombok.jar'
+        jar.write_bytes(b'processor identity for mocked compiler')
+        self.fixture.lombok = lombok_snapshot(jar)
+        sites = {(e['line'], e['column']) for e in self.fixture.structure('Probe.java')
+                 if e.get('usage_kind') == 'call'}
+        binding = dict(zip(('line', 'column'), next(iter(sites))))
+        server = structure_server(self.fixture.database.parent)
+        with patch.object(server, 'source_methods', side_effect=[[], [], [binding]]) as attribute:
+            self.assertEqual(self.fixture.javac_source_methods('Probe.java', sites), [binding])
+            self.assertEqual(attribute.call_count, 3)
+            self.assertEqual(attribute.call_args.kwargs,
+                             {'lombok': str(jar), 'processor_sources': [owner]})
+
     def test_javac_diagnostic_limit_does_not_produce_empty_attribution(self):
         source = self.root / 'Probe.java'
         source.write_text('class Probe { void call() { missing(0); } }\n')
