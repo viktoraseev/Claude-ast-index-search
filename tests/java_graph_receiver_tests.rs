@@ -572,6 +572,27 @@ class Probe {
 }
 
 #[test]
+fn filtered_wildcard_collection_retains_its_callback_receiver_bound() {
+    check_direct_callers(
+        r#"import java.util.function.Function;
+import java.util.function.Predicate;
+interface Values<T> {
+ Values<T> filter(Predicate<? super T> keep);
+ <R> Values<R> map(Function<? super T, R> convert);
+}
+interface Row { int leaf(); }
+class Probe {
+ Values<Integer> entry(Values<? extends Row> rows) {
+  return rows.filter(row -> true).map(row -> row.leaf());
+ }
+}
+"#,
+        "leaf",
+        &[("entry", 9)],
+    );
+}
+
+#[test]
 fn incompatible_local_overload_keeps_the_inherited_initializer() {
     check_direct_callers(
         r#"record Item(int leaf) {}

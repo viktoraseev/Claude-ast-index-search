@@ -5649,6 +5649,7 @@ impl Builder {
         }
         match receiver {
             JavaReceiver::BoundType { class, .. } => vec![*class],
+            JavaReceiver::UpperBound(bound) => self.java_receiver_classes(source, bound, depth + 1),
             JavaReceiver::BoundVariable { declaration, name } => self
                 .java_type_parameter_receiver(*declaration, name)
                 .map(|(owner, bound)| self.java_receiver_classes(owner, &bound, depth + 1))
@@ -5660,7 +5661,6 @@ impl Builder {
             JavaReceiver::Declared { .. } => Vec::new(),
             JavaReceiver::Unknown
             | JavaReceiver::Identity
-            | JavaReceiver::UpperBound(_)
             | JavaReceiver::Parameter(_)
             | JavaReceiver::EnclosingThis { .. }
             | JavaReceiver::FunctionalInput { .. }
