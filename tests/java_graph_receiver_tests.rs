@@ -4457,6 +4457,22 @@ class Outer {
 }
 
 #[test]
+fn primitive_stream_mappers_keep_the_reference_element_type() {
+    check_direct_callers(
+        r#"import java.util.List;
+record Item(int leaf) {}
+class Probe {
+ int ints(List<Item> items) { return items.stream().mapToInt(item -> item.leaf()).sum(); }
+ long longs(List<Item> items) { return items.stream().mapToLong(item -> item.leaf()).sum(); }
+ double doubles(List<Item> items) { return items.stream().mapToDouble(item -> item.leaf()).sum(); }
+}
+"#,
+        "leaf",
+        &[("ints", 4), ("longs", 5), ("doubles", 6)],
+    );
+}
+
+#[test]
 fn nested_callback_input_infers_its_generic_argument_from_a_sibling() {
     check_direct_callers(
         r#"import java.util.Optional;

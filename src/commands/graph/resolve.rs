@@ -7350,6 +7350,16 @@ impl Builder {
                     )
                 };
                 if candidates.is_empty() {
+                    if (*parameter, *arguments, *input, *inputs) == (0, 1, 0, 1)
+                        && matches!(name.as_str(), "mapToInt" | "mapToLong" | "mapToDouble")
+                    {
+                        let receiver = receiver.as_deref()?;
+                        if self.java_collection_kind(source, receiver, depth + 1).as_deref()
+                            == Some("Stream")
+                        {
+                            return self.java_element_receiver(source, receiver, depth + 1);
+                        }
+                    }
                     if *parameter == 0
                         && *input < *inputs
                         && matches!(
