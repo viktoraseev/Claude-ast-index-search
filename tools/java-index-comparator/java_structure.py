@@ -24,6 +24,15 @@ def lombok_snapshot(argument):
     return str(jar), file_sha256(jar)
 
 
+def java_classpath_snapshot(arguments):
+    jars = tuple(Path(argument).expanduser().resolve() for argument in arguments)
+    if len(jars) != len(set(jars)):
+        raise ToolError('Java classpath JARs must be distinct')
+    if any(not jar.is_file() or jar.suffix.lower() != '.jar' or os.pathsep in str(jar) for jar in jars):
+        raise ToolError('Java classpath entries must be existing JAR files')
+    return tuple((str(jar), file_sha256(jar)) for jar in jars)
+
+
 @lru_cache(maxsize=1)
 def jdk_fingerprint() -> str:
     tools = {}
@@ -124,19 +133,22 @@ class JavaStructure:
         value = json.loads(result.stdout)
         return value if isinstance(value, dict) else None
 
-    def source_methods(self, path: Path, positions, source_roots, *, lombok=None, processor_sources=()):
+    def source_methods(self, path: Path, positions, source_roots, *, lombok=None, processor_sources=(), classpath=()):
         return self._source_calls('--source-methods', path, positions, source_roots,
-                                  lombok=lombok, processor_sources=processor_sources)
+                                  lombok=lombok, processor_sources=processor_sources, classpath=classpath)
 
-    def source_constructors(self, path: Path, positions, source_roots, *, lombok=None, processor_sources=()):
+    def source_constructors(self, path: Path, positions, source_roots, *, lombok=None, processor_sources=(), classpath=()):
         return self._source_calls('--source-constructors', path, positions, source_roots,
-                                  lombok=lombok, processor_sources=processor_sources)
+                                  lombok=lombok, processor_sources=processor_sources, classpath=classpath)
 
-    def _source_calls(self, mode, path: Path, positions, source_roots, *, lombok=None, processor_sources=()):
+    def _source_calls(self, mode, path: Path, positions, source_roots, *, lombok=None, processor_sources=(), classpath=()):
         anchors = ','.join(f'{line}:{column}' for line, column in sorted(set(positions)))
         command = ['java', '-cp', str(self.classes), 'JavaStructure', mode,
                    str(path), anchors, os.pathsep.join(map(str, source_roots))]
-        if lombok is not None:
+        if classpath:
+            command.extend([str(lombok or ''), os.pathsep.join(map(str, processor_sources)),
+                            os.pathsep.join(map(str, classpath))])
+        elif lombok is not None:
             command.append(str(lombok))
             if processor_sources:
                 command.append(os.pathsep.join(map(str, processor_sources)))

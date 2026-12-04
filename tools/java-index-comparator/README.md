@@ -108,6 +108,9 @@ Pass `--java-lombok-jar` with an explicitly trusted Lombok JAR to retry
 unresolved compiler positions that depend on Lombok-generated declarations.
 The audit records the JAR fingerprint, and replay requires the matching JAR
 to be supplied explicitly.
+Repeat `--java-classpath-jar` in classpath order when compiler attribution of
+Java source calls requires compiled dependencies. The audit fingerprints the
+JARs and replay verifies the same ordered classpath.
 
 The cycle driver automates build, audit, agent work, original-batch replay,
 workspace tests, commit and push. It requires a feature branch and a clean
@@ -134,7 +137,7 @@ without launching a duplicate. `--target-output` reuses existing per-folder
 artifacts, and `--defer-pr` verifies the whole set without opening a PR.
 Use `--target-config` for folders that need their own IntelliJ model, Java
 dependency roots, or archives. The JSON file maps project roots to
-`mcp_idea_model`, `java_dependency_roots` (an array), `java_lombok_jar`,
+`mcp_idea_model`, `java_dependency_roots` (an array), `java_lombok_jar`, `java_classpath_jars` (an array),
 `oracle_evidence`, and `text_evidence` options. Relative paths resolve from the configuration file's
 directory. Folders without an entry use the common CLI options.
 The entry point's `--help` lists invocation options. Coordinator artifacts belong

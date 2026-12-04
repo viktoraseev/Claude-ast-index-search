@@ -502,11 +502,11 @@ public class JavaStructure {
     }
 
     public static void main(String[] args) throws Exception {
-        if ((args.length >= 4 && args.length <= 6)
+        if ((args.length >= 4 && args.length <= 7)
                 && (args[0].equals("--source-methods") || args[0].equals("--source-constructors"))) {
             System.out.println(sourceCalls(Path.of(args[1]), Set.of(args[2].split(",")), args[3],
-                args[0].equals("--source-constructors"), args.length >= 5 ? args[4] : null,
-                args.length == 6 ? args[5] : ""));
+                args[0].equals("--source-constructors"), args.length >= 5 && !args[4].isEmpty() ? args[4] : null,
+                args.length >= 6 ? args[5] : "", args.length == 7 ? args[6] : ""));
             return;
         }
         if (args.length == 6 && args[0].equals("--this-constructor")) {
@@ -644,7 +644,7 @@ public class JavaStructure {
 
     /** Attribute requested Java call sites in one compilation of the caller. */
     static String sourceCalls(Path file, Set<String> sites, String sourcePath, boolean constructors,
-                              String lombok, String processorSources) throws IOException {
+                              String lombok, String processorSources, String classPath) throws IOException {
         final int maxErrors = 20000;
         var compiler = ToolProvider.getSystemJavaCompiler();
         var diagnostics = new DiagnosticCollector<JavaFileObject>();
@@ -656,9 +656,11 @@ public class JavaStructure {
             if (lombok == null) {
                 options.add("-proc:none");
             } else {
-                options.addAll(List.of("-proc:full", "-processorpath", lombok, "-classpath", lombok,
+                options.addAll(List.of("-proc:full", "-processorpath", lombok,
                     "-processor", "lombok.launch.AnnotationProcessorHider$AnnotationProcessor"));
+                classPath = classPath.isEmpty() ? lombok : lombok + java.io.File.pathSeparator + classPath;
             }
+            if (!classPath.isEmpty()) options.addAll(List.of("-classpath", classPath));
             if (!sourcePath.isEmpty()) options.addAll(List.of("-sourcepath", sourcePath));
             var compiledSources = new ArrayList<Path>(List.of(file));
             if (!processorSources.isEmpty()) {

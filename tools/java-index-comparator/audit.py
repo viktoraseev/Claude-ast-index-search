@@ -37,7 +37,8 @@ from common import (
 )
 from build_index import (build_ast_index, capture_binary, freeze_binary,
                          java_dependency_snapshots, prepare_java_dependency_graph)
-from java_structure import encode_structure, jdk_fingerprint, lombok_snapshot, structure_json, structure_server
+from java_structure import (encode_structure, java_classpath_snapshot, jdk_fingerprint,
+                            lombok_snapshot, structure_json, structure_server)
 from oracle_store import Metrics, OracleStore, Reply, ReplyCache, SCHEMA as ORACLE_SCHEMA
 import mobile_contracts
 import perl_contracts
@@ -595,7 +596,7 @@ class Fixture:
     def __init__(self, root: Path, binary: Path, database: Path, state: sqlite3.Connection, client: Any,
                  *, schedule_followups: bool = True, batch_text: bool = False,
                  symbol_initials: set[str] | None = None, dependency_graph: Path | None = None,
-                 reuse_search_output: bool = False, lombok=None):
+                 reuse_search_output: bool = False, lombok=None, java_classpath=()):
         self.root, self.binary, self.state, self.client = root, binary, state, client
         client_metrics = getattr(client, 'metrics', None)
         self.metrics = client_metrics if isinstance(client_metrics, Metrics) else Metrics(state)
@@ -603,6 +604,7 @@ class Fixture:
         self.database = database
         self.dependency_graph = dependency_graph
         self.lombok = lombok
+        self.java_classpath = java_classpath
         structure_digest = file_sha256(Path(__file__).with_name('JavaStructure.java'))
         old_structure = state.execute("SELECT value FROM metadata WHERE key='structure_sha256'").fetchone()
         if old_structure is None or old_structure[0] != structure_digest:
@@ -765,10 +767,15 @@ class Fixture:
         # roots, adapter and JDK. Fixtures without that identity remain live.
         checkpoint = self.state.execute(
             "SELECT 1 FROM metadata WHERE key='jdk_fingerprint'").fetchone()
+        classpath = tuple(jar for jar, _ in self.java_classpath)
+        if classpath and java_classpath_snapshot(classpath) != self.java_classpath:
+            raise ToolError('Java classpath changed during Java attribution')
 
         def attributed(attempts, roots, *, sparse=False, processor=None, processor_sources=()):
             attribute = getattr(server, attribution)
             extra = {}
+            if classpath:
+                extra['classpath'] = classpath
             if processor is not None:
                 jar, _ = processor
                 if lombok_snapshot(jar) != processor:
@@ -782,6 +789,8 @@ class Fixture:
             requests = []
             for sites in attempts:
                 identity = [attribution, str(path), sites, root_keys]
+                if classpath:
+                    identity.append({'classpath': self.java_classpath})
                 if processor is not None:
                     identity.append(processor)
                     if processor_sources:
@@ -3445,11 +3454,14 @@ def scan_locked(arguments: argparse.Namespace) -> dict[str, Any]:
     dependency_roots = getattr(arguments, 'java_dependency_root', ())
     dependencies = java_dependency_snapshots(root, dependency_roots)
     lombok = lombok_snapshot(getattr(arguments, 'java_lombok_jar', None))
+    classpath_entries = getattr(arguments, 'java_classpath_jar', ())
+    classpath = java_classpath_snapshot(classpath_entries)
     jdk = jdk_fingerprint()
     epoch = stable_id({"root": str(root), "snapshot": snapshot, "inventory": inventory_hash, "text_mode": text_mode,
                        "binary": binary_hash, "contract": contract, "jdk": jdk,
                        **({'java_dependency_sources': dependencies} if dependencies else {}),
                        **({'java_lombok_processor': lombok} if lombok else {}),
+                       **({'java_classpath': classpath} if classpath else {}),
                        **({'idea_model': [str(model), model_client.fingerprint]} if model_client else {})})[:20]
     directory = output / epoch
     directory.mkdir(parents=True, exist_ok=True)
@@ -3467,6 +3479,8 @@ def scan_locked(arguments: argparse.Namespace) -> dict[str, Any]:
             metadata['java_dependency_sources'] = canonical_json(dependencies)
         if lombok:
             metadata['java_lombok_processor'] = canonical_json(lombok)
+        if classpath:
+            metadata['java_classpath'] = canonical_json(classpath)
         if model_client is not None:
             metadata.update(mcp_idea_model=str(model), mcp_idea_model_sha256=model_client.fingerprint)
             metadata['java_model_source_roots'] = canonical_json(sorted(map(str, model_client.java_source_roots)))
@@ -3513,7 +3527,8 @@ def scan_locked(arguments: argparse.Namespace) -> dict[str, Any]:
         candidates = java_identifier_candidates(root)
         fixture = Fixture(root, binary, database, state, InvocationOracle(client, state, metrics=metrics),
                           batch_text=text_mode == 'batch', symbol_initials={name[0] for name in candidates},
-                          dependency_graph=dependency_graph, reuse_search_output=True, lombok=lombok)
+                          dependency_graph=dependency_graph, reuse_search_output=True, lombok=lombok,
+                          java_classpath=classpath)
         help_text = run_command([str(binary), "--help"], root, fixture.environment)
         plan(state, source_files, help_text, candidates, root, java_only=True)
         call_hierarchy_contracts.plan_methods(state, root, source_files, fixture.structure)
@@ -3553,6 +3568,8 @@ def scan_locked(arguments: argparse.Namespace) -> dict[str, Any]:
             raise ToolError('Java dependency sources changed during scan. Evidence is invalid')
         if lombok and lombok_snapshot(lombok[0]) != lombok:
             raise ToolError('Lombok processor changed during scan. Evidence is invalid')
+        if java_classpath_snapshot(classpath_entries) != classpath:
+            raise ToolError('Java classpath changed during scan. Evidence is invalid')
         # Source changes invalidate evidence rather than manufacturing defects.
         if source_snapshot(root)[0] != snapshot or mobile_contracts.inventory_snapshot(root) != inventory_hash or file_sha256(binary) != binary_hash:
             raise ToolError("target sources or binary changed while scanning; evidence is invalid")
@@ -3607,6 +3624,8 @@ def main() -> int:
                         help='Separate Java source directory used for graph and call-tree resolution')
     parser.add_argument('--java-lombok-jar', type=Path,
                         help='Trusted Lombok JAR used to retry unresolved Java source positions')
+    parser.add_argument('--java-classpath-jar', type=Path, action='append', default=[],
+                        help='JAR for compiler attribution of Java source calls, in classpath order')
     parser.add_argument("--timeout", type=float, default=120)
     parser.add_argument('--text-mode', choices=('batch', 'scalar'), default='batch',
                         help='MCP full-line acquisition or legacy per-name searches; native CLI checks stay unchanged')

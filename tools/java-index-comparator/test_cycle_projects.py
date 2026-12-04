@@ -24,10 +24,13 @@ class ProjectCyclesTests(unittest.TestCase):
         archive.touch()
         lombok = root / 'lombok.jar'
         lombok.write_bytes(b'processor identity for config test')
+        library = root / 'library.jar'
+        library.write_bytes(b'classpath identity for config test')
         config = root / 'targets.json'
         config.write_text(json.dumps({'.': {'mcp_idea_model': 'model',
                                              'java_dependency_roots': ['dependency'],
                                              'java_lombok_jar': 'lombok.jar',
+                                             'java_classpath_jars': ['library.jar'],
                                              'oracle_evidence': 'previous.sqlite',
                                              'text_evidence': 'previous.sqlite'}}))
         options = projects.target_options(config, [target[0] for target in self.targets])
@@ -36,6 +39,7 @@ class ProjectCyclesTests(unittest.TestCase):
         command = projects.child_command(arguments, (root, output))
         for flag, value in (('--mcp-idea-model', model), ('--java-dependency-root', sources),
                             ('--java-lombok-jar', lombok),
+                            ('--java-classpath-jar', library),
                             ('--oracle-evidence', archive), ('--text-evidence', archive)):
             self.assertEqual(command[command.index(flag) + 1], str(value))
             self.assertNotIn(flag, projects.child_command(arguments, self.targets[0]))
@@ -46,9 +50,12 @@ class ProjectCyclesTests(unittest.TestCase):
                              ('java_dependency_sources', json.dumps([[str(sources), 'hash']])))
             database.execute('INSERT INTO metadata VALUES (?,?)',
                              ('java_lombok_processor', projects.canonical_json(projects.lombok_snapshot(lombok))))
+            database.execute('INSERT INTO metadata VALUES (?,?)',
+                             ('java_classpath', projects.canonical_json(projects.java_classpath_snapshot([library]))))
         self.assertTrue(projects.evidence_matches_target(archive, options[str(root)]))
         self.assertFalse(projects.evidence_matches_target(archive, {**options[str(root)], 'mcp_idea_model': str(root)}))
         self.assertFalse(projects.evidence_matches_target(archive, {**options[str(root)], 'java_dependency_roots': []}))
+        self.assertFalse(projects.evidence_matches_target(archive, {**options[str(root)], 'java_classpath_jars': []}))
         lombok.write_bytes(b'changed processor')
         self.assertFalse(projects.evidence_matches_target(archive, options[str(root)]))
 

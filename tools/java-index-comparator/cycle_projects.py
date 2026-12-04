@@ -18,7 +18,7 @@ import sys
 import time
 
 from common import ToolError, canonical_json, connect, now_ms, stable_id
-from java_structure import lombok_snapshot
+from java_structure import java_classpath_snapshot, lombok_snapshot
 import cycle
 
 
@@ -122,6 +122,9 @@ def evidence_matches_target(evidence, options):
     lombok = lombok_snapshot(options.get('java_lombok_jar'))
     if metadata.get('java_lombok_processor') != (canonical_json(lombok) if lombok else None):
         return False
+    classpath = java_classpath_snapshot(options.get('java_classpath_jars', ()))
+    if metadata.get('java_classpath') != (canonical_json(classpath) if classpath else None):
+        return False
     return True
 
 
@@ -151,7 +154,8 @@ def target_options(config_path, roots):
         if root not in {str(target) for target in roots} or root in settings:
             raise ToolError('configuration must use a distinct requested project root')
         if not isinstance(options, dict) or set(options) - {
-                'mcp_idea_model', 'java_dependency_roots', 'java_lombok_jar', 'oracle_evidence', 'text_evidence'}:
+                'mcp_idea_model', 'java_dependency_roots', 'java_lombok_jar', 'java_classpath_jars',
+                'oracle_evidence', 'text_evidence'}:
             raise ToolError('invalid per-target option')
         options = dict(options)
         if 'java_dependency_roots' in options:
@@ -161,6 +165,11 @@ def target_options(config_path, roots):
             options['java_dependency_roots'] = [path(item, True) for item in dependencies]
             if len(set(options['java_dependency_roots'])) != len(dependencies):
                 raise ToolError('java_dependency_roots must be distinct')
+        if 'java_classpath_jars' in options:
+            jars = options['java_classpath_jars']
+            if not isinstance(jars, list):
+                raise ToolError('java_classpath_jars must be a list of JAR files')
+            options['java_classpath_jars'] = [path(item, False) for item in jars]
         for key in ('mcp_idea_model', 'java_lombok_jar', 'oracle_evidence', 'text_evidence'):
             if key in options:
                 options[key] = path(options[key], key == 'mcp_idea_model')
@@ -184,6 +193,8 @@ def child_command(arguments, target):
             command.extend(['--' + key.replace('_', '-'), options[key]])
     for dependency in options.get('java_dependency_roots', ()):
         command.extend(['--java-dependency-root', dependency])
+    for jar in options.get('java_classpath_jars', ()):
+        command.extend(['--java-classpath-jar', jar])
     return command
 
 
@@ -255,6 +266,8 @@ def run(arguments):
         for root, options in arguments.target_options.items():
             if jar := options.get('java_lombok_jar'):
                 scopes.setdefault(root, {})['java_lombok_processor'] = lombok_snapshot(jar)
+            if jars := options.get('java_classpath_jars'):
+                scopes.setdefault(root, {})['java_classpath'] = java_classpath_snapshot(jars)
         identity = canonical_json({'repository': str(repository), 'branch': branch,
                                    'targets': [[str(root), str(child)] for root, child in targets],
                                    **({'target_scopes': scopes} if scopes else {})})

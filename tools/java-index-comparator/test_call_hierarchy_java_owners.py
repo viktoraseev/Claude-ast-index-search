@@ -1,12 +1,14 @@
 """Synthetic source/MCP adapter cases exercise the current production CLI."""
 import json
+import subprocess
 import unittest
 from unittest.mock import patch
+from zipfile import ZipFile
 
 import test_call_hierarchy_contracts as base_contracts
 import call_hierarchy_contracts as contracts
 from common import ToolError, canonical_json
-from java_structure import lombok_snapshot, structure_server
+from java_structure import java_classpath_snapshot, lombok_snapshot, structure_server
 from replay import constructor_source_correction
 
 
@@ -686,6 +688,35 @@ class Client {
             self.assertEqual(attribute.call_count, 3)
             self.assertEqual(attribute.call_args.kwargs,
                              {'lombok': str(jar), 'processor_sources': [owner]})
+
+    def test_javac_classpath_resolves_binary_return_type_and_pins_cache(self):
+        dependency = self.root / 'BinaryType.java'
+        dependency.write_text('package deps; public class BinaryType {}')
+        classes = self.root / 'classes'
+        subprocess.run(['javac', '-d', str(classes), str(dependency)], check=True, capture_output=True)
+        jar = self.root / 'dependency.jar'
+        with ZipFile(jar, 'w') as archive:
+            archive.write(classes / 'deps/BinaryType.class', 'deps/BinaryType.class')
+        source = self.root / 'Probe.java'
+        source.write_text(
+            'import deps.BinaryType; class Probe { BinaryType get() { return null; } '
+            'void read() { get(); } }'
+        )
+        sites = {(e['line'], e['column']) for e in self.fixture.structure('Probe.java')
+                 if e.get('usage_kind') == 'call'}
+        with self.state:
+            self.state.execute("INSERT INTO metadata VALUES ('jdk_fingerprint','test')")
+        self.assertEqual(self.fixture.javac_source_methods('Probe.java', sites), [])
+        self.fixture.java_classpath = java_classpath_snapshot([jar])
+        bindings = self.fixture.javac_source_methods('Probe.java', sites)
+        self.assertEqual([binding['name'] for binding in bindings], ['get'])
+        server = structure_server(self.fixture.database.parent)
+        with patch.object(server, 'source_methods', side_effect=AssertionError('unexpected compiler rerun')):
+            self.assertEqual(self.fixture.javac_source_methods('Probe.java', sites), bindings)
+        with jar.open('ab') as stream:
+            stream.write(b'changed')
+        with self.assertRaisesRegex(ToolError, 'Java classpath changed'):
+            self.fixture.javac_source_methods('Probe.java', sites)
 
     def test_javac_diagnostic_limit_does_not_produce_empty_attribution(self):
         source = self.root / 'Probe.java'
