@@ -9,6 +9,59 @@ const SOURCES: &[(&str, &str)] = &[
     ("Probe.java", "package fixture;\nclass Probe {\n int integer(Target target) { return target.pick(1); }\n int string(Target target) { return target.pick(\"x\"); }\n}\n"),
 ];
 
+#[test]
+fn java_inherited_function_apply_preserves_result_type() {
+    let artifacts = Path::new(env!("CARGO_MANIFEST_DIR")).join(".artifacts/tests");
+    fs::create_dir_all(&artifacts).unwrap();
+    let root = tempfile::tempdir_in(&artifacts).unwrap();
+    let cache = tempfile::tempdir_in(&artifacts).unwrap();
+    fs::create_dir(root.path().join(".git")).unwrap();
+    fs::write(
+        root.path().join("Probe.java"),
+        r#"package fixture;
+interface CacheLookup<V, K> extends java.util.function.Function<K, V> {}
+class Entry {
+    String render() { return ""; }
+}
+class OtherEntry {
+    String render() { return ""; }
+}
+class Probe {
+    String load(CacheLookup<Entry, String> lookup) {
+        return lookup.apply("key").render();
+    }
+}
+"#,
+    )
+    .unwrap();
+    run(root.path(), cache.path(), &["rebuild", "--force"]);
+    run(root.path(), cache.path(), &["graph", "build"]);
+    let doc: serde_json::Value = serde_json::from_slice(&run(
+        root.path(),
+        cache.path(),
+        &[
+            "--format",
+            "json",
+            "graph",
+            "dependencies",
+            "fixture.Probe.load",
+            "--limit",
+            "100",
+            "--include-ambiguous",
+        ],
+    ))
+    .unwrap();
+    let calls: Vec<_> = doc["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|edge| edge["other"]["name"] == "render")
+        .collect();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0]["other"]["line"], 4);
+    assert_eq!(calls[0]["confidence"], "local");
+}
+
 fn run(root: &Path, cache: &Path, args: &[&str]) -> Vec<u8> {
     let binary = std::env::var_os("AST_INDEX_TEST_BINARY")
         .unwrap_or_else(|| env!("CARGO_BIN_EXE_ast-index").into());

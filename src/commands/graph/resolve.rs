@@ -8240,6 +8240,19 @@ impl Builder {
                         .map(|resolution| resolution.targets)
                         .unwrap_or_default()
                 };
+                if targets.is_empty() && name == "apply" && *arguments == 1 && qualifier.is_none() {
+                    if let Some((context, receiver)) = &bound {
+                        if let Some((owner, function)) = self.java_ancestor_receiver(
+                            *context,
+                            receiver,
+                            JavaAncestor::External("java::util::function::Function"),
+                            depth + 1,
+                            &mut HashSet::new(),
+                        ) {
+                            return self.java_argument_receiver(owner, &function, 1, depth + 1);
+                        }
+                    }
+                }
                 if targets.is_empty()
                     && name == "verify"
                     && matches!(*arguments, 1 | 2)
