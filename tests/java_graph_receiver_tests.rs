@@ -492,6 +492,21 @@ class Probe {
 }
 
 #[test]
+fn iterator_wildcard_projects_its_upper_bound_to_a_chained_call() {
+    check_direct_callers(
+        r#"interface Cursor<T> extends java.util.Iterator<T> {}
+class Probe {
+ interface Row { String json(); }
+ interface Result { Cursor<? extends Row> rows(); }
+ String entry(Result result) { return result.rows().next().json(); }
+}
+"#,
+        "json",
+        &[("entry", 5)],
+    );
+}
+
+#[test]
 fn incompatible_local_overload_keeps_the_inherited_initializer() {
     check_direct_callers(
         r#"record Item(int leaf) {}

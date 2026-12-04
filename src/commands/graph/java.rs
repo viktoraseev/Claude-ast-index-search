@@ -1241,7 +1241,6 @@ fn generic_receiver_with_ground_target(
             let mut retain_bound = false;
             let argument = if argument.kind() == "wildcard" {
                 retain_bound = !ground_target
-                    && matches!(path.rsplit("::").next(), Some("Class" | "Constructor"))
                     && argument.children(&mut argument.walk()).any(|child| child.kind() == "extends");
                 // An implicitly typed lambda uses the non-wildcard
                 // parameterization of its target functional interface.

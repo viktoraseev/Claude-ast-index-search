@@ -6091,6 +6091,7 @@ impl Builder {
         let (kinds, arity, slot): (&[&str], _, _) = match operation {
             "get" => (&["List"], 1, 0),
             "getFirst" | "getLast" => (&["List"], 0, 0),
+            "next" => (&["Iterator"], 0, 0),
             "forEachRemaining" => (&["Iterator", "Spliterator"], 1, 0),
             "computeIfAbsent" => (&["Map", "HashMap", "LinkedHashMap", "ConcurrentHashMap"], 2, 1),
             _ => (&["List", "Set", "Collection", "Iterable"], 1, 0),
@@ -7894,9 +7895,6 @@ impl Builder {
                         || (name == "join"
                             && kind.as_deref() == Some("CompletableFuture")
                             && *arguments == 0)
-                        || (name == "next"
-                            && kind.as_deref() == Some("Iterator")
-                            && *arguments == 0)
                         || (name == "computeIfAbsent"
                             && Self::java_map_container(kind.as_deref())
                             && *arguments == 2)
@@ -7915,6 +7913,14 @@ impl Builder {
                             ))
                         };
                         return self.java_argument_receiver(context, receiver, index, depth + 1);
+                    }
+                    if name == "next" && *arguments == 0 && kind.as_deref() == Some("Iterator") {
+                        let (owner, element) =
+                            self.java_argument_receiver(context, receiver, 0, depth + 1)?;
+                        return Some((owner, match element {
+                            JavaReceiver::UpperBound(bound) => *bound,
+                            value => value,
+                        }));
                     }
                     if Self::java_map_container(kind.as_deref())
                         && *arguments == 0
@@ -8179,11 +8185,15 @@ impl Builder {
                 }
                 if targets.is_empty()
                     && *arguments == 0
-                    && matches!(name.as_str(), "getFirst" | "getLast")
+                    && matches!(name.as_str(), "getFirst" | "getLast" | "next")
                 {
-                    return self.java_inherited_collection_element(
+                    let (owner, element) = self.java_inherited_collection_element(
                         source, receiver.as_deref()?, name, depth + 1,
-                    );
+                    )?;
+                    return Some((owner, match element {
+                        JavaReceiver::UpperBound(bound) if name == "next" => *bound,
+                        value => value,
+                    }));
                 }
                 let [target] = targets.as_slice() else {
                     return self
