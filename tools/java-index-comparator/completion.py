@@ -50,6 +50,15 @@ def verify(evidence: Path, root: Path, binary: Path) -> dict:
                     java_dependency_snapshots(root, [path for path, _ in dependencies]))
             except (OSError, ToolError, ValueError) as error:
                 raise StaleEvidence('final Java dependency sources cannot be fingerprinted') from error
+        if 'java_lombok_processor' in metadata:
+            from java_structure import lombok_snapshot
+            try:
+                jar, digest = json.loads(metadata['java_lombok_processor'])
+                if not isinstance(jar, str) or not Path(jar).is_absolute() or not isinstance(digest, str):
+                    raise ValueError('invalid Lombok processor snapshot')
+                fingerprints['java_lombok_processor'] = canonical_json(lombok_snapshot(jar))
+            except (OSError, ToolError, TypeError, ValueError) as error:
+                raise StaleEvidence('final Lombok processor cannot be fingerprinted') from error
         for key, value in fingerprints.items():
             if metadata.get(key) != value:
                 raise StaleEvidence('final audit fingerprint changed: ' + key)

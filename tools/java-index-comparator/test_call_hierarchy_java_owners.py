@@ -5,8 +5,8 @@ from unittest.mock import patch
 
 import test_call_hierarchy_contracts as base_contracts
 import call_hierarchy_contracts as contracts
-from common import canonical_json
-from java_structure import structure_server
+from common import ToolError, canonical_json
+from java_structure import lombok_snapshot, structure_server
 from replay import constructor_source_correction
 
 
@@ -638,6 +638,30 @@ class Client {
             self.assertEqual(attribute.call_args.args[1], sorted(sites))
         with patch.object(server, 'source_methods', side_effect=AssertionError('unexpected compiler rerun')):
             self.assertEqual(self.fixture.javac_source_methods('caller/Client.java', sites), bindings)
+
+    def test_lombok_fallback_attributes_only_missing_positions_and_pins_cache(self):
+        source = self.root / 'Probe.java'
+        source.write_text('class Probe { void read() { ordinary(); generated(); } }')
+        jar = self.root / 'lombok.jar'
+        jar.write_bytes(b'processor identity for mocked compiler')
+        self.fixture.lombok = lombok_snapshot(jar)
+        with self.state:
+            self.state.execute("INSERT INTO metadata VALUES ('jdk_fingerprint','test')")
+        sites = {(e['line'], e['column']) for e in self.fixture.structure('Probe.java')
+                 if e.get('usage_kind') == 'call'}
+        first, second = sorted(sites)
+        plain, generated = [{'line': line, 'column': column} for line, column in (first, second)]
+        server = structure_server(self.fixture.database.parent)
+        with patch.object(server, 'source_methods', side_effect=[[plain], [generated]]) as attribute:
+            self.assertEqual(self.fixture.javac_source_methods('Probe.java', sites), [plain, generated])
+            self.assertEqual(attribute.call_count, 2)
+            self.assertEqual(attribute.call_args.args[1], [second])
+            self.assertEqual(attribute.call_args.kwargs, {'lombok': str(jar)})
+        with patch.object(server, 'source_methods', side_effect=AssertionError('unexpected compiler rerun')):
+            self.assertEqual(self.fixture.javac_source_methods('Probe.java', sites), [plain, generated])
+        jar.write_bytes(b'processor changed')
+        with self.assertRaisesRegex(ToolError, 'Lombok processor changed'):
+            self.fixture.javac_source_methods('Probe.java', sites)
 
     def test_javac_diagnostic_limit_does_not_produce_empty_attribution(self):
         source = self.root / 'Probe.java'

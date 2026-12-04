@@ -37,7 +37,7 @@ from common import (
 )
 from build_index import (build_ast_index, capture_binary, freeze_binary,
                          java_dependency_snapshots, prepare_java_dependency_graph)
-from java_structure import encode_structure, jdk_fingerprint, structure_json, structure_server
+from java_structure import encode_structure, jdk_fingerprint, lombok_snapshot, structure_json, structure_server
 from oracle_store import Metrics, OracleStore, Reply, ReplyCache, SCHEMA as ORACLE_SCHEMA
 import mobile_contracts
 import perl_contracts
@@ -595,18 +595,20 @@ class Fixture:
     def __init__(self, root: Path, binary: Path, database: Path, state: sqlite3.Connection, client: Any,
                  *, schedule_followups: bool = True, batch_text: bool = False,
                  symbol_initials: set[str] | None = None, dependency_graph: Path | None = None,
-                 reuse_search_output: bool = False):
+                 reuse_search_output: bool = False, lombok=None):
         self.root, self.binary, self.state, self.client = root, binary, state, client
         client_metrics = getattr(client, 'metrics', None)
         self.metrics = client_metrics if isinstance(client_metrics, Metrics) else Metrics(state)
         self.oracle_store = OracleStore(state, self.metrics)
         self.database = database
         self.dependency_graph = dependency_graph
+        self.lombok = lombok
         structure_digest = file_sha256(Path(__file__).with_name('JavaStructure.java'))
         old_structure = state.execute("SELECT value FROM metadata WHERE key='structure_sha256'").fetchone()
         if old_structure is None or old_structure[0] != structure_digest:
             with state:
                 state.execute('DELETE FROM source_structures')
+                state.execute('DELETE FROM java_call_attribution')
                 state.execute("INSERT OR REPLACE INTO metadata VALUES ('structure_sha256',?)", (structure_digest,))
         self.schedule_followups = schedule_followups
         self._injection_ready = False
@@ -754,6 +756,7 @@ class Fixture:
                     break
                 parts.pop()
         source_roots = sorted(selected)
+        expanded_roots = sorted(selected | model_roots)
         requested = set(positions)
         positions = sorted(requested)
         # Audit and replay databases already pin the source snapshot, dependency
@@ -761,13 +764,23 @@ class Fixture:
         checkpoint = self.state.execute(
             "SELECT 1 FROM metadata WHERE key='jdk_fingerprint'").fetchone()
 
-        def attributed(attempts, roots, *, sparse=False):
+        def attributed(attempts, roots, *, sparse=False, processor=None):
             attribute = getattr(server, attribution)
+            extra = {}
+            if processor is not None:
+                jar, _ = processor
+                if lombok_snapshot(jar) != processor:
+                    raise ToolError('Lombok processor changed during Java attribution')
+                extra['lombok'] = jar
             if not checkpoint:
-                return attribute(path, attempts[-1], roots)
+                return attribute(path, attempts[-1], roots, **extra)
             root_keys = list(map(str, roots))
-            requests = [(sites, stable_id([attribution, str(path), sites, root_keys]))
-                        for sites in attempts]
+            requests = []
+            for sites in attempts:
+                identity = [attribution, str(path), sites, root_keys]
+                if processor is not None:
+                    identity.append(processor)
+                requests.append((sites, stable_id(identity)))
             for _, request_key in requests:
                 cached = self.state.execute(
                     'SELECT bindings_json FROM java_call_attribution WHERE request_key=?',
@@ -777,7 +790,7 @@ class Fixture:
             # Keep large full-file retries out of new sparse requests while
             # still allowing an existing full-file checkpoint to serve them.
             for sites, request_key in requests[-1:] if sparse else requests:
-                bindings = attribute(path, sites, roots)
+                bindings = attribute(path, sites, roots, **extra)
                 if bindings is not None:
                     with self.state:
                         self.state.execute('INSERT OR REPLACE INTO java_call_attribution VALUES (?,?)',
@@ -802,12 +815,23 @@ class Fixture:
         found = [binding for binding in bindings or []
                  if (binding['line'], binding['column']) in requested]
         missing = requested - {(binding['line'], binding['column']) for binding in found}
-        if missing and model_roots - selected:
+        if missing and expanded_roots != source_roots:
             # An imported declaration can expose a type from a different
             # module even when the caller never imports that type itself.
-            expanded = attributed([sorted(missing)], sorted(selected | model_roots))
+            expanded = attributed([sorted(missing)], expanded_roots)
             found.extend(binding for binding in expanded or []
                          if (binding['line'], binding['column']) in missing)
+        if self.lombok:
+            processor_roots = [source_roots]
+            if expanded_roots != source_roots:
+                processor_roots.append(expanded_roots)
+            for roots in processor_roots:
+                missing = requested - {(binding['line'], binding['column']) for binding in found}
+                if not missing:
+                    break
+                generated = attributed([sorted(missing)], roots, processor=self.lombok)
+                found.extend(binding for binding in generated or []
+                             if (binding['line'], binding['column']) in missing)
         return sorted(found, key=lambda binding: (binding['line'], binding['column']))
 
     def javac_this_constructor(self, file: str, line: int, column: int):
@@ -3398,10 +3422,12 @@ def scan_locked(arguments: argparse.Namespace) -> dict[str, Any]:
     text_mode = getattr(arguments, 'text_mode', 'batch')
     dependency_roots = getattr(arguments, 'java_dependency_root', ())
     dependencies = java_dependency_snapshots(root, dependency_roots)
+    lombok = lombok_snapshot(getattr(arguments, 'java_lombok_jar', None))
     jdk = jdk_fingerprint()
     epoch = stable_id({"root": str(root), "snapshot": snapshot, "inventory": inventory_hash, "text_mode": text_mode,
                        "binary": binary_hash, "contract": contract, "jdk": jdk,
                        **({'java_dependency_sources': dependencies} if dependencies else {}),
+                       **({'java_lombok_processor': lombok} if lombok else {}),
                        **({'idea_model': [str(model), model_client.fingerprint]} if model_client else {})})[:20]
     directory = output / epoch
     directory.mkdir(parents=True, exist_ok=True)
@@ -3417,6 +3443,8 @@ def scan_locked(arguments: argparse.Namespace) -> dict[str, Any]:
         }
         if dependencies:
             metadata['java_dependency_sources'] = canonical_json(dependencies)
+        if lombok:
+            metadata['java_lombok_processor'] = canonical_json(lombok)
         if model_client is not None:
             metadata.update(mcp_idea_model=str(model), mcp_idea_model_sha256=model_client.fingerprint)
             metadata['java_model_source_roots'] = canonical_json(sorted(map(str, model_client.java_source_roots)))
@@ -3463,7 +3491,7 @@ def scan_locked(arguments: argparse.Namespace) -> dict[str, Any]:
         candidates = java_identifier_candidates(root)
         fixture = Fixture(root, binary, database, state, InvocationOracle(client, state, metrics=metrics),
                           batch_text=text_mode == 'batch', symbol_initials={name[0] for name in candidates},
-                          dependency_graph=dependency_graph, reuse_search_output=True)
+                          dependency_graph=dependency_graph, reuse_search_output=True, lombok=lombok)
         help_text = run_command([str(binary), "--help"], root, fixture.environment)
         plan(state, source_files, help_text, candidates, root, java_only=True)
         call_hierarchy_contracts.plan_methods(state, root, source_files, fixture.structure)
@@ -3501,6 +3529,8 @@ def scan_locked(arguments: argparse.Namespace) -> dict[str, Any]:
         verify_adapter_snapshot(state, contract, adapter_digest())
         if java_dependency_snapshots(root, dependency_roots) != dependencies:
             raise ToolError('Java dependency sources changed during scan. Evidence is invalid')
+        if lombok and lombok_snapshot(lombok[0]) != lombok:
+            raise ToolError('Lombok processor changed during scan. Evidence is invalid')
         # Source changes invalidate evidence rather than manufacturing defects.
         if source_snapshot(root)[0] != snapshot or mobile_contracts.inventory_snapshot(root) != inventory_hash or file_sha256(binary) != binary_hash:
             raise ToolError("target sources or binary changed while scanning; evidence is invalid")
@@ -3553,6 +3583,8 @@ def main() -> int:
     parser.add_argument("--mcp-idea-model", help="Opened IntelliJ model directory for an external source tree")
     parser.add_argument('--java-dependency-root', action='append', default=[],
                         help='Separate Java source directory used for graph and call-tree resolution')
+    parser.add_argument('--java-lombok-jar', type=Path,
+                        help='Trusted Lombok JAR used to retry unresolved Java source positions')
     parser.add_argument("--timeout", type=float, default=120)
     parser.add_argument('--text-mode', choices=('batch', 'scalar'), default='batch',
                         help='MCP full-line acquisition or legacy per-name searches; native CLI checks stay unchanged')

@@ -18,6 +18,7 @@ import sys
 import time
 
 from common import ToolError, canonical_json, connect, now_ms, stable_id
+from java_structure import lombok_snapshot
 import cycle
 
 
@@ -118,6 +119,9 @@ def evidence_matches_target(evidence, options):
         actual = {root for root, _ in json.loads(metadata.get('java_dependency_sources', '[]'))}
         if actual != set(options['java_dependency_roots']):
             return False
+    lombok = lombok_snapshot(options.get('java_lombok_jar'))
+    if metadata.get('java_lombok_processor') != (canonical_json(lombok) if lombok else None):
+        return False
     return True
 
 
@@ -147,7 +151,7 @@ def target_options(config_path, roots):
         if root not in {str(target) for target in roots} or root in settings:
             raise ToolError('configuration must use a distinct requested project root')
         if not isinstance(options, dict) or set(options) - {
-                'mcp_idea_model', 'java_dependency_roots', 'oracle_evidence', 'text_evidence'}:
+                'mcp_idea_model', 'java_dependency_roots', 'java_lombok_jar', 'oracle_evidence', 'text_evidence'}:
             raise ToolError('invalid per-target option')
         options = dict(options)
         if 'java_dependency_roots' in options:
@@ -157,7 +161,7 @@ def target_options(config_path, roots):
             options['java_dependency_roots'] = [path(item, True) for item in dependencies]
             if len(set(options['java_dependency_roots'])) != len(dependencies):
                 raise ToolError('java_dependency_roots must be distinct')
-        for key in ('mcp_idea_model', 'oracle_evidence', 'text_evidence'):
+        for key in ('mcp_idea_model', 'java_lombok_jar', 'oracle_evidence', 'text_evidence'):
             if key in options:
                 options[key] = path(options[key], key == 'mcp_idea_model')
         settings[root] = options
@@ -175,7 +179,7 @@ def child_command(arguments, target):
     if arguments.agent_timeout is not None:
         command += ['--agent-timeout', str(arguments.agent_timeout)]
     options = getattr(arguments, 'target_options', {}).get(str(root), {})
-    for key in ('mcp_idea_model', 'oracle_evidence', 'text_evidence'):
+    for key in ('mcp_idea_model', 'java_lombok_jar', 'oracle_evidence', 'text_evidence'):
         if key in options:
             command.extend(['--' + key.replace('_', '-'), options[key]])
     for dependency in options.get('java_dependency_roots', ()):
@@ -248,6 +252,9 @@ def run(arguments):
         scopes = {root: {key: options[key] for key in ('mcp_idea_model', 'java_dependency_roots') if key in options}
                   for root, options in arguments.target_options.items()
                   if {'mcp_idea_model', 'java_dependency_roots'}.intersection(options)}
+        for root, options in arguments.target_options.items():
+            if jar := options.get('java_lombok_jar'):
+                scopes.setdefault(root, {})['java_lombok_processor'] = lombok_snapshot(jar)
         identity = canonical_json({'repository': str(repository), 'branch': branch,
                                    'targets': [[str(root), str(child)] for root, child in targets],
                                    **({'target_scopes': scopes} if scopes else {})})

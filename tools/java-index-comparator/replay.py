@@ -19,7 +19,7 @@ from common import (
     stable_id, verify_adapter_snapshot,
 )
 from oracle_store import OracleStore
-from java_structure import jdk_fingerprint, structure_json
+from java_structure import jdk_fingerprint, lombok_snapshot, structure_json
 import mobile_contracts
 import text_snapshot
 import call_hierarchy_contracts
@@ -591,18 +591,21 @@ def seed_native_indexes(evidence, directory, root, snapshot, binary_hash, depend
 def replay(evidence: Path, root: Path, binary: Path, output: Path, limit: int = 100, *,
            mcp_url: str | None = None, oracle_evidence: Path | None = None,
            java_dependency_roots: tuple[Path, ...] = (), case_ids: tuple[str, ...] = (),
-           native_index_evidence: Path | None = None) -> dict:
+           native_index_evidence: Path | None = None, java_lombok_jar: Path | None = None) -> dict:
     case_ids = tuple(sorted(set(case_ids)))
     root, binary, output = root.resolve(), binary.resolve(), output.resolve()
     if output == root or root in output.parents:
         raise ToolError("replay artifacts must be outside the target project")
     dependency_snapshots = java_dependency_snapshots(root, java_dependency_roots)
+    lombok = lombok_snapshot(java_lombok_jar)
     source = connect(evidence, read_only=True)
     archive = None
     batch_source = None
     lock = None
     try:
         metadata = dict(source.execute("SELECT key,value FROM metadata"))
+        if 'java_lombok_processor' in metadata and metadata['java_lombok_processor'] != canonical_json(lombok):
+            raise ToolError('Replay requires the explicitly supplied Lombok processor used by the evidence')
         reject_invalid_adapter_snapshot(metadata)
         snapshot, source_files = source_snapshot(root)
         inventory_hash = mobile_contracts.inventory_snapshot(root)
@@ -629,6 +632,7 @@ def replay(evidence: Path, root: Path, binary: Path, output: Path, limit: int = 
         epoch = stable_id({"evidence": str(evidence.resolve()), "snapshot": snapshot, "inventory": inventory_hash, "binary": binary_hash, "limit": limit,
                            "fixture": contract, "mcp_url": mcp_url, "jdk": jdk,
                            "java_dependency_sources": dependency_snapshots,
+                           **({"java_lombok_processor": lombok} if lombok else {}),
                            "oracle_evidence": str(oracle_evidence.resolve()) if oracle_evidence else None,
                            **({"case_ids": case_ids} if case_ids else {})})[:20]
         directory = output / epoch
@@ -668,6 +672,7 @@ def replay(evidence: Path, root: Path, binary: Path, output: Path, limit: int = 
                     "inventory_sha256": inventory_hash,
                     "audit_scope": metadata.get('audit_scope', 'all'),
                     "java_dependency_sources": canonical_json(dependency_snapshots),
+                    **({"java_lombok_processor": canonical_json(lombok)} if lombok else {}),
                 }.items())
                 state.executemany("INSERT OR REPLACE INTO metadata VALUES (?,?)", (
                     (key, metadata[key]) for key in ('mcp_idea_model', 'mcp_idea_model_sha256',
@@ -715,7 +720,7 @@ def replay(evidence: Path, root: Path, binary: Path, output: Path, limit: int = 
                     snapshot_copied = True
                 if fixture is None:
                     fixture = Fixture(root, binary, database, state, oracle, schedule_followups=False,
-                                      batch_text=batch_text, dependency_graph=dependency_graph)
+                                      batch_text=batch_text, dependency_graph=dependency_graph, lombok=lombok)
                 else:
                     # One immutable source/index session, not one full-project
                     # fingerprint validation per case. Keep each recorded
@@ -785,7 +790,8 @@ def replay(evidence: Path, root: Path, binary: Path, output: Path, limit: int = 
                             refreshed_oracle = oracle_context.enter_context(
                                 ArchiveOracle(archive, check['id'], live, diagnostics=state))
                         refreshed_fixture = Fixture(root, binary, database, state, refreshed_oracle,
-                                                    schedule_followups=False, dependency_graph=dependency_graph)
+                                                    schedule_followups=False, dependency_graph=dependency_graph,
+                                                    lombok=lombok)
                         # Reuse the graph pinned to this replay's source and binary.
                         if check['feature'] in call_hierarchy_contracts.FEATURES | graph_mcp_contracts.FEATURES \
                                 and getattr(fixture, '_call_hierarchy_graph_ready', False):
@@ -816,6 +822,8 @@ def replay(evidence: Path, root: Path, binary: Path, output: Path, limit: int = 
             verify_adapter_snapshot(state, contract, adapter_digest())
             if java_dependency_snapshots(root, java_dependency_roots) != dependency_snapshots:
                 raise ToolError('Java dependency sources changed during replay. Verification is invalid')
+            if lombok and lombok_snapshot(lombok[0]) != lombok:
+                raise ToolError('Lombok processor changed during replay. Verification is invalid')
             if source_snapshot(root)[0] != snapshot or mobile_contracts.inventory_snapshot(root) != inventory_hash or file_sha256(binary) != binary_hash:
                 raise ToolError("sources or binary changed during replay; verification is invalid")
             counts = {row[0]: row[1] for row in state.execute("SELECT verdict,count(*) FROM checks GROUP BY verdict")}
@@ -853,6 +861,7 @@ def main(argv=None):
     parser.add_argument("--oracle-evidence", type=Path, help="Supplemental captured operations from the identical target snapshot")
     parser.add_argument("--java-dependency-root", type=Path, action='append', default=[],
                         help="Attach an explicit Java source directory to the replay graph")
+    parser.add_argument("--java-lombok-jar", type=Path, help="Trusted Lombok JAR for Java source attribution")
     oracle = parser.add_mutually_exclusive_group()
     oracle.add_argument("--mcp-url", help="Read-only oracle for checks requiring new partition/normalization requests")
     oracle.add_argument("--mcp-name", help="Read-only MCP server name from the Codex configuration")
@@ -864,7 +873,7 @@ def main(argv=None):
         result = replay(args.evidence, args.project_root, args.ast_index, args.output_dir, args.limit,
                         mcp_url=mcp_url, oracle_evidence=args.oracle_evidence,
                         java_dependency_roots=tuple(args.java_dependency_root), case_ids=tuple(args.case_id),
-                        native_index_evidence=args.native_index_evidence)
+                        native_index_evidence=args.native_index_evidence, java_lombok_jar=args.java_lombok_jar)
         print(canonical_json(result))
         return 0 if result["verified"] else 1
     except (ToolError, OSError) as error:

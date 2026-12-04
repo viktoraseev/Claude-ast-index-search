@@ -16,6 +16,7 @@ import sys
 from common import ToolError, adapter_digest, discover_mcp_url, canonical_json, connect, file_sha256, now_ms, source_snapshot
 from completion import StaleEvidence, verify as verify_completed_evidence
 from verification_archives import verify_registered
+from java_structure import lombok_snapshot
 
 
 SCHEMA = """
@@ -128,6 +129,8 @@ def scan(arguments: argparse.Namespace) -> dict:
         command.extend(['--mcp-idea-model', model])
     for dependency in getattr(arguments, 'java_dependency_root', ()):
         command.extend(['--java-dependency-root', str(dependency)])
+    if lombok := getattr(arguments, 'java_lombok_jar', None):
+        command.extend(['--java-lombok-jar', str(lombok)])
     for option in ('oracle_evidence', 'text_evidence'):
         if archive := getattr(arguments, option, None):
             command.extend(['--' + option.replace('_', '-'), str(archive)])
@@ -137,7 +140,7 @@ def scan(arguments: argparse.Namespace) -> dict:
 
 
 def replay(evidence: Path, root: Path, binary: Path, output: Path, *, mcp_url: str | None = None,
-           oracle_evidence: Path | None = None, java_dependency_roots=()) -> dict:
+           oracle_evidence: Path | None = None, java_dependency_roots=(), java_lombok_jar=None) -> dict:
     command = [sys.executable, str(Path(__file__).with_name("case_fixture.py")),
                "--evidence", str(evidence), "--project-root", str(root),
                "--ast-index", str(binary), "--output-dir", str(output), "--limit", "100"]
@@ -147,6 +150,8 @@ def replay(evidence: Path, root: Path, binary: Path, output: Path, *, mcp_url: s
         command.extend(["--oracle-evidence", str(oracle_evidence)])
     for dependency in java_dependency_roots:
         command.extend(['--java-dependency-root', str(dependency)])
+    if java_lombok_jar:
+        command.extend(['--java-lombok-jar', str(java_lombok_jar)])
     return command_summary(command, output / "logs", "replay")
 
 
@@ -361,7 +366,13 @@ def seed_summary(evidence: Path, root: Path, binary: Path) -> dict:
 
 def run(arguments: argparse.Namespace) -> int:
     dependencies = getattr(arguments, 'java_dependency_root', ())
-    replay_batch = partial(replay, java_dependency_roots=dependencies) if dependencies else replay
+    lombok = getattr(arguments, 'java_lombok_jar', None)
+    replay_options = {}
+    if dependencies:
+        replay_options['java_dependency_roots'] = dependencies
+    if lombok:
+        replay_options['java_lombok_jar'] = lombok
+    replay_batch = partial(replay, **replay_options) if replay_options else replay
     repository = Path(__file__).resolve().parents[2]
     root = Path(arguments.project_root).expanduser().resolve()
     output = Path(arguments.output_dir).expanduser().resolve()
@@ -382,7 +393,8 @@ def run(arguments: argparse.Namespace) -> int:
         state = connect(output / "cycle.sqlite")
         try:
             state.executescript(SCHEMA)
-            identity = canonical_json({"root": str(root), "repository": str(repository), "branch": branch})
+            identity = canonical_json({"root": str(root), "repository": str(repository), "branch": branch,
+                                       **({"java_lombok_processor": lombok_snapshot(lombok)} if lombok else {})})
             previous = state.execute("SELECT value FROM configuration WHERE key='identity'").fetchone()
             if previous and previous[0] != identity:
                 raise ToolError("artifact directory belongs to a different target or branch")
@@ -441,6 +453,7 @@ def run(arguments: argparse.Namespace) -> int:
                             text_mode=getattr(arguments, 'text_mode', 'batch'),
                             mcp_idea_model=getattr(arguments, 'mcp_idea_model', None),
                             java_dependency_root=dependencies,
+                            java_lombok_jar=lombok,
                             oracle_evidence=getattr(arguments, 'oracle_evidence', None),
                             text_evidence=getattr(arguments, 'text_evidence', None),
                         )
@@ -523,7 +536,7 @@ def run(arguments: argparse.Namespace) -> int:
                         if git(repository, "rev-parse", "HEAD") != row["commit_head"]:
                             raise ToolError("HEAD changed before push")
                         additional = verify_registered(output, root, repository / 'target/release/ast-index',
-                                                       directory / 'registered-prepush', replay)
+                                                       directory / 'registered-prepush', replay_batch)
                         if additional and additional['verified'] is not True:
                             queue_committed_regressions(state, row, json.loads(row['summary_json']),
                                                         additional, row['commit_head'])
@@ -589,6 +602,7 @@ def main() -> int:
     parser.add_argument("--mcp-idea-model", help="Opened IntelliJ model directory for the target")
     parser.add_argument('--java-dependency-root', type=Path, action='append', default=[],
                         help='Separate Java source directory for scan and replay graph resolution')
+    parser.add_argument('--java-lombok-jar', type=Path, help='Trusted Lombok JAR for scan and replay')
     parser.add_argument("--pr-repo", default="defendend/Claude-ast-index-search")
     pr_policy = parser.add_mutually_exclusive_group()
     pr_policy.add_argument('--defer-pr', dest='defer_pr', action='store_true', default=None,

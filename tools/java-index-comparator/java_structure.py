@@ -15,6 +15,15 @@ from collections import OrderedDict
 from common import ToolError, canonical_json, file_sha256, stable_id
 
 
+def lombok_snapshot(argument):
+    if argument is None:
+        return None
+    jar = Path(argument).expanduser().resolve()
+    if not jar.is_file() or jar.suffix.lower() != '.jar':
+        raise ToolError('Lombok processor must be an existing JAR file')
+    return str(jar), file_sha256(jar)
+
+
 @lru_cache(maxsize=1)
 def jdk_fingerprint() -> str:
     tools = {}
@@ -115,16 +124,18 @@ class JavaStructure:
         value = json.loads(result.stdout)
         return value if isinstance(value, dict) else None
 
-    def source_methods(self, path: Path, positions, source_roots):
-        return self._source_calls('--source-methods', path, positions, source_roots)
+    def source_methods(self, path: Path, positions, source_roots, *, lombok=None):
+        return self._source_calls('--source-methods', path, positions, source_roots, lombok=lombok)
 
-    def source_constructors(self, path: Path, positions, source_roots):
-        return self._source_calls('--source-constructors', path, positions, source_roots)
+    def source_constructors(self, path: Path, positions, source_roots, *, lombok=None):
+        return self._source_calls('--source-constructors', path, positions, source_roots, lombok=lombok)
 
-    def _source_calls(self, mode, path: Path, positions, source_roots):
+    def _source_calls(self, mode, path: Path, positions, source_roots, *, lombok=None):
         anchors = ','.join(f'{line}:{column}' for line, column in sorted(set(positions)))
         command = ['java', '-cp', str(self.classes), 'JavaStructure', mode,
                    str(path), anchors, os.pathsep.join(map(str, source_roots))]
+        if lombok is not None:
+            command.append(str(lombok))
         try:
             result = subprocess.run(command, capture_output=True, text=True, timeout=30)
         except subprocess.TimeoutExpired:

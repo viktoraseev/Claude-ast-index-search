@@ -104,6 +104,10 @@ Repeat `--java-dependency-root` with `audit.py`, `case_fixture.py` or `cycle.py`
 attach explicit Java source directories to a separate graph. The graph uses
 their signatures, and caller queries report only main-project files. Audit
 and replay fingerprint these sources and rebuild the graph when they change.
+Pass `--java-lombok-jar` with an explicitly trusted Lombok JAR to retry
+unresolved compiler positions that depend on Lombok-generated declarations.
+The audit records the JAR fingerprint, and replay requires the matching JAR
+to be supplied explicitly.
 
 The cycle driver automates build, audit, agent work, original-batch replay,
 workspace tests, commit and push. It requires a feature branch and a clean
@@ -130,8 +134,8 @@ without launching a duplicate. `--target-output` reuses existing per-folder
 artifacts, and `--defer-pr` verifies the whole set without opening a PR.
 Use `--target-config` for folders that need their own IntelliJ model, Java
 dependency roots, or archives. The JSON file maps project roots to
-`mcp_idea_model`, `java_dependency_roots` (an array), `oracle_evidence`, and
-`text_evidence` options. Relative paths resolve from the configuration file's
+`mcp_idea_model`, `java_dependency_roots` (an array), `java_lombok_jar`,
+`oracle_evidence`, and `text_evidence` options. Relative paths resolve from the configuration file's
 directory. Folders without an entry use the common CLI options.
 The entry point's `--help` lists invocation options. Coordinator artifacts belong
 inside this repository's `.artifacts/`, outside every read-only target folder.

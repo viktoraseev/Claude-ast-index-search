@@ -502,9 +502,10 @@ public class JavaStructure {
     }
 
     public static void main(String[] args) throws Exception {
-        if (args.length == 4 && (args[0].equals("--source-methods") || args[0].equals("--source-constructors"))) {
+        if ((args.length == 4 || args.length == 5)
+                && (args[0].equals("--source-methods") || args[0].equals("--source-constructors"))) {
             System.out.println(sourceCalls(Path.of(args[1]), Set.of(args[2].split(",")), args[3],
-                args[0].equals("--source-constructors")));
+                args[0].equals("--source-constructors"), args.length == 5 ? args[4] : null));
             return;
         }
         if (args.length == 6 && args[0].equals("--this-constructor")) {
@@ -641,15 +642,21 @@ public class JavaStructure {
     }
 
     /** Attribute requested Java call sites in one compilation of the caller. */
-    static String sourceCalls(Path file, Set<String> sites, String sourcePath, boolean constructors) throws IOException {
+    static String sourceCalls(Path file, Set<String> sites, String sourcePath, boolean constructors, String lombok) throws IOException {
         final int maxErrors = 20000;
         var compiler = ToolProvider.getSystemJavaCompiler();
         var diagnostics = new DiagnosticCollector<JavaFileObject>();
         try (var manager = compiler.getStandardFileManager(diagnostics, null, null)) {
             manager.setLocationFromPaths(StandardLocation.CLASS_PATH, List.of());
             manager.setLocationFromPaths(StandardLocation.SOURCE_PATH, List.of());
-            var options = new ArrayList<>(List.of("-proc:none", "-Xmaxerrs", Integer.toString(maxErrors), "--enable-preview",
+            var options = new ArrayList<>(List.of("-Xmaxerrs", Integer.toString(maxErrors), "--enable-preview",
                 "--source", Integer.toString(Runtime.version().feature())));
+            if (lombok == null) {
+                options.add("-proc:none");
+            } else {
+                options.addAll(List.of("-proc:full", "-processorpath", lombok, "-classpath", lombok,
+                    "-processor", "lombok.launch.AnnotationProcessorHider$AnnotationProcessor"));
+            }
             if (!sourcePath.isEmpty()) options.addAll(List.of("-sourcepath", sourcePath));
             var task = (JavacTask) compiler.getTask(null, manager, diagnostics,
                 options, null, manager.getJavaFileObjects(file));
@@ -718,9 +725,12 @@ public class JavaStructure {
                     long line = unit.getLineMap().getLineNumber(caret);
                     long column = sourceColumn(source, caret);
                     if (!sites.contains(line + ":" + column)
-                        || erroneousSpan(unit, positions.getStartPosition(unit, call), positions.getEndPosition(unit, call))
-                        || operands.stream().anyMatch(this::unresolved)) return;
-                    if (!(trees.getElement(getCurrentPath()) instanceof ExecutableElement method)
+                        || erroneousSpan(unit, positions.getStartPosition(unit, call), positions.getEndPosition(unit, call))) return;
+                    // Resolving the selected executable first can finish lazy
+                    // attribution of receivers changed by annotation processing.
+                    var selected = trees.getElement(getCurrentPath());
+                    if (operands.stream().anyMatch(this::unresolved)
+                        || !(selected instanceof ExecutableElement method)
                         || method.getKind() != (constructors ? ElementKind.CONSTRUCTOR : ElementKind.METHOD)
                         || !(method.getEnclosingElement() instanceof TypeElement owner)
                         || owner.asType().getKind() == TypeKind.ERROR
