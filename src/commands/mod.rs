@@ -669,9 +669,13 @@ where
         crate::indexer::find_arc_root(root)
     };
 
-    let first = roots.first().map(PathBuf::as_path).unwrap_or(root);
+    let scope = ConfigScope::load(root);
+    let roots = scope.walk_roots(roots);
+    let Some((first, rest)) = roots.split_first() else {
+        return Ok(());
+    };
     let mut wb = WalkBuilder::new(first);
-    for extra in roots.iter().skip(1) {
+    for extra in rest {
         wb.add(extra);
     }
     let walk_roots: HashSet<PathBuf> = roots.iter().cloned().collect();
@@ -680,6 +684,7 @@ where
         .git_exclude(use_git)
         .filter_entry(move |entry| {
             !crate::indexer::is_excluded_dir(entry)
+                && !scope.excludes(entry)
                 // An explicitly walked nested root has its own depth-zero
                 // entry. Do not also visit it through an ancestor root.
                 && !(entry.depth() > 0 && walk_roots.contains(entry.path()))
@@ -1396,15 +1401,91 @@ where
     })
 }
 
-/// Parallel walker over selected roots, using the indexer's ignore rules.
-/// Unknown or missing subtrees have no walker.
+/// The part of `.ast-index.yaml` that narrows what the indexer walks in the
+/// primary root: the `include` allow-list and the `exclude` patterns. Grep-based
+/// commands apply it too, so a directory left out of the index is not read by
+/// `search` and friends either.
+struct ConfigScope {
+    root: PathBuf,
+    include: Option<Vec<PathBuf>>,
+    exclude: Option<ignore::gitignore::Gitignore>,
+}
+
+impl ConfigScope {
+    fn load(root: &Path) -> Self {
+        let config = crate::indexer::load_config_quiet(root).unwrap_or_default();
+        // A listed directory that does not exist is skipped, as the indexer does.
+        let include = config
+            .include
+            .filter(|dirs| !dirs.is_empty())
+            .map(|dirs| {
+                dirs.iter()
+                    .map(|dir| root.join(dir))
+                    .filter(|dir| dir.is_dir())
+                    .collect()
+            });
+        let exclude = config
+            .exclude
+            .filter(|patterns| !patterns.is_empty())
+            .and_then(|patterns| {
+                let mut builder = ignore::gitignore::GitignoreBuilder::new(root);
+                for pattern in &patterns {
+                    builder.add_line(None, pattern).ok();
+                }
+                builder.build().ok()
+            });
+        Self {
+            root: root.to_path_buf(),
+            include,
+            exclude,
+        }
+    }
+
+    /// `roots` with the primary root replaced by its `include` directories.
+    /// Extra roots are attached explicitly and are walked whole.
+    fn walk_roots(&self, roots: &[PathBuf]) -> Vec<PathBuf> {
+        let mut out = Vec::new();
+        for root in roots {
+            match &self.include {
+                Some(dirs) if *root == self.root => {
+                    for dir in dirs {
+                        if !out.contains(dir) {
+                            out.push(dir.clone());
+                        }
+                    }
+                }
+                _ => {
+                    if !out.contains(root) {
+                        out.push(root.clone());
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    fn excludes(&self, entry: &ignore::DirEntry) -> bool {
+        let Some(matcher) = &self.exclude else {
+            return false;
+        };
+        let path = entry.path();
+        if !path.starts_with(&self.root) {
+            return false;
+        }
+        let is_dir = entry.file_type().is_some_and(|kind| kind.is_dir());
+        matcher.matched(path, is_dir).is_ignore()
+    }
+}
+
+/// Parallel walker over selected roots with the indexer's scope and ignore rules.
 fn project_walker(root: &Path) -> Result<Option<ignore::WalkParallel>> {
     project_walker_in(root, &[])
 }
 
 fn project_walker_in(root: &Path, directories: &[PathBuf]) -> Result<Option<ignore::WalkParallel>> {
-    let roots = project_search_roots(root)?;
-    let Some(first) = roots.first() else {
+    let scope = ConfigScope::load(root);
+    let roots = scope.walk_roots(&project_search_roots(root)?);
+    let Some((first, rest)) = roots.split_first() else {
         return Ok(None);
     };
     let no_ignore = try_is_no_ignore_enabled(root)?;
@@ -1416,7 +1497,7 @@ fn project_walker_in(root: &Path, directories: &[PathBuf]) -> Result<Option<igno
     };
 
     let mut wb = WalkBuilder::new(first);
-    for extra in roots.iter().skip(1) {
+    for extra in rest {
         wb.add(extra);
     }
     let walk_roots: HashSet<PathBuf> = roots.iter().cloned().collect();
@@ -1428,6 +1509,7 @@ fn project_walker_in(root: &Path, directories: &[PathBuf]) -> Result<Option<igno
         .git_exclude(use_git)
         .filter_entry(move |entry| {
             !crate::indexer::is_excluded_dir(entry)
+                && !scope.excludes(entry)
                 && !(entry.depth() > 0 && walk_roots.contains(entry.path()))
                 && (directories.is_empty()
                     || directories.iter().any(|directory| {
