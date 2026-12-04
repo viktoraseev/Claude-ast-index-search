@@ -532,6 +532,23 @@ interface Probe {
 }
 
 #[test]
+fn nested_map_foreach_projects_the_inherited_value_type() {
+    check_direct_callers(
+        r#"interface Mapping<K, V> extends java.util.Map<K, V> {}
+record Stats(int count) { int leaf() { return count; } }
+class Probe {
+ Mapping<Long, Mapping<Long, Stats>> stats;
+ void entry() {
+  stats.forEach((outer, nested) -> nested.forEach((inner, value) -> value.leaf()));
+ }
+}
+"#,
+        "leaf",
+        &[("entry", 5)],
+    );
+}
+
+#[test]
 fn incompatible_local_overload_keeps_the_inherited_initializer() {
     check_direct_callers(
         r#"record Item(int leaf) {}

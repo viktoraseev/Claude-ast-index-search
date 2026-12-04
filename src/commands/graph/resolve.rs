@@ -6097,12 +6097,22 @@ impl Builder {
             "getFirst" | "getLast" => (&["List"], 0, 0),
             "next" => (&["Iterator"], 0, 0),
             "forEachRemaining" => (&["Iterator", "Spliterator"], 1, 0),
+            "map-key" | "map-value" => (
+                &["Map", "HashMap", "LinkedHashMap", "ConcurrentHashMap"],
+                1,
+                usize::from(operation == "map-value"),
+            ),
             "computeIfAbsent" => (&["Map", "HashMap", "LinkedHashMap", "ConcurrentHashMap"], 2, 1),
             _ => (&["List", "Set", "Collection", "Iterable"], 1, 0),
         };
         // An authored member may have a different signature or result type.
+        let member = if matches!(operation, "map-key" | "map-value") {
+            "forEach"
+        } else {
+            operation
+        };
         if !self
-            .java_receiver_members_matching(source, &classes, operation, Some(arity), true, |_| true)
+            .java_receiver_members_matching(source, &classes, member, Some(arity), true, |_| true)
             .is_empty()
         {
             return None;
@@ -7635,7 +7645,7 @@ impl Builder {
                 let Some(kind) = self.java_collection_kind(source, receiver, depth + 1) else {
                     return if matches!(
                         operation.as_str(),
-                        "forEach" | "forEachRemaining" | "iterable-element"
+                        "forEach" | "forEachRemaining" | "iterable-element" | "map-key" | "map-value"
                     ) {
                         self.java_inherited_collection_element(source, receiver, operation, depth + 1)
                     } else {
@@ -7643,7 +7653,8 @@ impl Builder {
                     };
                 };
                 let applicable = match operation.as_str() {
-                    "collector-value" | "map-key" | "map-value" => kind == "Map",
+                    "collector-value" => kind == "Map",
+                    "map-key" | "map-value" => Self::java_map_container(Some(&kind)),
                     "future-element" => kind == "CompletableFuture",
                     "optional-element" => kind == "Optional",
                     "stream-element" => matches!(kind.as_str(), "Stream" | "Optional"),
