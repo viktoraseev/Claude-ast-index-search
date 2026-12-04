@@ -62,6 +62,80 @@ class Probe {
     assert_eq!(calls[0]["confidence"], "local");
 }
 
+#[test]
+fn generic_java_result_keeps_projection_with_an_untyped_independent_argument() {
+    let artifacts = Path::new(env!("CARGO_MANIFEST_DIR")).join(".artifacts/tests");
+    fs::create_dir_all(&artifacts).unwrap();
+    let root = tempfile::tempdir_in(&artifacts).unwrap();
+    let cache = tempfile::tempdir_in(&artifacts).unwrap();
+    fs::create_dir(root.path().join(".git")).unwrap();
+    fs::write(
+        root.path().join("Probe.java"),
+        r#"package fixture;
+import java.util.Optional;
+import java.util.function.Function;
+interface Projector<T> {}
+class IdentityProjector<K, V> implements Projector<V> {}
+interface Items<E> {
+    <B> Items<B> filterMap(Function<? super E, Optional<B>> callback);
+}
+class Entry {
+    static final IdentityProjector<Long, Entry> PROJECTOR = new IdentityProjector<>();
+    String render() { return ""; }
+}
+class OtherEntry {
+    String render() { return ""; }
+}
+class Storage {
+    <T> Items<T> find(String key, Projector<T> projector) { return null; }
+    <T> Items<T> choose(String key, Projector<T> projector) { return null; }
+    Items<OtherEntry> choose(int key, Projector<Entry> projector) { return null; }
+}
+class Probe {
+    Items<String> projected(Storage storage) {
+        return storage.find(System.getenv("KEY"), Entry.PROJECTOR)
+                .filterMap(entry -> Optional.ofNullable(entry.render()));
+    }
+
+    Items<String> uncertain(Storage storage) {
+        return storage.choose(System.getenv("KEY"), Entry.PROJECTOR)
+                .filterMap(entry -> Optional.ofNullable(entry.render()));
+    }
+}
+"#,
+    )
+    .unwrap();
+    run(root.path(), cache.path(), &["rebuild", "--force"]);
+    run(root.path(), cache.path(), &["graph", "build"]);
+    let graph: serde_json::Value = serde_json::from_slice(&run(
+        root.path(),
+        cache.path(),
+        &[
+            "--format",
+            "json",
+            "graph",
+            "dependencies",
+            "fixture.Probe.projected",
+        ],
+    ))
+    .unwrap();
+    let methods: Vec<_> = graph["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|edge| edge["other"]["name"] == "render")
+        .collect();
+    assert_eq!(methods.len(), 1);
+    assert_eq!(methods[0]["other"]["line"], 11);
+    let tree = String::from_utf8(run(
+        root.path(),
+        cache.path(),
+        &["call-tree", "render", "--depth", "1"],
+    ))
+    .unwrap();
+    assert!(!tree.contains("← uncertain ("), "{tree}");
+}
+
 fn run(root: &Path, cache: &Path, args: &[&str]) -> Vec<u8> {
     let binary = std::env::var_os("AST_INDEX_TEST_BINARY")
         .unwrap_or_else(|| env!("CARGO_BIN_EXE_ast-index").into());
