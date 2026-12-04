@@ -175,6 +175,34 @@ class CallHierarchyContractsTests(unittest.TestCase):
         with patch.object(contracts, 'MAX_CALLERS', 0):
             self.assertEqual(self.evaluate()['verdict'], 'unsupported')
 
+    def test_method_declaration_caret_recovers_an_exact_oracle_anchor(self):
+        anchor, = self.state.execute(
+            "SELECT column FROM call_hierarchy_anchors WHERE path='Probe.java' AND name='leaf'"
+        ).fetchone()
+        observed = []
+        valid = True
+
+        def response(tool, request):
+            observed.append((tool, request['column']))
+            if tool == 'ide_find_references':
+                self.assertEqual(request['column'], 2)
+                return self.response(tool, request)
+            if request['column'] == anchor:
+                return {'element': {'file': 'Probe.java', 'line': 2}, 'calls': []}
+            self.assertEqual(request['column'], 2)
+            return {'element': {'file': 'Probe.java', 'line': 3,
+                                'column': anchor if valid else anchor + 1}, 'calls': []}
+
+        self.oracle.call.side_effect = response
+        result = self.evaluate()
+        self.assertEqual(result['verdict'], 'pass', result['error'])
+        self.assertEqual(json.loads(result['expected_json'])['items'], [['Probe.java', 4, 'entry']])
+        self.assertEqual(observed, [
+            ('ide_call_hierarchy', anchor), ('ide_call_hierarchy', 2), ('ide_find_references', 2),
+        ])
+        valid = False
+        self.assertEqual(self.evaluate()['verdict'], 'unsupported')
+
     def test_planning_resume_preserves_ids_and_completed_evidence(self):
         result = self.evaluate()
         self.plan()

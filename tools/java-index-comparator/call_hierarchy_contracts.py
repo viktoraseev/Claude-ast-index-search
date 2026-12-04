@@ -343,13 +343,15 @@ def invocation_owner(path, line, entries):
     return identities.pop()
 
 
-def callable_reference_owners(fixture, check, anchor, contradictions=None):
+def callable_reference_owners(fixture, check, anchor, contradictions=None, *, method_column=None):
     """Normalize selected-callable references using independent JDK invocation syntax."""
     constructor = anchor['kind'] == 'constructor'
     method = anchor['kind'] == 'method'
     usage_anchor = getattr(fixture, '_accessor_reference_anchors', {}).get(
         (anchor['name'], anchor['path'], anchor['line'], anchor['column']))
     reference_path, reference_line, reference_column = usage_anchor or (anchor['path'], anchor['line'], anchor['column'])
+    if method_column is not None:
+        reference_column = method_column
     syntax_kinds = {'constructor_call', 'constructor_reference'} if constructor else {'call', 'method_reference'}
     resolved_kinds = ({'constructor'} if constructor else {'method', 'abstract method'} if method else
                       {'method', 'record component'} if usage_anchor else {'record component'})
@@ -480,11 +482,29 @@ def anchor_owners(fixture, check, anchor, *, exact_member=False, pending_methods
     if any(response.get(flag) for flag in ('stale', 'truncated', 'hasMore', 'nextCursor', 'incomplete')):
         raise UnsupportedHierarchy('MCP call hierarchy response is incomplete')
     selected = response['element']
-    if relative(selected.get('file'), fixture.root) != anchor['path'] or selected.get('line') != anchor['line']:
-        raise UnsupportedHierarchy('MCP selected a different call hierarchy declaration')
     same_line = fixture.state.execute('SELECT column FROM call_hierarchy_anchors '
                                      'WHERE path=? AND line=? AND name=? LIMIT 2',
                                      (anchor['path'], anchor['line'], anchor['name'])).fetchall()
+    if relative(selected.get('file'), fixture.root) != anchor['path'] or selected.get('line') != anchor['line']:
+        # A caret on a method name in an enum constant body can select
+        # the enum constructor. Confirm the original declaration before
+        # using references from an alternate caret.
+        if anchor['kind'] == 'method' and len(same_line) == 1:
+            with (fixture.root / anchor['path']).open(encoding='utf-8') as source:
+                declaration = next(islice(source, anchor['line'] - 1, None), '')
+            column = len(declaration) - len(declaration.lstrip()) + 1
+            if 0 < column < anchor['column']:
+                retry = {**request, 'column': column}
+                response = fixture.client.call('ide_call_hierarchy', retry)
+                fixture.oracle_store.page(check['id'], queries, 'ide_call_hierarchy', retry, response)
+                if isinstance(response, dict) and isinstance(response.get('calls'), list) \
+                        and len(response['calls']) <= MAX_CALLERS \
+                        and not any(response.get(flag) for flag in ('stale', 'truncated', 'hasMore', 'nextCursor', 'incomplete')):
+                    selected = response.get('element')
+                    if isinstance(selected, dict) and relative(selected.get('file'), fixture.root) == anchor['path'] \
+                            and (selected.get('line'), selected.get('column')) == (anchor['line'], anchor['column']):
+                        return callable_reference_owners(fixture, check, anchor, method_column=column), False
+        raise UnsupportedHierarchy('MCP selected a different call hierarchy declaration')
     if len(same_line) > 1 and selected.get('column') != anchor['column']:
         raise UnsupportedHierarchy('same-line callable selection requires exact MCP column')
     if len(response['calls']) > MAX_CALLERS:
