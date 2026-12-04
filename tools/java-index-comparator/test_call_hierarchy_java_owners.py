@@ -608,6 +608,37 @@ class Client {
         with patch.object(server, 'source_methods', side_effect=AssertionError('unexpected compiler rerun')):
             self.assertEqual(self.fixture.javac_source_methods('Probe.java', requested), bindings)
 
+    def test_javac_retries_unbound_sites_with_transitive_model_source_roots(self):
+        api = self.root / 'api'
+        model = self.root / 'model'
+        (api / 'factory').mkdir(parents=True)
+        (model / 'values').mkdir(parents=True)
+        (api / 'factory' / 'Items.java').write_text(
+            'package factory; public class Items { public static values.Item get() { return null; } }'
+        )
+        declaration = model / 'values' / 'Item.java'
+        declaration.write_text('package values; public record Item(int leaf) {}')
+        (self.root / 'caller').mkdir()
+        (self.root / 'caller' / 'Client.java').write_text(
+            'package caller; import factory.Items; class Client { int read() { return Items.get().leaf(); } }'
+        )
+        with self.state:
+            self.state.execute("INSERT INTO metadata VALUES ('jdk_fingerprint','test')")
+            self.state.execute("INSERT INTO metadata VALUES ('java_model_source_roots',?)",
+                               (json.dumps([str(api), str(model)]),))
+        sites = {(entry['line'], entry['column'])
+                 for entry in self.fixture.structure('caller/Client.java') if entry.get('name') == 'leaf'}
+        self.assertEqual(len(sites), 1)
+        server = structure_server(self.fixture.database.parent)
+        with patch.object(server, 'source_methods', wraps=server.source_methods) as attribute:
+            bindings = self.fixture.javac_source_methods('caller/Client.java', sites)
+            self.assertEqual([(binding['file'], binding['name']) for binding in bindings],
+                             [(declaration.as_uri(), 'leaf')])
+            self.assertEqual(attribute.call_count, 2)
+            self.assertEqual(attribute.call_args.args[1], sorted(sites))
+        with patch.object(server, 'source_methods', side_effect=AssertionError('unexpected compiler rerun')):
+            self.assertEqual(self.fixture.javac_source_methods('caller/Client.java', sites), bindings)
+
     def test_javac_diagnostic_limit_does_not_produce_empty_attribution(self):
         source = self.root / 'Probe.java'
         source.write_text('class Probe { void call() { missing(0); } }\n')

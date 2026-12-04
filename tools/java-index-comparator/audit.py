@@ -728,9 +728,11 @@ class Fixture:
         models = self.state.execute("SELECT value FROM metadata WHERE key='java_model_source_roots'").fetchone()
         selected = self.java_dependency_source_roots()
         roots.extend(sorted(selected))
+        model_roots = set()
         if models:
-            roots.extend(Path(item) for item in json.loads(models[0])
-                         if Path(item).resolve().is_relative_to(self.root))
+            model_roots = {Path(item).resolve() for item in json.loads(models[0])
+                           if Path(item).resolve().is_relative_to(self.root)}
+            roots.extend(sorted(model_roots))
         if package.parts and path.parent.parts[-len(package.parts):] == package.parts:
             candidate = path.parents[len(package.parts)]
             if candidate.is_relative_to(self.root):
@@ -758,6 +760,31 @@ class Fixture:
         # roots, adapter and JDK. Fixtures without that identity remain live.
         checkpoint = self.state.execute(
             "SELECT 1 FROM metadata WHERE key='jdk_fingerprint'").fetchone()
+
+        def attributed(attempts, roots, *, sparse=False):
+            attribute = getattr(server, attribution)
+            if not checkpoint:
+                return attribute(path, attempts[-1], roots)
+            root_keys = list(map(str, roots))
+            requests = [(sites, stable_id([attribution, str(path), sites, root_keys]))
+                        for sites in attempts]
+            for _, request_key in requests:
+                cached = self.state.execute(
+                    'SELECT bindings_json FROM java_call_attribution WHERE request_key=?',
+                    (request_key,)).fetchone()
+                if cached is not None:
+                    return json.loads(cached[0])
+            # Keep large full-file retries out of new sparse requests while
+            # still allowing an existing full-file checkpoint to serve them.
+            for sites, request_key in requests[-1:] if sparse else requests:
+                bindings = attribute(path, sites, roots)
+                if bindings is not None:
+                    with self.state:
+                        self.state.execute('INSERT OR REPLACE INTO java_call_attribution VALUES (?,?)',
+                                           (request_key, canonical_json(bindings)))
+                    return bindings
+            return None
+
         if checkpoint:
             # Javac analyzes the entire file even when asked about one site.
             # Capture nearby sites in the same attribution, bounded by argv size.
@@ -767,37 +794,21 @@ class Fixture:
                           if entry.get('usage_kind') in kinds}
             if requested <= file_sites and len(file_sites) <= 2048:
                 positions = sorted(file_sites)
-            attempts = [positions]
-            if len(positions) > len(requested):
-                # If full-file attribution exceeds javac's bound, try the exact sites.
-                attempts.append(sorted(requested))
-            root_keys = list(map(str, source_roots))
-            requests = [(sites, stable_id([attribution, str(path), sites, root_keys]))
-                        for sites in attempts]
-            bindings = None
-            for _, request_key in requests:
-                cached = self.state.execute(
-                    'SELECT bindings_json FROM java_call_attribution WHERE request_key=?',
-                    (request_key,)).fetchone()
-                if cached is not None:
-                    bindings = json.loads(cached[0])
-                    break
-            if bindings is None:
-                # Large files can exceed the compiler deadline while collecting
-                # irrelevant bindings. Reuse an existing full-file checkpoint
-                # but bound the expansion of a new sparse request.
-                attempts_to_run = requests[-1:] if len(positions) > 32 * len(requested) else requests
-                for sites, request_key in attempts_to_run:
-                    bindings = getattr(server, attribution)(path, sites, source_roots)
-                    if bindings is not None:
-                        with self.state:
-                            self.state.execute('INSERT OR REPLACE INTO java_call_attribution VALUES (?,?)',
-                                               (request_key, canonical_json(bindings)))
-                        break
-        else:
-            bindings = getattr(server, attribution)(path, positions, source_roots)
-        return [binding for binding in bindings or []
-                if (binding['line'], binding['column']) in requested]
+        attempts = [positions]
+        if len(positions) > len(requested):
+            # If full-file attribution exceeds javac's bound, try the exact sites.
+            attempts.append(sorted(requested))
+        bindings = attributed(attempts, source_roots, sparse=len(positions) > 32 * len(requested))
+        found = [binding for binding in bindings or []
+                 if (binding['line'], binding['column']) in requested]
+        missing = requested - {(binding['line'], binding['column']) for binding in found}
+        if missing and model_roots - selected:
+            # An imported declaration can expose a type from a different
+            # module even when the caller never imports that type itself.
+            expanded = attributed([sorted(missing)], sorted(selected | model_roots))
+            found.extend(binding for binding in expanded or []
+                         if (binding['line'], binding['column']) in missing)
+        return sorted(found, key=lambda binding: (binding['line'], binding['column']))
 
     def javac_this_constructor(self, file: str, line: int, column: int):
         path = self.root / relative_path(file, self.root)
