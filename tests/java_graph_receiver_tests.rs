@@ -2144,6 +2144,24 @@ class LocalVerify {
 }
 
 #[test]
+fn mockito_in_order_verify_keeps_the_mock_type() {
+    check_direct_callers(
+        r#"import org.mockito.InOrder;
+import static org.mockito.Mockito.inOrder;
+class Mocked { void leaf() {} }
+class Probe {
+ void ordered(Mocked mock) { InOrder order = inOrder(mock); order.verify(mock).leaf(); }
+ void withMode(InOrder order, Mocked mock) { order.verify(mock, null).leaf(); }
+ void unrelated(Other.InOrder order, Mocked mock) { order.verify(mock).leaf(); }
+}
+class Other { static class InOrder { Object verify(Mocked mock) { return null; } } }
+"#,
+        "leaf",
+        &[("ordered", 5), ("withMode", 6)],
+    );
+}
+
+#[test]
 fn a_method_named_like_its_class_is_not_a_constructor() {
     check_direct_callers(
         "class Item {\n void Item() {}\n}\nclass Probe {\n Item create() { return new Item(); }\n java.util.function.Supplier<Item> reference() { return Item::new; }\n}\n",

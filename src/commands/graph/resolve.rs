@@ -6509,10 +6509,22 @@ impl Builder {
                     }))
     }
 
-    fn java_is_mockito_verify(&self, source: u32, receiver: Option<&JavaReceiver>) -> bool {
+    fn java_is_mockito_verify(
+        &self,
+        source: u32,
+        receiver: Option<&JavaReceiver>,
+        depth: usize,
+    ) -> bool {
         const MOCKITO: &str = "org::mockito::Mockito";
         if let Some(receiver) = receiver {
-            return self.java_is_factory(source, receiver, MOCKITO);
+            return self.java_is_factory(source, receiver, MOCKITO)
+                || self.java_value_receiver(source, receiver, depth + 1)
+                    .and_then(|(owner, value)| self.java_declared_receiver(owner, &value, depth + 1))
+                    .and_then(|(owner, value)| match value {
+                        JavaReceiver::Type(path) => self.java_invocation_identity(owner, &path, 0),
+                        _ => None,
+                    })
+                    .as_deref() == Some("org::mockito::InOrder");
         }
         let file = self.syms[source as usize].file;
         let Some(java) = &self.files[file as usize].java else {
@@ -8275,7 +8287,7 @@ impl Builder {
                 if targets.is_empty()
                     && name == "verify"
                     && matches!(*arguments, 1 | 2)
-                    && self.java_is_mockito_verify(source, receiver.as_deref())
+                    && self.java_is_mockito_verify(source, receiver.as_deref(), depth)
                 {
                     return Some((source, first_argument.as_deref()?.clone()));
                 }
