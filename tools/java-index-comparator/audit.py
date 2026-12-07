@@ -881,6 +881,9 @@ class Fixture:
 
     def javac_this_constructor(self, file: str, line: int, column: int):
         path = self.root / relative_path(file, self.root)
+        classpath = tuple(jar for jar, _ in self.java_classpath)
+        if classpath and java_classpath_snapshot(classpath) != self.java_classpath:
+            raise ToolError('Java classpath changed during scan. Evidence is invalid')
         roots = [self.root]
         for entry in self.structure(file):
             qualified = entry.get('qualified_name')
@@ -924,7 +927,7 @@ class Fixture:
                 imported_roots[name.rsplit('.', 1)[-1]] = (
                     imported_roots.get(name.rsplit('.', 1)[-1], set()) | matches_for_import)
                 roots.extend(sorted(matches_for_import))
-        binding = server.this_constructor(path, line, column, list(dict.fromkeys(roots)))
+        binding = server.this_constructor(path, line, column, list(dict.fromkeys(roots)), classpath=classpath)
         if binding is not None or not row:
             return binding
         enclosing_types = [entry for entry in document['entries']
@@ -941,7 +944,7 @@ class Fixture:
             selected.update(imported_roots.get(name, ()))
         if not selected or selected == set(roots):
             return None
-        return server.this_constructor(path, line, column, sorted(selected))
+        return server.this_constructor(path, line, column, sorted(selected), classpath=classpath)
 
     def native_navigation_items(self, items: list[dict[str, Any]]) -> list[dict[str, Any]]:
         excluded = Counter()

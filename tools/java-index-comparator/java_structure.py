@@ -121,9 +121,10 @@ class JavaStructure:
         value = json.loads(result.stdout)
         return value if isinstance(value, dict) else None
 
-    def this_constructor(self, path: Path, line: int, column: int, source_roots):
+    def this_constructor(self, path: Path, line: int, column: int, source_roots, *, classpath=()):
         command = ['java', '-cp', str(self.classes), 'JavaStructure', '--this-constructor',
-                   str(path), str(line), str(column), os.pathsep.join(map(str, source_roots)), '']
+                   str(path), str(line), str(column), os.pathsep.join(map(str, source_roots)),
+                   os.pathsep.join(map(str, classpath))]
         try:
             result = subprocess.run(command, capture_output=True, text=True, timeout=30)
         except subprocess.TimeoutExpired:

@@ -298,8 +298,8 @@ class Probe {
         server = structure_server(self.fixture.database.parent)
         resolve = server.this_constructor
 
-        def constructor(path, line, column, roots):
-            return None if unrelated in roots else resolve(path, line, column, roots)
+        def constructor(path, line, column, roots, *, classpath=()):
+            return None if unrelated in roots else resolve(path, line, column, roots, classpath=classpath)
 
         with patch.object(server, 'this_constructor', side_effect=constructor) as compiler:
             binding = self.fixture.javac_this_constructor('sample/Probe.java', 6, 12)
@@ -742,6 +742,28 @@ class Client {
             stream.write(b'changed')
         with self.assertRaisesRegex(ToolError, 'Java classpath changed'):
             self.fixture.javac_source_methods('Probe.java', sites)
+
+    def test_javac_this_binding_resolves_overload_with_binary_argument(self):
+        dependency = self.root / 'BinaryType.java'
+        dependency.write_text('package deps; public class BinaryType {}')
+        classes = self.root / 'classes'
+        subprocess.run(['javac', '-d', str(classes), str(dependency)], check=True, capture_output=True)
+        jar = self.root / 'dependency.jar'
+        with ZipFile(jar, 'w') as archive:
+            archive.write(classes / 'deps/BinaryType.class', 'deps/BinaryType.class')
+        (self.root / 'Probe.java').write_text(
+            'import deps.BinaryType;\n'
+            'class Probe {\n'
+            ' Probe() { this(new BinaryType()); }\n'
+            ' Probe(BinaryType value) {}\n'
+            ' Probe(String value) {}\n'
+            '}\n'
+        )
+        self.assertIsNone(self.fixture.javac_this_constructor('Probe.java', 3, 12))
+        self.fixture.java_classpath = java_classpath_snapshot([jar])
+        binding = self.fixture.javac_this_constructor('Probe.java', 3, 12)
+        self.assertIsNotNone(binding)
+        self.assertEqual(binding['first'][0], 4)
 
     def test_javac_diagnostic_limit_does_not_produce_empty_attribution(self):
         source = self.root / 'Probe.java'
