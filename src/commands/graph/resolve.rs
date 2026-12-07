@@ -2549,7 +2549,13 @@ impl Builder {
             let arguments: Option<Vec<_>> = arguments
                 .into_iter()
                 .map(|argument| {
-                    self.java_invocation_identity_at(context, argument, depth + 1, position)
+                    // A wildcard is part of a parameterized type's identity.
+                    // A bare "?" still cannot identify an invocation argument.
+                    if argument == "?" {
+                        Some("?".to_owned())
+                    } else {
+                        self.java_invocation_identity_at(context, argument, depth + 1, position)
+                    }
                 })
                 .collect();
             return Some(format!(

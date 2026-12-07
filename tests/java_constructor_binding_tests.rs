@@ -19,6 +19,17 @@ fn string_literal_does_not_bind_a_project_class_named_string() {
     );
 }
 
+#[test]
+fn generic_factory_uses_constructor_target_type_with_nested_wildcards() {
+    check_constructor_binding(
+        "class Item {\n Item(Group<Metric<?, ?>> value) {}\n Item(Items<Metric<?, ?>> value) {}\n}\n\
+         interface Group<T> {}\ninterface Items<T> {}\ninterface Metric<A, B> {}\n\
+         class Count implements Metric<String, String> {}\n\
+         class Factory { static <T> Items<T> list(T value) { return null; } }\n\
+         class Probe { Item create() { return new Item(Factory.list(new Count())); } }\n",
+    );
+}
+
 fn check_constructor_binding(source: &str) {
     let artifacts = Path::new(env!("CARGO_MANIFEST_DIR")).join(".artifacts/tests");
     fs::create_dir_all(&artifacts).unwrap();
@@ -73,12 +84,12 @@ fn check_constructor_binding(source: &str) {
         !items.iter().any(|row| row["other"]["kind"] == "function"
             && row["other"]["name"] == "Item"
             && row["other"]["line"] == 2),
-        "String literal must not confidently resolve to the incompatible constructor"
+        "the argument must not resolve to the incompatible constructor"
     );
     assert!(
         items.iter().any(|row| row["other"]["kind"] == "function"
             && row["other"]["name"] == "Item"
             && row["other"]["line"] == 3),
-        "the matching String constructor dependency must survive the fix"
+        "the matching constructor dependency must survive the fix"
     );
 }
