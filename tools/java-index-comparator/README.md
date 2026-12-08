@@ -133,8 +133,16 @@ If IntelliJ text search cannot read the external source tree, pass
 `--mcp-text-mirror` with a subdirectory of the opened model containing copies of
 the Java sources at their original project-relative paths. Keep the mirror
 outside the model's Java source roots so semantic searches only index the
-originals. The audit checks the inventory and contents against the source
-snapshot and records the mirror path for live replay.
+originals. For a separate model, prepare the mirror with this command.
+
+```sh
+python3 tools/java-index-comparator/prepare_text_mirror.py \
+  --project-root SOURCE --mcp-idea-model MODEL
+```
+
+Pass the reported directory to `--mcp-text-mirror`. The audit checks the
+inventory and contents against the source snapshot and records the mirror
+path for live replay.
 
 For several folders, use `cycle_projects.py` with one `--project-root` per folder
 in the desired repair order. All folders must pass at the same commit before one
