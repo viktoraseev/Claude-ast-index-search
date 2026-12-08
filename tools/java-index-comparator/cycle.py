@@ -127,6 +127,8 @@ def scan(arguments: argparse.Namespace) -> dict:
         command.extend(["--mcp-url", arguments.mcp_url])
     if model := getattr(arguments, 'mcp_idea_model', None):
         command.extend(['--mcp-idea-model', model])
+    if mirror := getattr(arguments, 'mcp_text_mirror', None):
+        command.extend(['--mcp-text-mirror', mirror])
     for dependency in getattr(arguments, 'java_dependency_root', ()):
         command.extend(['--java-dependency-root', str(dependency)])
     if lombok := getattr(arguments, 'java_lombok_jar', None):
@@ -462,6 +464,7 @@ def run(arguments: argparse.Namespace) -> int:
                             timeout=arguments.timeout, case_limit=None, problem_limit=100,
                             text_mode=getattr(arguments, 'text_mode', 'batch'),
                             mcp_idea_model=getattr(arguments, 'mcp_idea_model', None),
+                            mcp_text_mirror=getattr(arguments, 'mcp_text_mirror', None),
                             java_dependency_root=dependencies,
                             java_lombok_jar=lombok,
                             java_classpath_jar=classpath_jars,
@@ -611,6 +614,7 @@ def main() -> int:
     parser.add_argument("--mcp-url")
     parser.add_argument("--mcp-name", default="intellij-index")
     parser.add_argument("--mcp-idea-model", help="Opened IntelliJ model directory for the target")
+    parser.add_argument("--mcp-text-mirror", help="Directory inside the IntelliJ model containing copies of the Java sources")
     parser.add_argument('--java-dependency-root', type=Path, action='append', default=[],
                         help='Separate Java source directory for scan and replay graph resolution')
     parser.add_argument('--java-lombok-jar', type=Path, help='Trusted Lombok JAR for scan and replay')

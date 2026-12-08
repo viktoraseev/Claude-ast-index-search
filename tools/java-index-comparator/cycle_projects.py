@@ -115,6 +115,8 @@ def evidence_matches_target(evidence, options):
         metadata = dict(state.execute('SELECT key,value FROM metadata'))
     if 'mcp_idea_model' in options and metadata.get('mcp_idea_model') != options['mcp_idea_model']:
         return False
+    if metadata.get('mcp_text_mirror') != options.get('mcp_text_mirror'):
+        return False
     if 'java_dependency_roots' in options:
         actual = {root for root, _ in json.loads(metadata.get('java_dependency_sources', '[]'))}
         if actual != set(options['java_dependency_roots']):
@@ -154,7 +156,7 @@ def target_options(config_path, roots):
         if root not in {str(target) for target in roots} or root in settings:
             raise ToolError('configuration must use a distinct requested project root')
         if not isinstance(options, dict) or set(options) - {
-                'mcp_idea_model', 'java_dependency_roots', 'java_lombok_jar', 'java_classpath_jars',
+                'mcp_idea_model', 'mcp_text_mirror', 'java_dependency_roots', 'java_lombok_jar', 'java_classpath_jars',
                 'oracle_evidence', 'text_evidence'}:
             raise ToolError('invalid per-target option')
         options = dict(options)
@@ -170,9 +172,11 @@ def target_options(config_path, roots):
             if not isinstance(jars, list):
                 raise ToolError('java_classpath_jars must be a list of JAR files')
             options['java_classpath_jars'] = [path(item, False) for item in jars]
-        for key in ('mcp_idea_model', 'java_lombok_jar', 'oracle_evidence', 'text_evidence'):
+        for key in ('mcp_idea_model', 'mcp_text_mirror', 'java_lombok_jar', 'oracle_evidence', 'text_evidence'):
             if key in options:
-                options[key] = path(options[key], key == 'mcp_idea_model')
+                options[key] = path(options[key], key in {'mcp_idea_model', 'mcp_text_mirror'})
+        if 'mcp_text_mirror' in options and 'mcp_idea_model' not in options:
+            raise ToolError('mcp_text_mirror requires mcp_idea_model')
         settings[root] = options
     return settings
 
@@ -188,7 +192,7 @@ def child_command(arguments, target):
     if arguments.agent_timeout is not None:
         command += ['--agent-timeout', str(arguments.agent_timeout)]
     options = getattr(arguments, 'target_options', {}).get(str(root), {})
-    for key in ('mcp_idea_model', 'java_lombok_jar', 'oracle_evidence', 'text_evidence'):
+    for key in ('mcp_idea_model', 'mcp_text_mirror', 'java_lombok_jar', 'oracle_evidence', 'text_evidence'):
         if key in options:
             command.extend(['--' + key.replace('_', '-'), options[key]])
     for dependency in options.get('java_dependency_roots', ()):
@@ -260,9 +264,10 @@ def run(arguments):
         state = connect(output / 'projects.sqlite')
         stack.callback(state.close)
         state.executescript(SCHEMA)
-        scopes = {root: {key: options[key] for key in ('mcp_idea_model', 'java_dependency_roots') if key in options}
+        scope_keys = {'mcp_idea_model', 'mcp_text_mirror', 'java_dependency_roots'}
+        scopes = {root: {key: options[key] for key in scope_keys if key in options}
                   for root, options in arguments.target_options.items()
-                  if {'mcp_idea_model', 'java_dependency_roots'}.intersection(options)}
+                  if scope_keys.intersection(options)}
         for root, options in arguments.target_options.items():
             if jar := options.get('java_lombok_jar'):
                 scopes.setdefault(root, {})['java_lombok_processor'] = lombok_snapshot(jar)

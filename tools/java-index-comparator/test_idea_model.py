@@ -3,7 +3,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from common import StreamableHttpMcpClient, ToolError
+from common import StreamableHttpMcpClient, ToolError, source_snapshot
 from audit import relative_path, Unsupported
 from call_hierarchy_contracts import UnsupportedHierarchy, relative
 from idea_model import IdeaModelClient
@@ -89,6 +89,40 @@ class IdeaModelClientTest(unittest.TestCase):
             result = self.client().call('ide_search_text', arguments)
         request.assert_called_once_with('ide_search_text', arguments)
         self.assertEqual(result, reply)
+
+    def test_text_mirror_scopes_first_page_and_normalizes_cursor_results(self):
+        source = self.add_module('module')
+        mirror = self.model / 'mirror'
+        copy = mirror / 'module' / source.name
+        copy.parent.mkdir(parents=True)
+        copy.write_bytes(source.read_bytes())
+        client = IdeaModelClient('http://localhost', 10, model=self.model, root=self.root,
+                                 metrics=None, text_mirror=mirror)
+        snapshot = source_snapshot(self.root)[1]
+        client.verify_text_mirror(snapshot)
+        with patch.object(StreamableHttpMcpClient, 'call', side_effect=[
+            {'matches': [{'file': 'mirror/module/Example.java'}], 'nextCursor': 'opaque'},
+            {'matches': [{'file': str(copy)}]},
+            {'matches': [{'file': 'module/Example.java'}]},
+        ]) as request:
+            page = client.call('ide_search_text', {'query': 'example'})
+            request.assert_called_with('ide_search_text', {
+                'project_path': str(self.model), 'query': 'example', 'paths': ['mirror/**'],
+            })
+            self.assertEqual(page['matches'], [{'file': 'module/Example.java'}])
+            page = client.call('ide_search_text', {'cursor': page['nextCursor']})
+            request.assert_called_with('ide_search_text', {
+                'project_path': str(self.model), 'cursor': 'opaque',
+            })
+            self.assertEqual(page['matches'], [{'file': 'module/Example.java'}])
+            with self.assertRaisesRegex(ToolError, 'escaped'):
+                client.call('ide_search_text', {'paths': ['module/Example.java']})
+            request.assert_called_with('ide_search_text', {
+                'project_path': str(self.model), 'paths': ['mirror/module/Example.java'],
+            })
+        copy.write_text('different bytes')
+        with self.assertRaisesRegex(ToolError, 'differs'):
+            client.verify_text_mirror(snapshot)
 
     def test_reference_search_keeps_project_relative_globs(self):
         self.add_module('module')

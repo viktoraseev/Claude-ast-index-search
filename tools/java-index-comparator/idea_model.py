@@ -21,10 +21,16 @@ def model_fingerprint(model):
 
 
 class IdeaModelClient(StreamableHttpMcpClient):
-    def __init__(self, url, timeout, *, model, root, metrics):
+    def __init__(self, url, timeout, *, model, root, metrics, text_mirror=None):
         super().__init__(url, timeout, metrics=metrics)
         self.model = model
         self.root = root
+        self.text_mirror = Path(text_mirror).expanduser().resolve() if text_mirror is not None else None
+        if self.text_mirror is not None and (
+            self.text_mirror == model or not self.text_mirror.is_relative_to(model)
+            or not self.text_mirror.is_dir()
+        ):
+            raise ToolError('IntelliJ text mirror must be a directory inside the model')
         self.roots = {root}
         self.java_source_roots = set()
         files = sorted(model.rglob('*.iml'))
@@ -48,7 +54,48 @@ class IdeaModelClient(StreamableHttpMcpClient):
         self.fingerprint = self.model_fingerprint()
 
     def model_fingerprint(self):
-        return model_fingerprint(self.model)
+        fingerprint = model_fingerprint(self.model)
+        if self.text_mirror is None:
+            return fingerprint
+        return stable_id([fingerprint, self.text_mirror.relative_to(self.model).as_posix()])
+
+    def verify_text_mirror(self, source_files):
+        if self.text_mirror is None:
+            return
+        expected = {entry['path']: entry['sha256'] for entry in source_files}
+        for path in self.text_mirror.rglob('*'):
+            if not path.is_symlink() and path.is_dir():
+                continue
+            relative = path.relative_to(self.text_mirror).as_posix()
+            checksum = expected.pop(relative, None)
+            if (checksum is None or path.is_symlink() or not path.is_file()
+                    or file_sha256(path) != checksum):
+                raise ToolError('IntelliJ text mirror differs from the Java source snapshot')
+        if expected:
+            raise ToolError('IntelliJ text mirror is missing Java source files')
+
+    def mirrored_text_search(self, arguments):
+        prefix = self.text_mirror.relative_to(self.model)
+        request = {**arguments, 'project_path': str(self.model)}
+        if 'cursor' not in request:
+            paths = [Path(path) for path in (request.get('paths') or ['**'])]
+            if any(path.is_absolute() or '..' in path.parts for path in paths):
+                raise ToolError('IntelliJ text mirror paths must be project-relative')
+            request['paths'] = [(prefix / path).as_posix() for path in paths]
+        reply = super().call('ide_search_text', request)
+        matches = reply.get('matches', [])
+        if not isinstance(matches, list):
+            raise ToolError('Invalid IntelliJ text search matches')
+        for item in matches:
+            if not isinstance(item, dict) or not item.get('file') or not isinstance(item['file'], str):
+                raise ToolError('Invalid IntelliJ text search result path')
+            path = Path(item['file'])
+            if not path.is_absolute():
+                path = self.model / path
+            if not path.is_relative_to(self.text_mirror) or '..' in path.parts:
+                raise ToolError('IntelliJ text result escaped the configured mirror')
+            item['file'] = path.relative_to(self.text_mirror).as_posix()
+        return reply
 
     @lru_cache(maxsize=4096)
     def source_path(self, value):
@@ -81,6 +128,8 @@ class IdeaModelClient(StreamableHttpMcpClient):
 
     def call(self, name, arguments):
         if name == 'ide_search_text':
+            if self.text_mirror is not None:
+                return self.mirrored_text_search(arguments)
             # Text searches use the original project-relative filesystem
             # scope. IntelliJ rejects these paths outside the model directory.
             return super().call(name, {**arguments, 'project_path': str(self.root)})

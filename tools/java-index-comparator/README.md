@@ -129,6 +129,13 @@ directory with `--mcp-idea-model` to `audit.py` or `cycle.py`. Keep
 model by its module configuration and translates module-relative paths to source
 paths. Live batch replay uses the same model recorded in the audit evidence.
 
+If IntelliJ text search cannot read the external source tree, pass
+`--mcp-text-mirror` with a subdirectory of the opened model containing copies of
+the Java sources at their original project-relative paths. Keep the mirror
+outside the model's Java source roots so semantic searches only index the
+originals. The audit checks the inventory and contents against the source
+snapshot and records the mirror path for live replay.
+
 For several folders, use `cycle_projects.py` with one `--project-root` per folder
 in the desired repair order. All folders must pass at the same commit before one
 PR is opened. A fix for a later folder makes earlier results obsolete and requires
@@ -137,7 +144,7 @@ without launching a duplicate. `--target-output` reuses existing per-folder
 artifacts, and `--defer-pr` verifies the whole set without opening a PR.
 Use `--target-config` for folders that need their own IntelliJ model, Java
 dependency roots, or archives. The JSON file maps project roots to
-`mcp_idea_model`, `java_dependency_roots` (an array), `java_lombok_jar`, `java_classpath_jars` (an array),
+`mcp_idea_model`, `mcp_text_mirror`, `java_dependency_roots` (an array), `java_lombok_jar`, `java_classpath_jars` (an array),
 `oracle_evidence`, and `text_evidence` options. Relative paths resolve from the configuration file's
 directory. Folders without an entry use the common CLI options.
 The entry point's `--help` lists invocation options. Coordinator artifacts belong

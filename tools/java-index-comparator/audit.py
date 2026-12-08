@@ -3463,10 +3463,15 @@ def scan_locked(arguments: argparse.Namespace) -> dict[str, Any]:
     contract = adapter_digest()
     model_arg = getattr(arguments, 'mcp_idea_model', None)
     model = Path(model_arg).expanduser().resolve() if model_arg else None
+    text_mirror = getattr(arguments, 'mcp_text_mirror', None)
+    if text_mirror is not None and model is None:
+        raise ToolError('--mcp-text-mirror requires --mcp-idea-model')
     model_client = None
     if model is not None:
         from idea_model import IdeaModelClient
-        model_client = IdeaModelClient(url, arguments.timeout, model=model, root=root, metrics=None)
+        model_client = IdeaModelClient(url, arguments.timeout, model=model, root=root, metrics=None,
+                                       text_mirror=text_mirror)
+        model_client.verify_text_mirror(source_files)
     text_mode = getattr(arguments, 'text_mode', 'batch')
     dependency_roots = getattr(arguments, 'java_dependency_root', ())
     dependencies = java_dependency_snapshots(root, dependency_roots)
@@ -3500,6 +3505,8 @@ def scan_locked(arguments: argparse.Namespace) -> dict[str, Any]:
             metadata['java_classpath'] = canonical_json(classpath)
         if model_client is not None:
             metadata.update(mcp_idea_model=str(model), mcp_idea_model_sha256=model_client.fingerprint)
+            if model_client.text_mirror is not None:
+                metadata['mcp_text_mirror'] = str(model_client.text_mirror)
             metadata['java_model_source_roots'] = canonical_json(sorted(map(str, model_client.java_source_roots)))
         with state:
             state.executemany("INSERT OR REPLACE INTO metadata VALUES (?,?)", metadata.items())
@@ -3592,6 +3599,8 @@ def scan_locked(arguments: argparse.Namespace) -> dict[str, Any]:
             raise ToolError("target sources or binary changed while scanning; evidence is invalid")
         if model_client is not None and model_client.model_fingerprint() != model_client.fingerprint:
             raise ToolError("IntelliJ model changed while scanning; evidence is invalid")
+        if model_client is not None:
+            model_client.verify_text_mirror(source_files)
         counts = {row[0]: row[1] for row in state.execute(
             f"SELECT verdict,count(*) FROM checks WHERE status='complete' AND {check_scope} GROUP BY verdict", scope_parameters
         )}
@@ -3637,6 +3646,7 @@ def main() -> int:
     parser.add_argument("--mcp-name", default="intellij-index")
     parser.add_argument("--mcp-url")
     parser.add_argument("--mcp-idea-model", help="Opened IntelliJ model directory for an external source tree")
+    parser.add_argument("--mcp-text-mirror", help="Directory inside the IntelliJ model containing copies of the Java sources")
     parser.add_argument('--java-dependency-root', action='append', default=[],
                         help='Separate Java source directory used for graph and call-tree resolution')
     parser.add_argument('--java-lombok-jar', type=Path,

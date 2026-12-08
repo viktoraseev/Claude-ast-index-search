@@ -682,7 +682,7 @@ def replay(evidence: Path, root: Path, binary: Path, output: Path, limit: int = 
                 }.items())
                 state.executemany("INSERT OR REPLACE INTO metadata VALUES (?,?)", (
                     (key, metadata[key]) for key in ('mcp_idea_model', 'mcp_idea_model_sha256',
-                                                     'mcp_server', 'java_model_source_roots')
+                                                     'mcp_server', 'java_model_source_roots', 'mcp_text_mirror')
                     if key in metadata
                 ))
                 state.executemany("INSERT OR REPLACE INTO coverage VALUES (?,?,?)",
@@ -692,7 +692,9 @@ def replay(evidence: Path, root: Path, binary: Path, output: Path, limit: int = 
                 client = StreamableHttpMcpClient(mcp_url)
                 if model := metadata.get('mcp_idea_model'):
                     from idea_model import IdeaModelClient
-                    client = IdeaModelClient(mcp_url, 120, model=Path(model), root=root, metrics=None)
+                    client = IdeaModelClient(mcp_url, 120, model=Path(model), root=root, metrics=None,
+                                             text_mirror=metadata.get('mcp_text_mirror'))
+                    client.verify_text_mirror(source_files)
                     if client.fingerprint != metadata.get('mcp_idea_model_sha256'):
                         raise ToolError('IntelliJ model differs from captured evidence')
                 server = client.initialize()
@@ -835,6 +837,10 @@ def replay(evidence: Path, root: Path, binary: Path, output: Path, limit: int = 
                 raise ToolError('Java classpath changed during replay. Verification is invalid')
             if source_snapshot(root)[0] != snapshot or mobile_contracts.inventory_snapshot(root) != inventory_hash or file_sha256(binary) != binary_hash:
                 raise ToolError("sources or binary changed during replay; verification is invalid")
+            if mcp_url and metadata.get('mcp_idea_model'):
+                if client.model_fingerprint() != client.fingerprint:
+                    raise ToolError('IntelliJ model changed during replay. Verification is invalid')
+                client.verify_text_mirror(source_files)
             counts = {row[0]: row[1] for row in state.execute("SELECT verdict,count(*) FROM checks GROUP BY verdict")}
             remaining = state.execute("SELECT count(*) FROM checks WHERE status!='complete'").fetchone()[0]
             conflicts = state.execute('SELECT count(*) FROM replay_expectation_conflicts').fetchone()[0]
