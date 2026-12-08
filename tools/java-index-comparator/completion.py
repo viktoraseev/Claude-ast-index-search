@@ -27,15 +27,20 @@ def verify(evidence: Path, root: Path, binary: Path) -> dict:
     try:
         state.execute('BEGIN')
         metadata = dict(state.execute('SELECT key,value FROM metadata'))
-        if {'mcp_idea_model', 'mcp_idea_model_sha256'} & metadata.keys():
-            from idea_model import model_fingerprint
-            model = metadata.get('mcp_idea_model')
-            if not model or not Path(model).is_absolute():
+        if {'mcp_idea_model', 'mcp_idea_model_sha256', 'mcp_text_mirror'} & metadata.keys():
+            from idea_model import model_fingerprint, resolve_text_mirror, verify_text_mirror
+            model_path = metadata.get('mcp_idea_model')
+            if not model_path or not Path(model_path).is_absolute():
                 raise StaleEvidence('final evidence has no absolute IntelliJ model path')
+            model = Path(model_path)
             try:
-                fingerprints['mcp_idea_model_sha256'] = model_fingerprint(Path(model))
+                mirror = None
+                if mirror_path := metadata.get('mcp_text_mirror'):
+                    mirror = resolve_text_mirror(model, mirror_path)
+                    verify_text_mirror(mirror, files)
+                fingerprints['mcp_idea_model_sha256'] = model_fingerprint(model, mirror)
             except (OSError, ToolError) as error:
-                raise StaleEvidence('final IntelliJ model cannot be fingerprinted') from error
+                raise StaleEvidence('final IntelliJ model or text mirror could not be verified') from error
         if 'java_dependency_sources' in metadata:
             from build_index import java_dependency_snapshots
             try:

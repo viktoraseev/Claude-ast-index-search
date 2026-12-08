@@ -8,7 +8,28 @@ from xml.etree import ElementTree
 from common import StreamableHttpMcpClient, ToolError, file_sha256, is_archive_member_path, stable_id
 
 
-def model_fingerprint(model):
+def resolve_text_mirror(model, value):
+    mirror = Path(value).expanduser().resolve()
+    if mirror == model or not mirror.is_relative_to(model) or not mirror.is_dir():
+        raise ToolError('IntelliJ text mirror must be a directory inside the model')
+    return mirror
+
+
+def verify_text_mirror(mirror, source_files):
+    expected = {entry['path']: entry['sha256'] for entry in source_files}
+    for path in mirror.rglob('*'):
+        if not path.is_symlink() and path.is_dir():
+            continue
+        relative = path.relative_to(mirror).as_posix()
+        checksum = expected.pop(relative, None)
+        if (checksum is None or path.is_symlink() or not path.is_file()
+                or file_sha256(path) != checksum):
+            raise ToolError('IntelliJ text mirror differs from the Java source snapshot')
+    if expected:
+        raise ToolError('IntelliJ text mirror is missing Java source files')
+
+
+def model_fingerprint(model, text_mirror=None):
     idea = model / '.idea'
     modules = idea / 'modules.xml'
     if not modules.is_file():
@@ -17,7 +38,10 @@ def model_fingerprint(model):
     files.extend(path for name in ('misc.xml', 'compiler.xml')
                  if (path := idea / name).is_file())
     files.extend(sorted((idea / 'libraries').glob('*.xml')))
-    return stable_id({str(file.relative_to(model)): file_sha256(file) for file in files})
+    fingerprint = stable_id({str(file.relative_to(model)): file_sha256(file) for file in files})
+    if text_mirror is None:
+        return fingerprint
+    return stable_id([fingerprint, text_mirror.relative_to(model).as_posix()])
 
 
 class IdeaModelClient(StreamableHttpMcpClient):
@@ -25,12 +49,7 @@ class IdeaModelClient(StreamableHttpMcpClient):
         super().__init__(url, timeout, metrics=metrics)
         self.model = model
         self.root = root
-        self.text_mirror = Path(text_mirror).expanduser().resolve() if text_mirror is not None else None
-        if self.text_mirror is not None and (
-            self.text_mirror == model or not self.text_mirror.is_relative_to(model)
-            or not self.text_mirror.is_dir()
-        ):
-            raise ToolError('IntelliJ text mirror must be a directory inside the model')
+        self.text_mirror = resolve_text_mirror(model, text_mirror) if text_mirror is not None else None
         self.roots = {root}
         self.java_source_roots = set()
         files = sorted(model.rglob('*.iml'))
@@ -54,25 +73,11 @@ class IdeaModelClient(StreamableHttpMcpClient):
         self.fingerprint = self.model_fingerprint()
 
     def model_fingerprint(self):
-        fingerprint = model_fingerprint(self.model)
-        if self.text_mirror is None:
-            return fingerprint
-        return stable_id([fingerprint, self.text_mirror.relative_to(self.model).as_posix()])
+        return model_fingerprint(self.model, self.text_mirror)
 
     def verify_text_mirror(self, source_files):
-        if self.text_mirror is None:
-            return
-        expected = {entry['path']: entry['sha256'] for entry in source_files}
-        for path in self.text_mirror.rglob('*'):
-            if not path.is_symlink() and path.is_dir():
-                continue
-            relative = path.relative_to(self.text_mirror).as_posix()
-            checksum = expected.pop(relative, None)
-            if (checksum is None or path.is_symlink() or not path.is_file()
-                    or file_sha256(path) != checksum):
-                raise ToolError('IntelliJ text mirror differs from the Java source snapshot')
-        if expected:
-            raise ToolError('IntelliJ text mirror is missing Java source files')
+        if self.text_mirror is not None:
+            verify_text_mirror(self.text_mirror, source_files)
 
     def mirrored_text_search(self, arguments):
         prefix = self.text_mirror.relative_to(self.model)

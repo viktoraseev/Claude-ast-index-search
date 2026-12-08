@@ -104,6 +104,27 @@ class CompletionTests(unittest.TestCase):
         with self.assertRaises(ToolError):
             self.check()
 
+    def test_completed_audit_requires_current_intellij_text_mirror(self):
+        from idea_model import model_fingerprint
+
+        model = self.directory / 'model'
+        (model / '.idea').mkdir(parents=True)
+        (model / '.idea' / 'modules.xml').write_text('<project/>')
+        mirror = model / 'mirror'
+        mirror.mkdir()
+        copy = mirror / 'Example.java'
+        copy.write_bytes((self.root / copy.name).read_bytes())
+        with self.state:
+            self.state.executemany('INSERT INTO metadata VALUES (?,?)', {
+                'mcp_idea_model': str(model),
+                'mcp_idea_model_sha256': model_fingerprint(model, mirror),
+                'mcp_text_mirror': str(mirror),
+            }.items())
+        self.assertTrue(self.check()['verified'])
+        copy.write_text('class Changed {}')
+        with self.assertRaisesRegex(StaleEvidence, 'text mirror'):
+            self.check()
+
     def test_android_target_requires_an_executed_absence_contract(self):
         self.mutate("UPDATE coverage SET status='inapplicable' WHERE feature='xml-usages:target'")
         self.mutate("DELETE FROM checks WHERE feature='xml-usages:target'")
