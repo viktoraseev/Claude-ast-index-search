@@ -144,6 +144,12 @@ Pass the reported directory to `--mcp-text-mirror`. The audit checks the
 inventory and contents against the source snapshot and records the mirror
 path for live replay.
 
+Add `--create-model` to prepare a new IntelliJ project directory with Java
+source roots inferred from package declarations. Open the generated project
+in IntelliJ before starting the audit. For projects that need a dependency
+model, configure it in IntelliJ or pass the corresponding dependency roots
+and classpath to the audit.
+
 For several folders, use `cycle_projects.py` with one `--project-root` per folder
 in the desired repair order. All folders must pass at the same commit before one
 PR is opened. A fix for a later folder makes earlier results obsolete and requires
