@@ -12,6 +12,7 @@ import javax.lang.model.type.TypeVariable;
 import javax.lang.model.type.WildcardType;
 import javax.tools.*;
 import java.io.*;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.*;
 import java.util.*;
 import java.util.regex.*;
@@ -502,6 +503,10 @@ public class JavaStructure {
     }
 
     public static void main(String[] args) throws Exception {
+        if (args.length == 1 && args[0].equals("--source-worker")) {
+            runSourceWorker();
+            return;
+        }
         if ((args.length >= 4 && args.length <= 7)
                 && (args[0].equals("--source-methods") || args[0].equals("--source-constructors"))) {
             System.out.println(sourceCalls(Path.of(args[1]), Set.of(args[2].split(",")), args[3],
@@ -527,6 +532,19 @@ public class JavaStructure {
                 try { System.out.println(parse(Path.of(path))); }
                 catch (Exception error) { System.out.println("{\"error\":\"Independent Java structure parse failed\"}"); }
                 System.out.flush();
+            }
+        }
+    }
+
+    static void runSourceWorker() throws IOException {
+        var decoder = Base64.getDecoder();
+        try (var input = new BufferedReader(new InputStreamReader(System.in, StandardCharsets.UTF_8))) {
+            for (String line; (line = input.readLine()) != null;) {
+                var args = Arrays.stream(line.split("\t", -1))
+                    .map(value -> new String(decoder.decode(value), StandardCharsets.UTF_8))
+                    .toArray(String[]::new);
+                System.out.println(sourceCalls(Path.of(args[1]), Set.of(args[2].split(",")), args[3],
+                    args[0].equals("--source-constructors"), null, "", args[4]));
             }
         }
     }

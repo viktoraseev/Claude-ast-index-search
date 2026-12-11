@@ -1,5 +1,7 @@
 """Independent Java syntax oracle; all generated files stay in private artifacts."""
 import atexit
+from base64 import b64encode
+from contextlib import suppress
 import fcntl
 from functools import lru_cache
 import os
@@ -86,6 +88,8 @@ class JavaStructure:
                         raise ToolError('JDK 17+ is required for independent Java structure checks')
                     os.replace(staging, classes)
         self.classes = classes
+        self.source_worker = None
+        self.worker_requests = 0
         self.process = subprocess.Popen(['java', '-cp', str(classes), 'JavaStructure'],
                                         stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                         stderr=subprocess.DEVNULL, text=True)
@@ -144,11 +148,19 @@ class JavaStructure:
 
     def _source_calls(self, mode, path: Path, positions, source_roots, *, lombok=None, processor_sources=(), classpath=()):
         anchors = ','.join(f'{line}:{column}' for line, column in sorted(set(positions)))
+        roots = os.pathsep.join(map(str, source_roots))
+        jars = os.pathsep.join(map(str, classpath))
+        # Annotation processors can retain state across compiler tasks.
+        if lombok is None and not processor_sources:
+            response = self._worker_source_calls(mode, str(path), anchors, roots, jars)
+            if response:
+                value = json.loads(response)
+                return value if isinstance(value, list) else None
         command = ['java', '-cp', str(self.classes), 'JavaStructure', mode,
-                   str(path), anchors, os.pathsep.join(map(str, source_roots))]
+                   str(path), anchors, roots]
         if classpath:
             command.extend([str(lombok or ''), os.pathsep.join(map(str, processor_sources)),
-                            os.pathsep.join(map(str, classpath))])
+                            jars])
         elif lombok is not None:
             command.append(str(lombok))
             if processor_sources:
@@ -162,8 +174,45 @@ class JavaStructure:
         value = json.loads(result.stdout)
         return value if isinstance(value, list) else None
 
+    def _worker_source_calls(self, *arguments):
+        if self.worker_requests >= 128:
+            self._close_source_worker()
+        if self.source_worker is None:
+            self.source_worker = subprocess.Popen(
+                ['java', '-Xmx512m', '-cp', str(self.classes), 'JavaStructure', '--source-worker'],
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            )
+        worker = self.source_worker
+        try:
+            request = b'\t'.join(b64encode(value.encode('utf-8')) for value in arguments)
+            worker.stdin.write(request + b'\n')
+            worker.stdin.flush()
+            with selectors.DefaultSelector() as ready:
+                ready.register(worker.stdout, selectors.EVENT_READ)
+                response = worker.stdout.readline() if ready.select(timeout=30) else b''
+            if response:
+                self.worker_requests += 1
+                return response
+        except OSError:
+            pass
+        self._close_source_worker()
+        return None
+
+    def _close_source_worker(self):
+        worker = self.source_worker
+        if worker is not None:
+            if worker.poll() is None:
+                worker.kill()
+            worker.wait()
+            with suppress(BrokenPipeError):
+                worker.stdin.close()
+            worker.stdout.close()
+            self.source_worker = None
+            self.worker_requests = 0
+
     def close(self):
         atexit.unregister(self.close)
+        self._close_source_worker()
         if self.process.poll() is None:
             self.process.stdin.close()
             try:

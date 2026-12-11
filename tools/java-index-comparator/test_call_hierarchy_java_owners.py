@@ -610,6 +610,28 @@ class Client {
         with patch.object(server, 'source_methods', side_effect=AssertionError('unexpected compiler rerun')):
             self.assertEqual(self.fixture.javac_source_methods('Probe.java', requested), bindings)
 
+    def test_javac_worker_resolves_each_source_snapshot_and_recovers_after_exit(self):
+        source = self.root / 'Probe.java'
+        server = structure_server(self.fixture.database.parent)
+        bindings = []
+        for owner in ('Alpha', 'LongerOwner'):
+            source.write_text(f'class Probe {{ void run() {{ {owner}.call(); }} }}\n'
+                              f'class {owner} {{ static void call() {{}} }}\n')
+            document = server.read(source, document=True)
+            sites = [(entry['line'], entry['column']) for entry in document['entries']
+                     if entry.get('usage_kind') == 'call']
+            result = server.source_methods(source, sites, [self.root])
+            self.assertEqual(len(result), 1)
+            bindings.append(result)
+        worker = server.source_worker
+        self.assertEqual(server.worker_requests, 2)
+        self.assertNotEqual(*bindings)
+        worker.kill()
+        worker.wait()
+        self.assertEqual(server.source_methods(source, sites, [self.root]), bindings[-1])
+        self.assertEqual(server.source_methods(source, sites, [self.root]), bindings[-1])
+        self.assertIsNot(server.source_worker, worker)
+
     def test_javac_retries_unbound_sites_with_transitive_model_source_roots(self):
         api = self.root / 'api'
         model = self.root / 'model'
