@@ -714,7 +714,7 @@ class Client {
                             ' public int leaf() { return 1; }\n'
                             ' public int changed() { return 1; }\n}\n')
         caller = self.root / 'Probe.java'
-        caller.write_text('import dep.Target; class Probe { '
+        caller.write_text('import dep.Target; interface Marker {} class Probe implements Marker { '
                           'int use(Target value) { return value.generated().leaf() + value.changed(); } }')
         server = structure_server(self.fixture.database.parent)
         positions = {(entry['line'], entry['column']) for entry in server.read(caller)

@@ -155,8 +155,8 @@ class JavaStructure:
 
     def delombok_source_methods(self, caller, positions, source_roots, sources, *, lombok, classpath):
         names = {entry['name'] for entry in self.read(caller)
-                 if (entry['line'], entry['column']) in positions
-                 and entry.get('usage_kind') in {'call', 'method_reference'}}
+                 if entry.get('usage_kind') in {'call', 'method_reference'}
+                 and (entry['line'], entry['column']) in positions}
         bindings = {}
         for source in sources:
             if source.stat().st_size > 1024 * 1024:
