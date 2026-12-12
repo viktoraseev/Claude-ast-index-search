@@ -3556,18 +3556,26 @@ def scan_locked(arguments: argparse.Namespace) -> dict[str, Any]:
         database = directory / "index.sqlite"
         build_ast_index(str(binary), root, database, snapshot, 4, False)
         dependency_graph = prepare_java_dependency_graph(binary, root, database, snapshot, dependencies)
-        candidates = java_identifier_candidates(root)
+        planned = state.execute("SELECT value FROM metadata WHERE key='planned_symbol_initials'").fetchone()
         fixture = Fixture(root, binary, database, state, InvocationOracle(client, state, metrics=metrics),
-                          batch_text=text_mode == 'batch', symbol_initials={name[0] for name in candidates},
+                          batch_text=text_mode == 'batch',
+                          symbol_initials=set(json.loads(planned[0])) if planned else None,
                           dependency_graph=dependency_graph, reuse_search_output=True, lombok=lombok,
                           java_classpath=classpath, source_files=source_files)
-        help_text = run_command([str(binary), "--help"], root, fixture.environment)
-        plan(state, source_files, help_text, candidates, root, java_only=True)
-        call_hierarchy_contracts.plan_methods(state, root, source_files, fixture.structure)
-        graph_mcp_contracts.plan(state)
-        call_tree_mcp_contracts.plan(state)
-        call_tree_acceptance.plan(state, java_only=True)
-        graph_acceptance.plan(state, java_only=True)
+        if planned is None:
+            candidates = java_identifier_candidates(root)
+            fixture.symbol_initials = {name[0] for name in candidates}
+            help_text = run_command([str(binary), "--help"], root, fixture.environment)
+            plan(state, source_files, help_text, candidates, root, java_only=True)
+            call_hierarchy_contracts.plan_methods(state, root, source_files, fixture.structure)
+            graph_mcp_contracts.plan(state)
+            call_tree_mcp_contracts.plan(state)
+            call_tree_acceptance.plan(state, java_only=True)
+            graph_acceptance.plan(state, java_only=True)
+            with state:
+                # The epoch pins the inputs. A partially planned run has no marker.
+                state.execute("INSERT INTO metadata VALUES ('planned_symbol_initials',?)",
+                              (canonical_json(sorted(fixture.symbol_initials)),))
         smoke = getattr(arguments, 'mcp_smoke', False)
         limit = arguments.case_limit or (10 if smoke else None)
         processed = 0
