@@ -4247,7 +4247,28 @@ impl Builder {
                             .get(parameter)
                             .and_then(|(context, bound)| self.java_invocation_conversion_at(
                                 (owner, &ty, None), (*context, bound, None), phase > 0, 0,
-                            )),
+                            ))
+                            .or_else(|| {
+                                // An unbounded variable appearing only as a
+                                // scalar formal can accept the common reference
+                                // supertype of its arguments in fixed arity.
+                                let unconstrained = java.parameter_index(
+                                    &symbol.name, symbol.line, symbol.java_site, parameter,
+                                ).is_some()
+                                    && java.type_bounds(
+                                        &symbol.name, symbol.line, symbol.java_site, parameter,
+                                    ).is_empty()
+                                    && (0..signature.len()).all(|index| {
+                                        java.reference_parameter(
+                                            &symbol.name, symbol.line, symbol.java_site, index,
+                                        ).is_none_or(|formal| {
+                                            matches!(formal, JavaReceiver::Parameter(name) if name == parameter)
+                                                || !Self::java_type_variable_matches(formal, &|name| name == parameter)
+                                        })
+                                    });
+                                (unconstrained && ty != "?")
+                                    .then_some(phase > 0 || !Self::java_primitive(&ty))
+                            }),
                         Some(template @ JavaReceiver::Parameterized { path, .. }) => {
                             let erased = self.java_invocation_conversion_at(
                                 (owner, &ty, None), (target, path, symbol.java_site), phase > 0, 0,

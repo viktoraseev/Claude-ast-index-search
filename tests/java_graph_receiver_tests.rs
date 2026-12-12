@@ -494,6 +494,28 @@ class Probe {
 }
 
 #[test]
+fn nested_lambda_preserves_elements_from_a_fixed_arity_factory_overload() {
+    check_direct_callers(
+        r#"import java.util.function.Function;
+import java.util.concurrent.ExecutorService;
+class Grant { boolean consume() { return true; } }
+interface Values<T> { <R> Values<R> map(Function<? super T, R> mapper); }
+class Factory {
+ static <T> Values<T> list(T first, T second) { return null; }
+ static <T> Values<T> list(T... values) { return null; }
+}
+class Probe {
+ void race(ExecutorService pool, Grant first, Grant second) {
+  Factory.list(first, second).map(instance -> pool.submit(() -> instance.consume()));
+ }
+}
+"#,
+        "consume",
+        &[("race", 10)],
+    );
+}
+
+#[test]
 fn conditional_calls_with_different_vararg_counts_keep_their_shared_target() {
     check_direct_callers(
         r#"import java.util.List;
