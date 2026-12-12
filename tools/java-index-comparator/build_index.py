@@ -10,6 +10,10 @@ import tempfile
 from common import ToolError, connect, file_sha256, source_snapshot, stable_id
 
 
+def native_file_size_limit():
+    return os.environ.get('AST_INDEX_MAX_FILE_SIZE')
+
+
 def java_dependency_snapshots(root: Path, paths) -> list[tuple[str, str]]:
     dependencies = [Path(path).expanduser().resolve(strict=True) for path in paths]
     if any(not path.is_dir() or path.is_relative_to(root) or root.is_relative_to(path)

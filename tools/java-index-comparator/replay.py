@@ -12,7 +12,7 @@ import sys
 
 from audit import Fixture, InvocationOracle, SCHEMA, check_scope_filter
 from build_index import (build_ast_index, capture_binary, copy_native_index, freeze_binary,
-                         java_dependency_snapshots, prepare_java_dependency_graph)
+                         java_dependency_snapshots, native_file_size_limit, prepare_java_dependency_graph)
 from common import (
     McpRemoteError, McpRequestTimeout, StreamableHttpMcpClient, ToolError, adapter_digest, canonical_json,
     connect, discover_mcp_url, file_sha256, oracle_response_id, reject_invalid_adapter_snapshot, source_snapshot,
@@ -573,6 +573,8 @@ def seed_native_indexes(evidence, directory, root, snapshot, binary_hash, depend
                                  ('project_root', 'snapshot_sha256', 'binary_sha256'))
         if project_identity != (str(root), snapshot, binary_hash):
             raise ToolError('native index evidence does not match project, sources or binary')
+        if metadata.get('native_max_file_size') != native_file_size_limit():
+            raise ToolError('native index evidence uses a different AST_INDEX_MAX_FILE_SIZE')
         if not state.execute('SELECT 1 FROM replay_finished LIMIT 1').fetchone():
             raise ToolError('native index evidence requires a completed replay case')
     indexes = [(Path('index.sqlite'), snapshot)]
@@ -634,8 +636,10 @@ def replay(evidence: Path, root: Path, binary: Path, output: Path, limit: int = 
         binary, binary_hash = capture_binary(binary, output / 'binaries')
         contract = adapter_digest()
         jdk = jdk_fingerprint()
+        file_size_limit = native_file_size_limit()
         epoch = stable_id({"evidence": str(evidence.resolve()), "snapshot": snapshot, "inventory": inventory_hash, "binary": binary_hash, "limit": limit,
                            "fixture": contract, "mcp_url": mcp_url, "jdk": jdk,
+                           "native_max_file_size": file_size_limit,
                            "java_dependency_sources": dependency_snapshots,
                            **({"java_lombok_processor": lombok} if lombok else {}),
                            **({"java_classpath": classpath} if classpath else {}),
@@ -678,6 +682,7 @@ def replay(evidence: Path, root: Path, binary: Path, output: Path, limit: int = 
                     "inventory_sha256": inventory_hash,
                     "audit_scope": metadata.get('audit_scope', 'all'),
                     "java_dependency_sources": canonical_json(dependency_snapshots),
+                    **({"native_max_file_size": file_size_limit} if file_size_limit is not None else {}),
                     **({"java_lombok_processor": canonical_json(lombok)} if lombok else {}),
                     **({"java_classpath": canonical_json(classpath)} if classpath else {}),
                 }.items())

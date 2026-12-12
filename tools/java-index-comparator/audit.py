@@ -35,8 +35,8 @@ from common import (
     file_sha256, is_archive_member_path, java_files, oracle_response_id, reject_invalid_adapter_snapshot,
     verify_adapter_snapshot,
 )
-from build_index import (build_ast_index, capture_binary, freeze_binary,
-                         java_dependency_snapshots, prepare_java_dependency_graph)
+from build_index import (build_ast_index, capture_binary, freeze_binary, java_dependency_snapshots,
+                         native_file_size_limit, prepare_java_dependency_graph)
 from java_structure import (encode_structure, java_classpath_snapshot, jdk_fingerprint,
                             lombok_snapshot, structure_json, structure_server)
 from oracle_store import Metrics, OracleStore, Reply, ReplyCache, SCHEMA as ORACLE_SCHEMA
@@ -3483,8 +3483,10 @@ def scan_locked(arguments: argparse.Namespace) -> dict[str, Any]:
     classpath_entries = getattr(arguments, 'java_classpath_jar', ())
     classpath = java_classpath_snapshot(classpath_entries)
     jdk = jdk_fingerprint()
+    file_size_limit = native_file_size_limit()
     epoch = stable_id({"root": str(root), "snapshot": snapshot, "inventory": inventory_hash, "text_mode": text_mode,
                        "binary": binary_hash, "contract": contract, "jdk": jdk,
+                       "native_max_file_size": file_size_limit,
                        **({'java_dependency_sources': dependencies} if dependencies else {}),
                        **({'java_lombok_processor': lombok} if lombok else {}),
                        **({'java_classpath': classpath} if classpath else {}),
@@ -3503,6 +3505,8 @@ def scan_locked(arguments: argparse.Namespace) -> dict[str, Any]:
         }
         if dependencies:
             metadata['java_dependency_sources'] = canonical_json(dependencies)
+        if file_size_limit is not None:
+            metadata['native_max_file_size'] = file_size_limit
         if lombok:
             metadata['java_lombok_processor'] = canonical_json(lombok)
         if classpath:

@@ -6,6 +6,7 @@ import argparse
 import json
 from pathlib import Path
 
+from build_index import native_file_size_limit
 from common import ToolError, adapter_digest, canonical_json, connect, file_sha256, source_snapshot
 from mobile_contracts import inventory_snapshot
 
@@ -27,6 +28,8 @@ def verify(evidence: Path, root: Path, binary: Path) -> dict:
     try:
         state.execute('BEGIN')
         metadata = dict(state.execute('SELECT key,value FROM metadata'))
+        if metadata.get('native_max_file_size') != native_file_size_limit():
+            raise StaleEvidence('native AST_INDEX_MAX_FILE_SIZE differs from the completed audit')
         if {'mcp_idea_model', 'mcp_idea_model_sha256', 'mcp_text_mirror'} & metadata.keys():
             from idea_model import model_fingerprint, resolve_text_mirror, verify_text_mirror
             model_path = metadata.get('mcp_idea_model')

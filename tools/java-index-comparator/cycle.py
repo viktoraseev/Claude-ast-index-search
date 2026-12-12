@@ -13,6 +13,7 @@ import sqlite3
 import subprocess
 import sys
 
+from build_index import native_file_size_limit
 from common import ToolError, adapter_digest, discover_mcp_url, canonical_json, connect, file_sha256, now_ms, source_snapshot
 from completion import StaleEvidence, verify as verify_completed_evidence
 from verification_archives import verify_registered
@@ -361,6 +362,8 @@ def seed_summary(evidence: Path, root: Path, binary: Path) -> dict:
             raise ToolError("seed evidence belongs to a different target or source snapshot")
         if metadata.get("binary_sha256") != file_sha256(binary):
             raise ToolError("seed evidence belongs to a different native binary")
+        if metadata.get("native_max_file_size") != native_file_size_limit():
+            raise ToolError("seed evidence uses a different AST_INDEX_MAX_FILE_SIZE")
         counts = dict(source.execute("SELECT verdict,count(*) FROM checks WHERE status='complete' GROUP BY verdict"))
         if not counts.get("fail") and not counts.get("unsupported"):
             raise ToolError("seed evidence has no recorded repair work")

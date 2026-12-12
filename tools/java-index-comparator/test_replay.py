@@ -31,6 +31,10 @@ class ReplayTests(unittest.TestCase):
         with self.assertRaisesRegex(ToolError, 'does not match'):
             seed_native_indexes(evidence, target, self.root, 'source', 'other-binary', [])
         self.assertFalse(target.exists())
+        with patch.dict(os.environ, {'AST_INDEX_MAX_FILE_SIZE': '4194304'}):
+            with self.assertRaisesRegex(ToolError, 'different AST_INDEX_MAX_FILE_SIZE'):
+                seed_native_indexes(evidence, target, self.root, 'source', 'binary', [])
+        self.assertFalse(target.exists())
         seed_native_indexes(evidence, target, self.root, 'source', 'binary', [])
         self.assertTrue((target / 'index.sqlite').is_file())
         added_dependencies = [(str(self.root / 'dep'), 'digest')]
