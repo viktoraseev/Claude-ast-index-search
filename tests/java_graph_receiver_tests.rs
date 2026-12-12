@@ -494,6 +494,23 @@ class Probe {
 }
 
 #[test]
+fn returned_generic_factory_targets_its_lambda_argument() {
+    check_direct_callers(
+        r#"import java.util.function.UnaryOperator;
+class Stage { Stage complete() { return this; } }
+class Option<T> { static <U> Option<U> of(U value) { return null; } }
+class Probe {
+ Option<UnaryOperator<Stage>> fallback() {
+  return Option.of(stage -> stage.complete());
+ }
+}
+"#,
+        "complete",
+        &[("fallback", 5)],
+    );
+}
+
+#[test]
 fn conditional_lambda_uses_the_declared_functional_interface() {
     check_direct_callers(
         r#"record Sensors(String commonLabels) {}

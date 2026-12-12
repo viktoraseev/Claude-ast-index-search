@@ -258,6 +258,7 @@ pub(super) enum JavaReceiver {
         input: usize,
         inputs: usize,
         class_literals: Vec<Option<String>>,
+        expected_result: Option<Box<JavaReceiver>>,
         enclosing_argument: Option<(Box<JavaReceiver>, usize, bool)>,
         context: Option<Box<JavaReceiver>>,
         library_input: Option<Box<JavaReceiver>>,
@@ -2231,6 +2232,37 @@ fn enclosing_call_argument(
     ))
 }
 
+fn call_result_target(call: Node<'_>, owner: Node<'_>, source: &str) -> Option<Box<JavaReceiver>> {
+    let mut value = call;
+    let mut parent = value.parent()?;
+    while parent.kind() == "parenthesized_expression"
+        || parent.kind() == "ternary_expression"
+            && ["consequence", "alternative"]
+                .iter()
+                .any(|field| parent.child_by_field_name(field) == Some(value))
+    {
+        value = parent;
+        parent = value.parent()?;
+    }
+    let ty = match parent.kind() {
+        "variable_declarator" if parent.child_by_field_name("value") == Some(value) => {
+            parent.parent()?.child_by_field_name("type")?
+        }
+        "return_statement" => {
+            let mut enclosing = parent.parent()?;
+            while enclosing != owner {
+                if matches!(enclosing.kind(), "lambda_expression" | "class_body") {
+                    return None;
+                }
+                enclosing = enclosing.parent()?;
+            }
+            owner.child_by_field_name("type")?
+        }
+        _ => return None,
+    };
+    generic_receiver(ty, owner, source).map(Box::new)
+}
+
 fn expression_receiver(
     node: Node<'_>,
     owner: Node<'_>,
@@ -2362,19 +2394,7 @@ fn expression_receiver(
                                 arguments = arguments.and_then(|node| node.parent());
                             }
                             if let Some(call) = arguments.and_then(|node| node.parent()) {
-                                let mut value = call;
-                                while let Some(parens) = value.parent().filter(|node| {
-                                    node.kind() == "parenthesized_expression"
-                                }) {
-                                    value = parens;
-                                }
-                                let expected = value.parent()
-                                    .filter(|node| node.kind() == "variable_declarator"
-                                        && node.child_by_field_name("value") == Some(value))
-                                    .and_then(|node| node.parent())
-                                    .and_then(|node| node.child_by_field_name("type"))
-                                    .and_then(|ty| generic_receiver(ty, owner, source))
-                                    .map(Box::new);
+                                let expected = call_result_target(call, owner, source);
                                 return JavaReceiver::FunctionalInput {
                                     interface: Box::new(JavaReceiver::CallbackResult {
                                         invocation,
@@ -2449,6 +2469,7 @@ fn expression_receiver(
                                     input: index,
                                     inputs: bindings.len(),
                                     class_literals: class_literal_arguments(delegation, source),
+                                    expected_result: None,
                                     enclosing_argument: None,
                                     context: None,
                                     library_input: None,
@@ -2486,6 +2507,7 @@ fn expression_receiver(
                                     input: index,
                                     inputs: bindings.len(),
                                     class_literals: class_literal_arguments(creation, source),
+                                    expected_result: None,
                                     enclosing_argument: enclosing_call_argument(
                                         creation, owner, source, scopes, depth + 1,
                                     ),
@@ -2521,6 +2543,7 @@ fn expression_receiver(
                                         input: index,
                                         inputs: bindings.len(),
                                         class_literals: class_literal_arguments(invocation, source),
+                                        expected_result: call_result_target(invocation, owner, source),
                                         enclosing_argument: enclosing_call_argument(
                                             invocation, owner, source, scopes, depth + 1,
                                         ),
@@ -2628,6 +2651,7 @@ fn expression_receiver(
                                             class_literals: class_literal_arguments(
                                                 invocation, source,
                                             ),
+                                            expected_result: call_result_target(invocation, owner, source),
                                             enclosing_argument: enclosing_call_argument(
                                                 invocation, owner, source, scopes, depth + 1,
                                             ),
@@ -2761,6 +2785,7 @@ fn expression_receiver(
                                             class_literals: class_literal_arguments(
                                                 invocation, source,
                                             ),
+                                            expected_result: call_result_target(invocation, owner, source),
                                             enclosing_argument: enclosing_call_argument(
                                                 invocation, owner, source, scopes, depth + 1,
                                             ),

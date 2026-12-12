@@ -7445,6 +7445,7 @@ impl Builder {
                 input,
                 inputs,
                 class_literals,
+                expected_result,
                 enclosing_argument,
                 context,
                 library_input,
@@ -7597,15 +7598,20 @@ impl Builder {
                             if candidate_count != 1 || !self.java_has_method_variable(target, callback) {
                                 return None;
                             }
-                            let (invocation, index, constructor) = enclosing_argument.as_ref()?;
                             let template = self.files[symbol.file as usize].java.as_ref()?
                                 .method_result_template(&symbol.name, symbol.line, symbol.java_site)?;
                             if !matches!(template, JavaReceiver::Parameterized { .. }) {
                                 return None;
                             }
-                            let (scope, expected) = self.java_enclosing_argument_type(
-                                source, invocation, *index, *constructor, depth + 1,
-                            )?;
+                            let (scope, expected) = match expected_result.as_deref() {
+                                Some(expected) => (source, expected.clone()),
+                                None => {
+                                    let (invocation, index, constructor) = enclosing_argument.as_ref()?;
+                                    self.java_enclosing_argument_type(
+                                        source, invocation, *index, *constructor, depth + 1,
+                                    )?
+                                }
+                            };
                             let (scope, expected) = self.java_receiver_invocation_type(scope, &expected)?;
                             let identity = self.java_invocation_identity(scope, &expected, 0)?;
                             let mut bindings = JavaResultBindings { types: HashMap::new(), explicit: true };
