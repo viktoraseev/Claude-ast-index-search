@@ -463,6 +463,30 @@ class Probe {
 }
 
 #[test]
+fn one_input_foreach_uses_the_inherited_tuple_element() {
+    check_direct_callers(
+        r#"import java.util.List;
+record Row(int cells) {}
+record Pair<A, B>(A get1, B get2) {}
+interface Callback<A, B> { void apply(A first, B second); }
+abstract class Pairs<A, B> implements List<Pair<A, B>> {
+ void forEach(Callback<A, B> callback) {}
+}
+interface Rows<T> {
+ Pairs<T, Integer> zipWithIndex();
+}
+class Probe {
+ void write(Rows<Row> rows) {
+  rows.zipWithIndex().forEach(pair -> pair.get1().cells());
+ }
+}
+"#,
+        "cells",
+        &[("write", 12)],
+    );
+}
+
+#[test]
 fn inherited_default_method_result_uses_the_declaring_interface_slot() {
     check_direct_callers(
         r#"record Item(int leaf) {}

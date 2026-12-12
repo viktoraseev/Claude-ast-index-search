@@ -6179,9 +6179,29 @@ impl Builder {
         } else {
             operation
         };
-        if !self
+        if self
             .java_receiver_members_matching(source, &classes, member, Some(arity), true, |_| true)
-            .is_empty()
+            .into_iter()
+            .any(|target| {
+                if operation != "forEach" {
+                    return true;
+                }
+                let symbol = &self.syms[target as usize];
+                let callback = self.files[symbol.file as usize].java.as_ref().and_then(|java| {
+                    java.callback_parameter(&symbol.name, symbol.line, symbol.java_site, 0)
+                });
+                let Some(callback) = callback else {
+                    return true;
+                };
+                let forwarded = self.java_forwarded_function_callback(target, callback);
+                let callback = forwarded.as_ref().unwrap_or(callback);
+                let inputs = self.java_functional_arity(target, callback).or_else(|| {
+                    self.java_source_callback_template(target, callback, Some(0), None, depth + 1)
+                        .map(|(_, _, inputs)| inputs)
+                });
+                // A proven different SAM arity cannot shadow Iterable.forEach.
+                inputs.is_none_or(|inputs| inputs == 1)
+            })
         {
             return None;
         }
@@ -7513,6 +7533,15 @@ impl Builder {
                         Some((target, binding))
                     })
                     .collect();
+                if targets.is_empty()
+                    && !constructor
+                    && name == "forEach"
+                    && (*parameter, *arguments, *input, *inputs) == (0, 1, 0, 1)
+                {
+                    return self.java_inherited_collection_element(
+                        source, receiver.as_deref()?, name, depth + 1,
+                    );
+                }
                 if targets.len() > 1 && targets.len() == candidate_count {
                     let (first, (_, binding)) = targets.first()?;
                     let JavaReceiver::Parameter(parameter) = binding else {
