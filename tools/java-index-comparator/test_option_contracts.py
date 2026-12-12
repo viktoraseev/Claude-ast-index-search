@@ -8,7 +8,7 @@ from unittest.mock import patch
 
 from audit import Fixture, SCHEMA, LIVE_FEATURES, plan
 from build_index import build_ast_index
-from common import connect
+from common import connect, source_snapshot
 
 
 class OptionContracts(unittest.TestCase):
@@ -128,12 +128,14 @@ class ExampleExtra { void run() {} }
             try:
                 state.executescript(SCHEMA)
                 plan(state, [{'path': 'Example.java'}], '  class  Find classes', ['Example'], root)
-                fixture = Fixture(root, binary, database, state, None)
+                _, source_files = source_snapshot(root)
+                fixture = Fixture(root, binary, database, state, None, source_files=source_files)
                 for feature in ('symbol:options', 'class:options', 'search:references', 'search:ranking'):
                     with self.subTest(feature=feature):
                         self.assertIn(feature, LIVE_FEATURES)
                         check = state.execute('SELECT * FROM checks WHERE feature=?', (feature,)).fetchone()
-                        fixture.evaluate(check)
+                        with patch('audit.java_files', side_effect=AssertionError('unexpected source walk')):
+                            fixture.evaluate(check)
                         result = state.execute('SELECT verdict,error,diff_json FROM checks WHERE id=?', (check['id'],)).fetchone()
                         self.assertEqual(result[0], 'pass', tuple(result))
                 with native:

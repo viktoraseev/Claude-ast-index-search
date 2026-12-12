@@ -730,7 +730,7 @@ def replay(evidence: Path, root: Path, binary: Path, output: Path, limit: int = 
                 if fixture is None:
                     fixture = Fixture(root, binary, database, state, oracle, schedule_followups=False,
                                       batch_text=batch_text, dependency_graph=dependency_graph, lombok=lombok,
-                                      java_classpath=classpath)
+                                      java_classpath=classpath, source_files=source_files)
                 else:
                     # One immutable source/index session, not one full-project
                     # fingerprint validation per case. Keep each recorded
@@ -801,7 +801,7 @@ def replay(evidence: Path, root: Path, binary: Path, output: Path, limit: int = 
                                 ArchiveOracle(archive, check['id'], live, diagnostics=state))
                         refreshed_fixture = Fixture(root, binary, database, state, refreshed_oracle,
                                                     schedule_followups=False, dependency_graph=dependency_graph,
-                                                    lombok=lombok, java_classpath=classpath)
+                                                    lombok=lombok, java_classpath=classpath, source_files=source_files)
                         # Reuse the graph pinned to this replay's source and binary.
                         if check['feature'] in call_hierarchy_contracts.FEATURES | graph_mcp_contracts.FEATURES \
                                 and getattr(fixture, '_call_hierarchy_graph_ready', False):

@@ -596,7 +596,7 @@ class Fixture:
     def __init__(self, root: Path, binary: Path, database: Path, state: sqlite3.Connection, client: Any,
                  *, schedule_followups: bool = True, batch_text: bool = False,
                  symbol_initials: set[str] | None = None, dependency_graph: Path | None = None,
-                 reuse_search_output: bool = False, lombok=None, java_classpath=()):
+                 reuse_search_output: bool = False, lombok=None, java_classpath=(), source_files=None):
         self.root, self.binary, self.state, self.client = root, binary, state, client
         client_metrics = getattr(client, 'metrics', None)
         self.metrics = client_metrics if isinstance(client_metrics, Metrics) else Metrics(state)
@@ -605,6 +605,7 @@ class Fixture:
         self.dependency_graph = dependency_graph
         self.lombok = lombok
         self.java_classpath = java_classpath
+        self.source_files = source_files
         structure_digest = file_sha256(Path(__file__).with_name('JavaStructure.java'))
         old_structure = state.execute("SELECT value FROM metadata WHERE key='structure_sha256'").fetchone()
         if old_structure is None or old_structure[0] != structure_digest:
@@ -1725,8 +1726,10 @@ class Fixture:
             'SpringBootApplication EnableAutoConfiguration Test BeforeEach AfterEach BeforeAll AfterAll Inject Singleton '
             'Provides Binds Module Data Value Builder AllArgsConstructor NoArgsConstructor Getter Setter Slf4j Log4j2').split())
         entries = []
-        for path in java_files(self.root):
-            relative = path.relative_to(self.root).as_posix()
+        paths = (entry['path'] for entry in self.source_files) if self.source_files is not None else (
+            path.relative_to(self.root).as_posix() for path in java_files(self.root)
+        )
+        for relative in paths:
             if file not in relative:
                 continue
             for item in self.structure(relative):
@@ -3553,7 +3556,7 @@ def scan_locked(arguments: argparse.Namespace) -> dict[str, Any]:
         fixture = Fixture(root, binary, database, state, InvocationOracle(client, state, metrics=metrics),
                           batch_text=text_mode == 'batch', symbol_initials={name[0] for name in candidates},
                           dependency_graph=dependency_graph, reuse_search_output=True, lombok=lombok,
-                          java_classpath=classpath)
+                          java_classpath=classpath, source_files=source_files)
         help_text = run_command([str(binary), "--help"], root, fixture.environment)
         plan(state, source_files, help_text, candidates, root, java_only=True)
         call_hierarchy_contracts.plan_methods(state, root, source_files, fixture.structure)
