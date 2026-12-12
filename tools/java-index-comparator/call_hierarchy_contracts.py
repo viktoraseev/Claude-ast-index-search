@@ -426,27 +426,41 @@ def callable_reference_owners(fixture, check, anchor, contradictions=None, *, me
     return owners
 
 
-def hierarchy_omits_source_owners(fixture, anchor):
+def hierarchy_omits_source_owners(fixture, anchor, field_owners=None):
     """Schedule exact references for field initializers and self-recursion.
 
     Hierarchy views can omit these owners. Independent syntax, rather than
     native edges or a failed comparison, determines the supplemental query.
     """
-    positions = fixture.state.execute('''SELECT DISTINCT path,line FROM call_hierarchy_usage_anchors
-        WHERE name=? ORDER BY path,line''', (anchor['name'],))
+    name = anchor['name']
+    has_field_owner = field_owners.get(name) if field_owners is not None else None
+    if has_field_owner is True:
+        return True
+    if has_field_owner is False:
+        positions = fixture.state.execute('''SELECT DISTINCT path,line FROM call_hierarchy_usage_anchors
+            WHERE name=? AND path=? ORDER BY line''', (name, anchor['path']))
+    else:
+        positions = fixture.state.execute('''SELECT DISTINCT path,line FROM call_hierarchy_usage_anchors
+            WHERE name=? ORDER BY path,line''', (name,))
     previous_path = None
     spans = []
     for count, (path, line) in enumerate(positions):
         if count >= MAX_CALLERS:
             raise UnsupportedHierarchy('hierarchy owner inventory exceeded bounded contract')
         if path != previous_path:
-            spans = [(entry['line'], entry['end_line']) for entry in fixture.structure(path)
-                     if entry['kind'] in {'property', 'constant'}
+            spans = [(entry['line'], entry['end_line'], entry['kind'] in {'property', 'constant'})
+                     for entry in fixture.structure(path)
+                     if (has_field_owner is None and entry['kind'] in {'property', 'constant'})
                      or (path == anchor['path'] and entry['kind'] == 'method'
                          and entry['line'] == anchor['line'] and entry['name'] == anchor['name'])]
             previous_path = path
-        if any(start <= line <= end for start, end in spans):
-            return True
+        for start, end, field in spans:
+            if start <= line <= end:
+                if field and field_owners is not None:
+                    field_owners[name] = True
+                return True
+    if field_owners is not None:
+        field_owners[name] = False
     return False
 
 
@@ -461,7 +475,8 @@ def hierarchy_owner_has_call(fixture, identity, name):
                for entry in entries)
 
 
-def anchor_owners(fixture, check, anchor, *, exact_member=False, pending_methods=None, accessor_probes=None):
+def anchor_owners(fixture, check, anchor, *, exact_member=False, pending_methods=None,
+                  accessor_probes=None, field_owners=None):
     """Bind one callable declaration; never union another same-name member."""
     expected = set()
     queries = fixture.state.execute(
@@ -544,7 +559,7 @@ def anchor_owners(fixture, check, anchor, *, exact_member=False, pending_methods
         if len(expected) > MAX_CALLERS:
             raise UnsupportedHierarchy('MCP caller union exceeds bounded contract')
     if anchor['kind'] in {'constructor', 'accessor'} or narrow_override or exact_member or needs_reference_proof \
-            or hierarchy_omits_source_owners(fixture, anchor):
+            or hierarchy_omits_source_owners(fixture, anchor, field_owners):
         contradictions = {} if anchor['kind'] == 'constructor' else None
         references = callable_reference_owners(fixture, check, anchor, contradictions)
         if contradictions:
@@ -1352,6 +1367,7 @@ def exercise(fixture, check):
     unresolved_source_scope = False
     pending_methods = []
     accessor_probes = None if getattr(fixture, '_legacy_accessor_pages', False) else {}
+    field_owners = {}
     inspected_caller_files = {}
     with fixture.state:
         if accessor_probes is not None:
@@ -1364,7 +1380,7 @@ def exercise(fixture, check):
         'SELECT * FROM call_hierarchy_anchors WHERE name=? ORDER BY path,line,column,kind',
         (check['subject'],)):
         owners, narrow_override = anchor_owners(fixture, check, anchor, pending_methods=pending_methods,
-                                                accessor_probes=accessor_probes)
+                                                accessor_probes=accessor_probes, field_owners=field_owners)
         local_only = all(owner[0] == anchor['path'] for owner in owners)
         if anchor['kind'] == 'constructor' and not constructor_has_lexical_type(fixture, anchor) \
                 and (not owners or local_only and constructor_has_cross_file_sites(fixture, anchor)):

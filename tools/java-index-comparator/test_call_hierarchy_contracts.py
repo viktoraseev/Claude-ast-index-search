@@ -274,6 +274,23 @@ class CallHierarchyContractsTests(unittest.TestCase):
         self.assertEqual(self.oracle.call.call_count, 3)
         self.assertEqual(page, 2)
 
+    def test_cached_absence_of_field_owners_preserves_same_method_recursion(self):
+        self.state.execute(
+            'INSERT INTO call_hierarchy_usage_anchors VALUES (?, ?, ?, ?)',
+            ('recursive', 'Second.java', 5, 9),
+        )
+        entries = [{'kind': 'method', 'name': 'recursive', 'line': 3, 'end_line': 6}]
+        fixture = Mock(state=self.state)
+        fixture.structure.return_value = entries
+        fields = {}
+        self.assertFalse(contracts.hierarchy_omits_source_owners(
+            fixture, {'name': 'recursive', 'path': 'First.java', 'line': 3}, fields,
+        ))
+        self.assertEqual(fields, {'recursive': False})
+        self.assertTrue(contracts.hierarchy_omits_source_owners(
+            fixture, {'name': 'recursive', 'path': 'Second.java', 'line': 3}, fields,
+        ))
+
     def test_accessor_method_reference_in_field_initializer_supplements_a_successful_hierarchy(self):
         (self.root / 'Leaf.java').write_text('record Leaf(int leaf) {}\n')
         (self.root / 'Use.java').write_text('class Use {\n java.util.function.ToIntFunction<Leaf> read = Leaf::leaf;\n}\n')
