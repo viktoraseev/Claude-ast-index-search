@@ -494,6 +494,29 @@ class Probe {
 }
 
 #[test]
+fn nested_map_callback_uses_assignment_and_argument_target_types() {
+    check_direct_callers(
+        r#"import java.util.function.Function;
+class Ad { Ad cloneBuilder() { return this; } }
+interface Values<K, V> {
+ <W> Values<K, W> mapValues(Function<? super V, ? extends W> callback);
+}
+class Probe {
+ void update(Values<Integer, Integer> ids) {
+  Values<Integer, Function<Ad, Ad>> updates = ids.mapValues(id -> ad -> ad.cloneBuilder());
+ }
+ void save(Values<Integer, Function<Ad, Ad>> updates) {}
+ void updateAndSave(Values<Integer, Integer> ids) {
+  save(ids.mapValues(id -> ad -> ad.cloneBuilder()));
+ }
+}
+"#,
+        "cloneBuilder",
+        &[("update", 7), ("updateAndSave", 11)],
+    );
+}
+
+#[test]
 fn nested_href_result_survives_generic_method_reference_factory() {
     check_direct_callers(
         r#"import java.io.Serializable;

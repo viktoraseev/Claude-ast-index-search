@@ -242,6 +242,12 @@ pub(super) enum JavaReceiver {
         index: usize,
         arity: usize,
     },
+    CallbackResult {
+        invocation: Box<JavaReceiver>,
+        parameter: usize,
+        expected: Option<Box<JavaReceiver>>,
+        enclosing_argument: Option<(Box<JavaReceiver>, usize, bool)>,
+    },
     Callback {
         receiver: Option<Box<JavaReceiver>>,
         constructor: bool,
@@ -2339,6 +2345,46 @@ fn expression_receiver(
                             index,
                             arity: bindings.len(),
                         };
+                    }
+                    if let Some(outer) = parent.filter(|parent| {
+                        parent.kind() == "lambda_expression"
+                            && parent.child_by_field_name("body") == Some(expression)
+                    }) {
+                        if let Some((invocation, parameter, false)) =
+                            enclosing_call_argument(outer, owner, source, scopes, depth + 1)
+                        {
+                            let mut arguments = outer.parent();
+                            while arguments.is_some_and(|node| node.kind() == "parenthesized_expression") {
+                                arguments = arguments.and_then(|node| node.parent());
+                            }
+                            if let Some(call) = arguments.and_then(|node| node.parent()) {
+                                let mut value = call;
+                                while let Some(parens) = value.parent().filter(|node| {
+                                    node.kind() == "parenthesized_expression"
+                                }) {
+                                    value = parens;
+                                }
+                                let expected = value.parent()
+                                    .filter(|node| node.kind() == "variable_declarator"
+                                        && node.child_by_field_name("value") == Some(value))
+                                    .and_then(|node| node.parent())
+                                    .and_then(|node| node.child_by_field_name("type"))
+                                    .and_then(|ty| generic_receiver(ty, owner, source))
+                                    .map(Box::new);
+                                return JavaReceiver::FunctionalInput {
+                                    interface: Box::new(JavaReceiver::CallbackResult {
+                                        invocation,
+                                        parameter,
+                                        expected,
+                                        enclosing_argument: enclosing_call_argument(
+                                            call, owner, source, scopes, depth + 1,
+                                        ),
+                                    }),
+                                    index,
+                                    arity: bindings.len(),
+                                };
+                            }
+                        }
                     }
                     if let Some(statement) = parent.filter(|node| {
                         node.kind() == "return_statement"
