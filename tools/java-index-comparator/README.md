@@ -111,6 +111,10 @@ to be supplied explicitly.
 Repeat `--java-classpath-jar` in classpath order when compiler attribution of
 Java source calls requires compiled dependencies. The audit fingerprints the
 JARs and replay verifies the same ordered classpath.
+Set `AST_INDEX_MAX_FILE_SIZE` in bytes when the audit needs to index larger
+Java files, including generated dependency sources. The setting is part of the
+checkpoint identity. Use the same setting to verify completed evidence or to
+reuse native indexes from a saved replay.
 
 The cycle driver automates build, audit, agent work, original-batch replay,
 workspace tests, commit and push. It requires a feature branch and a clean
