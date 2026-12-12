@@ -434,16 +434,18 @@ def hierarchy_omits_source_owners(fixture, anchor):
     """
     positions = fixture.state.execute('''SELECT DISTINCT path,line FROM call_hierarchy_usage_anchors
         WHERE name=? ORDER BY path,line''', (anchor['name'],))
+    previous_path = None
+    spans = []
     for count, (path, line) in enumerate(positions):
         if count >= MAX_CALLERS:
             raise UnsupportedHierarchy('hierarchy owner inventory exceeded bounded contract')
-        entries = fixture.structure(path)
-        if any(entry['kind'] in {'property', 'constant'}
-               and entry['line'] <= line <= entry['end_line'] for entry in entries):
-            return True
-        if path == anchor['path'] and any(entry['kind'] == 'method'
-                and entry['line'] == anchor['line'] and entry['name'] == anchor['name']
-                and entry['line'] <= line <= entry['end_line'] for entry in entries):
+        if path != previous_path:
+            spans = [(entry['line'], entry['end_line']) for entry in fixture.structure(path)
+                     if entry['kind'] in {'property', 'constant'}
+                     or (path == anchor['path'] and entry['kind'] == 'method'
+                         and entry['line'] == anchor['line'] and entry['name'] == anchor['name'])]
+            previous_path = path
+        if any(start <= line <= end for start, end in spans):
             return True
     return False
 
