@@ -890,6 +890,12 @@ class Fixture:
                                        processor_sources=sources)
                 found.extend(binding for binding in generated or []
                              if (binding['line'], binding['column']) in missing)
+            missing = requested - {(binding['line'], binding['column']) for binding in found}
+            if missing and attribution == 'source_methods':
+                local_sources = [source for source in processor_sources if source.resolve().is_relative_to(self.root)]
+                if local_sources:
+                    found.extend(server.delombok_source_methods(path, missing, expanded_roots, local_sources,
+                                                               lombok=self.lombok[0], classpath=classpath))
         return sorted(found, key=lambda binding: (binding['line'], binding['column']))
 
     def javac_this_constructor(self, file: str, line: int, column: int):

@@ -142,6 +142,66 @@ class JavaStructure:
         return self._source_calls('--source-methods', path, positions, source_roots,
                                   lombok=lombok, processor_sources=processor_sources, classpath=classpath)
 
+    def method_identities(self, path, name):
+        command = ['java', '-cp', str(self.classes), 'JavaStructure', '--method-identity', str(path), name]
+        try:
+            result = subprocess.run(command, capture_output=True, timeout=15)
+        except subprocess.TimeoutExpired:
+            return []
+        if result.returncode:
+            return []
+        return [entry for entry in json.loads(result.stdout).get('entries', [])
+                if 'method_identity' in entry]
+
+    def delombok_source_methods(self, caller, positions, source_roots, sources, *, lombok, classpath):
+        names = {entry['name'] for entry in self.read(caller)
+                 if (entry['line'], entry['column']) in positions
+                 and entry.get('usage_kind') in {'call', 'method_reference'}}
+        bindings = {}
+        for source in sources:
+            if source.stat().st_size > 1024 * 1024:
+                continue
+            declarations = {name: self.method_identities(source, name) for name in names}
+            if not any(declarations.values()):
+                continue
+            package = self.read(source, document=True)['package']
+            with tempfile.TemporaryDirectory(prefix='delombok-', dir=self.classes.parent) as directory:
+                root = Path(directory)
+                generated = root.joinpath(*package.split('.'), source.name)
+                generated.parent.mkdir(parents=True, exist_ok=True)
+                command = ['java', '-jar', lombok, 'delombok', '--print', '--sourcepath',
+                           os.pathsep.join(map(str, source_roots)), '--classpath',
+                           os.pathsep.join((lombok, *map(str, classpath))), str(source)]
+                with generated.open('wb') as stdout:
+                    try:
+                        result = subprocess.run(command, stdout=stdout, stderr=subprocess.DEVNULL, timeout=20)
+                    except subprocess.TimeoutExpired:
+                        continue
+                if result.returncode or generated.stat().st_size > 4 * 1024 * 1024:
+                    continue
+                for binding in self.source_methods(caller, positions, [root, *source_roots],
+                                                   classpath=(lombok, *classpath)) or []:
+                    if binding.get('file') != generated.as_uri() or binding['name'] not in declarations:
+                        continue
+                    name = binding['name']
+                    first, last = tuple(binding['first']), tuple(binding['last'])
+                    match = [entry for entry in self.method_identities(generated, name)
+                             if first <= (entry['line'], entry['column']) <= last]
+                    if len(match) != 1:
+                        continue
+                    selected = match[0]
+                    original = [entry for entry in declarations[name]
+                                if (entry.get('qualified_name'), entry['method_identity'])
+                                == (selected.get('qualified_name'), selected['method_identity'])]
+                    if len(original) != 1:
+                        continue
+                    entry = original[0]
+                    anchor = [entry['line'], entry['column']]
+                    remapped = dict(binding, file=source.as_uri(), first=anchor, last=anchor,
+                                    delombok_source_sha256=file_sha256(source))
+                    bindings.setdefault((binding['line'], binding['column']), []).append(remapped)
+        return [matches[0] for matches in bindings.values() if len(matches) == 1]
+
     def source_constructors(self, path: Path, positions, source_roots, *, lombok=None, processor_sources=(), classpath=()):
         return self._source_calls('--source-constructors', path, positions, source_roots,
                                   lombok=lombok, processor_sources=processor_sources, classpath=classpath)

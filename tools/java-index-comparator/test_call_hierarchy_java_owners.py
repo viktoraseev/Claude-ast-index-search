@@ -706,6 +706,37 @@ class Client {
             self.assertEqual([(binding['file'], binding['name']) for binding in second],
                              [(declaration.as_uri(), 'other')])
 
+    def test_delombok_method_binding_maps_only_unchanged_source_declarations(self):
+        dependency = self.root / 'dep'
+        dependency.mkdir()
+        original = dependency / 'Target.java'
+        original.write_text('package dep; public class Target {\n'
+                            ' public int leaf() { return 1; }\n'
+                            ' public int changed() { return 1; }\n}\n')
+        caller = self.root / 'Probe.java'
+        caller.write_text('import dep.Target; class Probe { '
+                          'int use(Target value) { return value.generated().leaf() + value.changed(); } }')
+        server = structure_server(self.fixture.database.parent)
+        positions = {(entry['line'], entry['column']) for entry in server.read(caller)
+                     if entry['name'] in {'leaf', 'changed'}}
+        run = subprocess.run
+
+        def fake_lombok(command, **kwargs):
+            if command[1:3] != ['-jar', str(self.root / 'lombok.jar')]:
+                return run(command, **kwargs)
+            kwargs['stdout'].write(b'package dep; public class Target {\n'
+                                   b' public Target generated() { return this; }\n'
+                                   b' public int leaf() { return 1; }\n'
+                                   b' public int changed() { return 2; }\n}\n')
+            return subprocess.CompletedProcess(command, 0)
+
+        with patch('java_structure.subprocess.run', side_effect=fake_lombok):
+            result = server.delombok_source_methods(caller, positions, [self.root], [original],
+                                                    lombok=str(self.root / 'lombok.jar'), classpath=())
+        anchor = next(entry for entry in server.read(original) if entry['name'] == 'leaf')
+        self.assertEqual([(entry['name'], entry['file'], entry['first']) for entry in result],
+                         [('leaf', original.as_uri(), [anchor['line'], anchor['column']])])
+
     def test_lombok_fallback_attributes_only_missing_positions_and_pins_cache(self):
         source = self.root / 'Probe.java'
         source.write_text('class Probe { void read() { ordinary(); generated(); } }')

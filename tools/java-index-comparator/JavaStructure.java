@@ -45,6 +45,10 @@ public class JavaStructure {
     }
 
     static String parse(Path file) throws Exception {
+        return parse(file, null);
+    }
+
+    static String parse(Path file, String identityName) throws Exception {
         JavaCompiler compiler = ToolProvider.getSystemJavaCompiler();
         if (compiler == null) throw new IllegalStateException("A JDK is required");
         String source = Files.readString(file);
@@ -235,8 +239,17 @@ public class JavaStructure {
                         boolean overrides = tree.getModifiers().getAnnotations().stream()
                             .anyMatch(annotation -> List.of("Override", "java.lang.Override")
                                 .contains(annotation.getAnnotationType().toString()));
+                        String identity = "";
+                        if (name.equals(identityName) && tree.getBody() != null) {
+                            identity = ",\"method_identity\":" + quote(List.of(
+                                tree.getModifiers().getFlags(), tree.getTypeParameters(), tree.getReturnType(),
+                                String.valueOf(tree.getReceiverParameter()), tree.getParameters(),
+                                tree.getThrows(), tree.getBody()).stream()
+                                .map(value -> quote(value.toString()))
+                                .collect(java.util.stream.Collectors.joining(",")));
+                        }
                         emit("method", name, namePosition(tree, name, "\\s*\\("), end(tree),
-                            ",\"overrides\":" + overrides);
+                            ",\"overrides\":" + overrides + identity);
                     }
                     return super.visitMethod(tree, unused);
                 }
@@ -503,6 +516,10 @@ public class JavaStructure {
     }
 
     public static void main(String[] args) throws Exception {
+        if (args.length == 3 && args[0].equals("--method-identity")) {
+            System.out.println(parse(Path.of(args[1]), args[2]));
+            return;
+        }
         if (args.length == 1 && args[0].equals("--source-worker")) {
             runSourceWorker();
             return;
