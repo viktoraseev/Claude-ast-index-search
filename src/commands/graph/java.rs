@@ -751,10 +751,11 @@ impl EnclosingFields {
         if !fields_only
             && !matches!(self, Self::Hidden)
             && scope.parent().is_some_and(|class| {
-                class.kind() == "class_declaration"
-                    && class.child_by_field_name("superclass").is_none()
-                    && class.child_by_field_name("interfaces").is_none()
-                    && is_static(class, source)
+                class.child_by_field_name("interfaces").is_none()
+                    && (class.kind() == "record_declaration"
+                        || class.kind() == "class_declaration"
+                            && class.child_by_field_name("superclass").is_none()
+                            && is_static(class, source))
             })
         {
             return Self::StaticOnly;

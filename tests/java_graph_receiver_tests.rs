@@ -494,6 +494,26 @@ class Probe {
 }
 
 #[test]
+fn compact_record_constructor_resolves_calls_on_a_static_generic_field() {
+    check_direct_callers(
+        r#"class Cache<T> { boolean contains(String digest, T value) { return false; } }
+record Proof(String digest) {}
+class Container {
+ private static final Cache<Proof> VERIFIED = new Cache<>();
+ record Entry(String digest) {
+  Entry {
+   var proof = new Proof(digest);
+   if (VERIFIED.contains(digest, proof)) throw new IllegalArgumentException();
+  }
+ }
+}
+"#,
+        "contains",
+        &[("Entry", 6)],
+    );
+}
+
+#[test]
 fn nested_lambda_preserves_elements_from_a_fixed_arity_factory_overload() {
     check_direct_callers(
         r#"import java.util.function.Function;
