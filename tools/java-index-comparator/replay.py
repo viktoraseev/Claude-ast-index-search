@@ -752,8 +752,7 @@ def replay(evidence: Path, root: Path, binary: Path, output: Path, limit: int = 
                     call_hierarchy_contracts.plan_methods(state, root, source_files, fixture.structure,
                                                           schedule_checks=False)
                     if native_index_evidence is not None:
-                        graph = fixture.cli('graph', 'status').get('graph', {})
-                        fixture._call_hierarchy_graph_ready = graph.get('built') is True and graph.get('stale') is False
+                        fixture.restore_call_graph()
                     hierarchy_ready = True
                 if check['feature'] in call_tree_mcp_contracts.FEATURES:
                     call_tree_mcp_contracts.copy_dependencies(source, state, check['subject'])

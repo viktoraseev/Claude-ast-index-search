@@ -350,14 +350,20 @@ public class Box<T> {
                 next_check.side_effect = lambda state: state.execute(
                     "SELECT * FROM checks WHERE feature=? AND subject='leaf'", (FEATURE,)).fetchone()
                 scan = scan_locked(arguments)
-                next_check.side_effect = None
-                next_check.return_value = None
-                with patch('audit.plan', side_effect=AssertionError('unexpected replanning')):
+                client.call.assert_called_once_with('ide_call_hierarchy', request)
+                cli = Fixture.cli
+
+                def reuse_graph(fixture, *args, **kwargs):
+                    if args == ('graph', 'build'):
+                        raise AssertionError('unexpected rebuild of a current graph')
+                    return cli(fixture, *args, **kwargs)
+
+                with patch('audit.plan', side_effect=AssertionError('unexpected replanning')), \
+                        patch.object(Fixture, 'cli', reuse_graph):
                     resumed = scan_locked(arguments)
             self.assertEqual(scan['counts'], {'pass': 1})
             self.assertEqual(resumed['counts'], scan['counts'])
             self.assertEqual(resumed['remaining_checks'], scan['remaining_checks'])
-            client.call.assert_called_once_with('ide_call_hierarchy', request)
 
     def test_resume_rechecks_a_verdict_interrupted_before_oracle_validation(self):
         output = self.directory / 'replays'

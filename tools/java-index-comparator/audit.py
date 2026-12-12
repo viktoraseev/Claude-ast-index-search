@@ -1016,6 +1016,10 @@ class Fixture:
             return [str(self.binary), *arguments], environment
         return [str(self.binary), *arguments], self.environment
 
+    def restore_call_graph(self):
+        graph = self.cli('graph', 'status').get('graph', {})
+        self._call_hierarchy_graph_ready = graph.get('built') is True and graph.get('stale') is False
+
     def cli(self, *arguments: str, timeout: int | None = None) -> Any:
         started = time.perf_counter()
         command, environment = self.native_command(*arguments)
@@ -3576,6 +3580,8 @@ def scan_locked(arguments: argparse.Namespace) -> dict[str, Any]:
                 # The epoch pins the inputs. A partially planned run has no marker.
                 state.execute("INSERT INTO metadata VALUES ('planned_symbol_initials',?)",
                               (canonical_json(sorted(fixture.symbol_initials)),))
+        else:
+            fixture.restore_call_graph()
         smoke = getattr(arguments, 'mcp_smoke', False)
         limit = arguments.case_limit or (10 if smoke else None)
         processed = 0
