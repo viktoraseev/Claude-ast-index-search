@@ -2922,6 +2922,37 @@ fn nested_future_optional_and_map_entry_results_keep_element_types() {
 }
 
 #[test]
+fn nested_collection_factories_preserve_lambda_element_types() {
+    check_direct_callers(
+        r#"import java.util.Collection;
+import java.util.List;
+import java.util.function.Function;
+interface Deferred<T> { T get(); }
+class Maybe<T> {
+ static <T> Maybe<T> ofNullable(T value) { return null; }
+ T getOrElse(T fallback) { return fallback; }
+ T getOrElse(Deferred<T> fallback) { return fallback.get(); }
+}
+interface Values<E> { <R> List<R> map(Function<? super E, R> mapper); }
+class CollectionsEx {
+ static <E> Values<E> wrap(Collection<E> values) { return null; }
+ static <E> Values<E> wrap(List<E> values) { return null; }
+}
+record Item(int amount) { int leaf() { return amount; } }
+record Result(List<Item> items) {}
+class Probe {
+ List<Integer> use(Result result) {
+  return CollectionsEx.wrap(Maybe.ofNullable(result.items()).getOrElse(List::of))
+      .map(item -> item.leaf());
+ }
+}
+"#,
+        "leaf",
+        &[("use", 18)],
+    );
+}
+
+#[test]
 fn qualified_this_binds_calls_to_the_named_enclosing_instance() {
     check_direct_callers(
         r#"class Outer {

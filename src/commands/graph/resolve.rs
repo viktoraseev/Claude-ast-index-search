@@ -4155,6 +4155,21 @@ impl Builder {
         for (index, (input, parameter)) in arguments.iter().zip(parameters.iter()).enumerate() {
             let reference = java.reference_parameter(&symbol.name, symbol.line, symbol.java_site, index);
             if matches!(input, Some(InvocationArgument::MethodReference(_))) {
+                if let Some(JavaReceiver::Parameter(variable)) = reference {
+                    if let Some((
+                        owner,
+                        JavaReceiver::Parameterized { path, .. } | JavaReceiver::Type(path),
+                    )) =
+                        self.java_formal_class_argument(source, target, name, line, variable)
+                    {
+                        // These JDK interfaces have no single abstract method.
+                        if self.java_invocation_identity(owner, &path, 0).is_some_and(|path| {
+                            matches!(path.as_str(), "java::util::List" | "java::util::Collection")
+                        }) {
+                            return Some(false);
+                        }
+                    }
+                }
                 if let Some(JavaReceiver::Type(path) | JavaReceiver::Parameterized { path, .. }) = reference {
                     let classes = self.java_invocation_classes(target, path, symbol.java_site);
                     if let [class] = classes.as_slice() {
