@@ -754,7 +754,13 @@ class Fixture:
                 suffix = Path(*parts).with_suffix('.java')
                 matches = [root for root in roots if (root / suffix).is_file()]
                 if len(matches) > 1:
-                    return []
+                    copies = [root / suffix for root in matches]
+                    if any(copy.resolve().is_relative_to(self.root) for copy in copies) \
+                            or len({file_sha256(copy) for copy in copies}) != 1:
+                        return []
+                    # Mirrored dependency sources can contain byte-identical copies.
+                    # Use the same first root that the sorted javac source path uses.
+                    matches = [min(matches)]
                 if matches:
                     selected.update(matches)
                     imported_sources.add(matches[0] / suffix)

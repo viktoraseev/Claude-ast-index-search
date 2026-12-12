@@ -594,6 +594,26 @@ class Client {
             self.assertEqual(self.fixture.javac_source_methods('Client.java', sites), bindings)
             attribute.assert_called_once()
 
+    def test_javac_accepts_identical_external_import_copies(self):
+        source = self.root / 'Probe.java'
+        source.write_text('import dep.External;\n'
+                          'class Probe { void leaf() {} void test(External value) { leaf(); } }\n')
+        roots = [self.directory / name for name in ('dependency', 'dependency-mirror')]
+        for root in roots:
+            (root / 'dep').mkdir(parents=True)
+            (root / 'dep/External.java').write_text('package dep; public class External {}\n')
+        with self.state:
+            self.state.execute('INSERT INTO metadata VALUES (?,?)',
+                               ('java_dependency_sources', canonical_json([[str(root), 'test'] for root in roots])))
+        site = next(entry for entry in self.fixture.structure('Probe.java')
+                    if entry.get('usage_kind') == 'call')
+        positions = {(site['line'], site['column'])}
+        bindings = self.fixture.javac_source_methods('Probe.java', positions)
+        self.assertEqual([binding['name'] for binding in bindings], ['leaf'])
+
+        (roots[1] / 'dep/External.java').write_text('package dep; public interface External {}\n')
+        self.assertEqual(self.fixture.javac_source_methods('Probe.java', positions), [])
+
     def test_sparse_javac_attribution_skips_large_unrequested_batch(self):
         source = self.root / 'Probe.java'
         calls = '\n'.join('valid();' for _ in range(64))
