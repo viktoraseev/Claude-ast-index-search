@@ -512,7 +512,13 @@ def anchor_owners(fixture, check, anchor, *, exact_member=False, pending_methods
                         except ReferenceSelectionMismatch:
                             # The hierarchy and references tools can interpret the
                             # same caret differently. Validate the declaration caret too.
-                            references = callable_reference_owners(fixture, check, anchor)
+                            try:
+                                references = callable_reference_owners(fixture, check, anchor)
+                            except ReferenceSelectionMismatch:
+                                if pending_methods is None:
+                                    raise
+                                pending_methods.append((anchor, False))
+                                return set(), False
                         return references, False
         raise UnsupportedHierarchy('MCP selected a different call hierarchy declaration')
     if len(same_line) > 1 and selected.get('column') != anchor['column']:
@@ -547,7 +553,7 @@ def anchor_owners(fixture, check, anchor, *, exact_member=False, pending_methods
         queries = fixture.state.execute('SELECT count(*) FROM pages WHERE check_id=?',
                                         (check['id'],)).fetchone()[0]
     elif pending_methods is not None and anchor['kind'] == 'method':
-        pending_methods.append(anchor)
+        pending_methods.append((anchor, True))
     return expected, narrow_override
 
 
@@ -1376,8 +1382,9 @@ def exercise(fixture, check):
     positions_probed = bool(pending_methods) and next(
         uncovered_method_sites(fixture, check['subject'], expected), None) is not None
     if positions_probed:
-        for anchor in pending_methods:
-            expected.update(callable_reference_owners(fixture, check, anchor))
+        for anchor, request_references in pending_methods:
+            if request_references:
+                expected.update(callable_reference_owners(fixture, check, anchor))
             if len(expected) > MAX_CALLERS:
                 raise UnsupportedHierarchy('MCP caller union exceeds bounded contract')
         unbound_methods = method_position_owners(fixture, check, expected)

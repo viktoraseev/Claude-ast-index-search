@@ -361,6 +361,29 @@ class CallHierarchyContractsTests(unittest.TestCase):
             [2, column],
         )
 
+    def test_method_caret_mismatches_can_be_recovered_by_positional_definitions(self):
+        column = self.state.execute(
+            "SELECT column FROM call_hierarchy_anchors WHERE path='Probe.java' AND name='leaf'",
+        ).fetchone()[0]
+
+        def response(tool, request):
+            if tool == 'ide_find_definition':
+                return {'file': 'Probe.java', 'line': 3, 'column': column, 'symbolName': 'leaf'}
+            value = self.response(tool, request)
+            if tool == 'ide_call_hierarchy':
+                value['element'].update(
+                    line=1 if request['column'] == column else 3, column=column,
+                )
+            else:
+                value['resolvedSymbol'].update(kind='class', name='Probe')
+            return value
+
+        self.oracle.call.side_effect = response
+        result = self.evaluate()
+        self.assertEqual(result['verdict'], 'pass', result['error'])
+        self.assertEqual(json.loads(result['expected_json'])['items'], [['Probe.java', 4, 'entry']])
+        self.assertIn('ide_find_definition', [call.args[0] for call in self.oracle.call.call_args_list])
+
     def test_generated_accessor_references_bind_the_successful_usage_anchor(self):
         (self.root / 'Leaf.java').write_text('record Leaf(int leaf) {}\n')
         (self.root / 'Use.java').write_text('class Use {\n java.util.function.ToIntFunction<Leaf> read = Leaf::leaf;\n}\n')
