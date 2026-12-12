@@ -110,7 +110,10 @@ The audit records the JAR fingerprint, and replay requires the matching JAR
 to be supplied explicitly.
 Repeat `--java-classpath-jar` in classpath order when compiler attribution of
 Java source calls requires compiled dependencies. The audit fingerprints the
-JARs and replay verifies the same ordered classpath.
+JARs and replay verifies the same ordered classpath. Repeat
+`--java-classpath-extra-jar` in replay to append dependencies for fresh
+compiler attribution. Replay records the combined classpath in its own
+checkpoint and retains the archived MCP replies for comparison.
 Set `AST_INDEX_MAX_FILE_SIZE` in bytes when the audit needs to index larger
 Java files, including generated dependency sources. The setting is part of the
 checkpoint identity. Use the same setting to verify completed evidence or to

@@ -595,14 +595,16 @@ def replay(evidence: Path, root: Path, binary: Path, output: Path, limit: int = 
            mcp_url: str | None = None, oracle_evidence: Path | None = None,
            java_dependency_roots: tuple[Path, ...] = (), case_ids: tuple[str, ...] = (),
            native_index_evidence: Path | None = None, java_lombok_jar: Path | None = None,
-           java_classpath_jars=()) -> dict:
+           java_classpath_jars=(), java_classpath_extra_jars=()) -> dict:
     case_ids = tuple(sorted(set(case_ids)))
     root, binary, output = root.resolve(), binary.resolve(), output.resolve()
     if output == root or root in output.parents:
         raise ToolError("replay artifacts must be outside the target project")
     dependency_snapshots = java_dependency_snapshots(root, java_dependency_roots)
     lombok = lombok_snapshot(java_lombok_jar)
-    classpath = java_classpath_snapshot(java_classpath_jars)
+    original_classpath_entries = tuple(java_classpath_jars)
+    classpath_entries = (*original_classpath_entries, *java_classpath_extra_jars)
+    classpath = java_classpath_snapshot(classpath_entries)
     source = connect(evidence, read_only=True)
     archive = None
     batch_source = None
@@ -611,7 +613,8 @@ def replay(evidence: Path, root: Path, binary: Path, output: Path, limit: int = 
         metadata = dict(source.execute("SELECT key,value FROM metadata"))
         if 'java_lombok_processor' in metadata and metadata['java_lombok_processor'] != canonical_json(lombok):
             raise ToolError('Replay requires the explicitly supplied Lombok processor used by the evidence')
-        if 'java_classpath' in metadata and metadata['java_classpath'] != canonical_json(classpath):
+        original_classpath = classpath[:len(original_classpath_entries)]
+        if 'java_classpath' in metadata and metadata['java_classpath'] != canonical_json(original_classpath):
             raise ToolError('Replay requires the Java classpath used by the evidence')
         reject_invalid_adapter_snapshot(metadata)
         snapshot, source_files = source_snapshot(root)
@@ -838,7 +841,7 @@ def replay(evidence: Path, root: Path, binary: Path, output: Path, limit: int = 
                 raise ToolError('Java dependency sources changed during replay. Verification is invalid')
             if lombok and lombok_snapshot(lombok[0]) != lombok:
                 raise ToolError('Lombok processor changed during replay. Verification is invalid')
-            if java_classpath_snapshot(java_classpath_jars) != classpath:
+            if java_classpath_snapshot(classpath_entries) != classpath:
                 raise ToolError('Java classpath changed during replay. Verification is invalid')
             if source_snapshot(root)[0] != snapshot or mobile_contracts.inventory_snapshot(root) != inventory_hash or file_sha256(binary) != binary_hash:
                 raise ToolError("sources or binary changed during replay; verification is invalid")
@@ -884,6 +887,8 @@ def main(argv=None):
     parser.add_argument("--java-lombok-jar", type=Path, help="Trusted Lombok JAR for Java source attribution")
     parser.add_argument('--java-classpath-jar', type=Path, action='append', default=[],
                         help='JAR for compiler attribution of Java source calls, in classpath order')
+    parser.add_argument('--java-classpath-extra-jar', type=Path, action='append', default=[],
+                        help='Supplemental JAR appended after the recorded Java classpath')
     oracle = parser.add_mutually_exclusive_group()
     oracle.add_argument("--mcp-url", help="Read-only oracle for checks requiring new partition/normalization requests")
     oracle.add_argument("--mcp-name", help="Read-only MCP server name from the Codex configuration")
@@ -896,7 +901,8 @@ def main(argv=None):
                         mcp_url=mcp_url, oracle_evidence=args.oracle_evidence,
                         java_dependency_roots=tuple(args.java_dependency_root), case_ids=tuple(args.case_id),
                         native_index_evidence=args.native_index_evidence, java_lombok_jar=args.java_lombok_jar,
-                        java_classpath_jars=args.java_classpath_jar)
+                        java_classpath_jars=args.java_classpath_jar,
+                        java_classpath_extra_jars=args.java_classpath_extra_jar)
         print(canonical_json(result))
         return 0 if result["verified"] else 1
     except (ToolError, OSError) as error:

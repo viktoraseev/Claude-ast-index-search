@@ -9,6 +9,7 @@ from unittest.mock import patch
 
 from audit import SCHEMA
 from common import ToolError, canonical_json, connect, oracle_response_id, source_snapshot, stable_id
+from java_structure import java_classpath_snapshot
 from replay import ArchiveOracle, StoredOracle, method_binding_correction, problem_batch, replay, seed_native_indexes
 
 
@@ -275,6 +276,31 @@ class ReplayTests(unittest.TestCase):
             result = replay(self.evidence, self.root, self.binary, output)
             self.assertTrue(result["verified"])
             self.assertEqual(result["counts"], {"pass": 1})
+
+    def test_java_classpath_extra_jars_keep_the_original_ordered_classpath(self):
+        baseline = self.directory / 'baseline.jar'
+        extra = self.directory / 'extra.jar'
+        baseline.write_bytes(b'baseline dependency')
+        extra.write_bytes(b'additional dependency')
+        original = canonical_json(java_classpath_snapshot((baseline,)))
+        with self.source:
+            self.source.execute("INSERT INTO metadata VALUES ('java_classpath',?)", (original,))
+        output = self.directory / 'replays'
+        actual = {'items': [{'name': 'A', 'path': 'A.java', 'line': 1, 'qualified_name': 'p.A'}]}
+        with patch('replay.build_ast_index') as build, patch('audit.Fixture.cli', return_value=actual):
+            with self.assertRaisesRegex(ToolError, 'Java classpath used by the evidence'):
+                replay(self.evidence, self.root, self.binary, output,
+                       java_classpath_jars=(extra,), java_classpath_extra_jars=(baseline,))
+            build.assert_not_called()
+            result = replay(self.evidence, self.root, self.binary, output,
+                            java_classpath_jars=(baseline,), java_classpath_extra_jars=(extra,))
+        self.assertTrue(result['verified'])
+        with closing(connect(Path(result['verification']), read_only=True)) as verification:
+            combined, = verification.execute(
+                "SELECT value FROM metadata WHERE key='java_classpath'").fetchone()
+        self.assertEqual(combined, canonical_json(java_classpath_snapshot((baseline, extra))))
+        self.assertEqual(self.source.execute(
+            "SELECT value FROM metadata WHERE key='java_classpath'").fetchone()[0], original)
 
     def test_java_dependencies_supply_graph_signatures_without_widening_caller_scope(self):
         from argparse import Namespace
