@@ -494,6 +494,23 @@ class Probe {
 }
 
 #[test]
+fn conditional_calls_with_different_vararg_counts_keep_their_shared_target() {
+    check_direct_callers(
+        r#"import java.util.List;
+class Value {
+ static Value cons(List<String> labels) { return null; }
+ static Value cons(String... labels) { return null; }
+}
+class Probe {
+ Value render(boolean enabled) { return enabled ? Value.cons("active") : Value.cons(); }
+}
+"#,
+        "cons",
+        &[("render", 7)],
+    );
+}
+
+#[test]
 fn block_lambda_returns_preserve_the_shared_fluent_result_type() {
     check_direct_callers(
         r#"import java.util.function.Function;

@@ -2105,6 +2105,15 @@ impl Builder {
             }
             let input_container = self.java_known_container(input_owner, &input_raw);
             let parameter_container = self.java_known_container(parameter_owner, &parameter_raw);
+            if matches!(
+                parameter_container.as_deref(),
+                Some("List" | "Set" | "Collection" | "Iterable" | "Iterator" | "Spliterator" | "Map")
+            )
+                && self.java_lang_type_at(input_owner, &input_raw, input_position)
+                    .as_deref().is_some_and(Self::java_lang_self_comparable)
+            {
+                return Some(false);
+            }
             let widens_container = matches!(
                 (input_container.as_deref(), parameter_container.as_deref()),
                 (Some("List" | "Set"), Some("Collection" | "Iterable"))
