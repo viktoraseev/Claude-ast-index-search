@@ -8811,6 +8811,16 @@ pub fn search_symbols_fuzzy(
     search_symbols_fuzzy_scoped(conn, query, limit, &SearchScope::none())
 }
 
+fn fuzzy_symbol_name_sql(query: &str) -> &'static str {
+    if query.contains("::") {
+        DISPLAY_NAME_SQL
+    } else if query.contains('.') {
+        "CASE WHEN f.path LIKE '%.java' THEN COALESCE(s.qualified_name, s.name) ELSE s.name END"
+    } else {
+        "s.name"
+    }
+}
+
 /// Fuzzy candidates filtered before the exploration budget is applied.
 pub fn search_symbols_fuzzy_scoped(
     conn: &Connection,
@@ -8818,11 +8828,7 @@ pub fn search_symbols_fuzzy_scoped(
     limit: usize,
     scope: &SearchScope,
 ) -> Result<Vec<SearchResult>> {
-    let expression = if query.contains("::") {
-        "COALESCE(s.qualified_name, s.name)"
-    } else {
-        "s.name"
-    };
+    let expression = fuzzy_symbol_name_sql(query);
     let (scope_clause, scope_params) = scope.path_condition();
     let sql = format!(
         r#"
@@ -9163,15 +9169,16 @@ pub fn count_symbols_fuzzy_scoped(
     scope: &SearchScope,
     class_only: bool,
 ) -> Result<usize> {
-    let (predicate, value) = if query.contains("::") {
-        (
-            "COALESCE(s.qualified_name, s.name) LIKE ?",
-            format!("%{query}%"),
-        )
-    } else {
-        ("s.name LIKE ?", format!("%{query}%"))
-    };
-    count_symbol_matches(conn, predicate, vec![value], kind, scope, class_only, false)
+    let column = fuzzy_symbol_name_sql(query);
+    count_symbol_matches(
+        conn,
+        &format!("{column} LIKE ?"),
+        vec![format!("%{query}%")],
+        kind,
+        scope,
+        class_only,
+        false,
+    )
 }
 
 pub fn count_search_symbols_scoped(
@@ -9483,28 +9490,11 @@ pub fn search_symbols_for_command(
     let mut sql;
 
     if fuzzy {
-        let (column, contains, exact, prefix) = if query.contains("::") {
-            (
-                DISPLAY_NAME_SQL,
-                format!("%{query}%"),
-                if query.starts_with("::") {
-                    format!("%{query}")
-                } else {
-                    query.to_string()
-                },
-                if query.starts_with("::") {
-                    format!("%{query}")
-                } else {
-                    format!("{query}%")
-                },
-            )
+        let column = fuzzy_symbol_name_sql(query);
+        let (exact, prefix) = if query.starts_with("::") {
+            (format!("%{query}"), format!("%{query}"))
         } else {
-            (
-                "s.name",
-                format!("%{query}%"),
-                query.to_string(),
-                format!("{query}%"),
-            )
+            (query.to_string(), format!("{query}%"))
         };
         sql = format!(
             r#"
@@ -9514,7 +9504,7 @@ pub fn search_symbols_for_command(
             WHERE {column} LIKE ?{scope_clause}
             "#
         );
-        values.push(contains);
+        values.push(format!("%{query}%"));
         values.extend(scope_params);
         if kind.is_some() {
             sql.push_str(" AND s.kind = ?");

@@ -111,6 +111,56 @@ fn short_and_full_names_find_a_namespaced_ruby_class() {
 }
 
 #[test]
+fn scoped_fuzzy_symbol_matches_a_qualified_java_member_prefix() {
+    let project = TempDir::new().unwrap();
+    let cache = TempDir::new().unwrap();
+    for (path, source) in [
+        (
+            "main/Asset.java",
+            "package images; class Asset { void asUsable() {} }",
+        ),
+        (
+            "other/Asset.java",
+            "package backup; class Asset { void asUsable() {} }",
+        ),
+        (
+            "main/Other.java",
+            "package images; class Other { void asUsable() {} }",
+        ),
+    ] {
+        let file = project.path().join(path);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(file, source).unwrap();
+    }
+    run(project.path(), cache.path(), &["rebuild"]);
+
+    for query in ["Asset.asUsa", "images.Asset.asUsa"] {
+        let output = run(
+            project.path(),
+            cache.path(),
+            &[
+                "--format",
+                "json",
+                "symbol",
+                query,
+                "--fuzzy",
+                "--in-file",
+                "main/",
+                "--limit",
+                "1",
+            ],
+        );
+        let results: serde_json::Value = serde_json::from_str(&output).unwrap();
+        assert_eq!(results["pagination"]["total"], 1, "{query}: {output}");
+        assert_eq!(
+            results["items"][0]["qualified_name"],
+            "images.Asset.asUsable"
+        );
+        assert_eq!(results["items"][0]["path"], "main/Asset.java");
+    }
+}
+
+#[test]
 fn scoped_symbol_uses_the_first_matching_name_tier_before_pagination() {
     let project = TempDir::new().unwrap();
     let cache = TempDir::new().unwrap();
