@@ -8532,6 +8532,16 @@ impl Builder {
                         }
                     }
                 }
+                if targets.is_empty() && name == "name" && *arguments == 0 && qualifier.is_none() {
+                    if let Some((owner, value)) = &bound {
+                        let types = self.java_receiver_classes(*owner, value, depth + 1);
+                        if let [class] = types.as_slice() {
+                            if self.syms[*class as usize].kind == "enum" {
+                                return Some((*owner, JavaReceiver::Type("java::lang::String".to_owned())));
+                            }
+                        }
+                    }
+                }
                 if targets.is_empty()
                     && name == "verify"
                     && matches!(*arguments, 1 | 2)

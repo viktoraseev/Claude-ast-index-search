@@ -2930,6 +2930,28 @@ fn future_callback_result_parameters_are_distinct_from_errors() {
 }
 
 #[test]
+fn enum_name_keeps_the_string_overload_receiver_type() {
+    check_direct_callers(
+        r#"enum State { ACTIVE }
+record Operation(State state) {}
+class Text { Text decorate(String... styles) { return this; } }
+class Formatter {
+ static Text text(String value) { return null; }
+ static Object text(long value) { return null; }
+}
+class Probe {
+ Text use(Operation operation) {
+  return Formatter.text(operation.state().name()).decorate(
+      switch (operation.state()) { case ACTIVE -> "active"; });
+ }
+}
+"#,
+        "decorate",
+        &[("use", 9)],
+    );
+}
+
+#[test]
 fn nested_future_optional_and_map_entry_results_keep_element_types() {
     check_direct_callers(
         "import java.util.*;\nimport java.util.concurrent.*;\nclass Item {\n int leaf() { return 1; }\n}\nclass Probe {\n void future(CompletableFuture<List<Item>> value) { value.thenAccept(items -> items.forEach(item -> item.leaf())); }\n void optional(List<Item> items) { Optional.ofNullable(items).orElse(List.of()).stream().forEach(item -> item.leaf()); }\n void entries(Map<String,Item> items) { items.entrySet().stream().forEach(entry -> entry.getValue().leaf()); }\n int entry(Map.Entry<String,Item> item) { return item.getValue().leaf(); }\n}\n",
