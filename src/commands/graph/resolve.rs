@@ -3543,6 +3543,12 @@ impl Builder {
             };
             let inherited = self.java_forwarded_function_callback(target, formal);
             let formal = inherited.as_ref().unwrap_or(formal);
+            let reference_result = match result {
+                FunctionalResult::MethodReference { name, line } => {
+                    self.java_method_reference_result(source, name, *line, target, formal, &mut bindings)
+                }
+                _ => None,
+            };
             let JavaReceiver::Parameterized { path, arguments } = formal else {
                 continue;
             };
@@ -3591,11 +3597,7 @@ impl Builder {
                     let (owner, ty) = self.java_receiver_invocation_type(source, expression)?;
                     Some((owner, self.java_invocation_identity(owner, &ty, 0)?))
                 }
-                FunctionalResult::MethodReference { name, line } => {
-                    self.java_method_reference_result(
-                        source, name, *line, target, formal, &mut bindings,
-                    )
-                }
+                FunctionalResult::MethodReference { .. } => reference_result,
             })();
             if let Some((owner, identity)) = identity {
                 self.java_match_result_slot(
@@ -3707,7 +3709,8 @@ impl Builder {
         }
         let library_arity = self.java_functional_arity(factory, callback);
         let inputs = library_arity.or_else(|| {
-            self.java_source_callback_template(factory, callback, None, None, 0)
+            self.java_source_callback_template(factory, callback, Some(0), None, 0)
+                .or_else(|| self.java_source_callback_template(factory, callback, None, None, 0))
                 .map(|(_, _, arity)| arity)
         })?;
         let resolution = match self.resolve_java_expression_call(owner.file, source, name, line)? {
@@ -3765,7 +3768,7 @@ impl Builder {
         ) {
             return None;
         }
-        let mut inferred_receiver = None;
+        let mut inferred_inputs = HashMap::new();
         let mut unbound_receiver = None;
         let mut method_bindings = JavaResultBindings {
             types: HashMap::new(),
@@ -3789,20 +3792,18 @@ impl Builder {
                 (*target, parameters.get(index - usize::from(unbound))?.as_deref())
             };
             let (context, input) = if let JavaReceiver::Parameter(variable) = input {
-                if let Some(bound) = bindings.types.get(variable) {
+                if let Some(bound) = bindings.types.get(variable).or_else(|| inferred_inputs.get(variable)) {
                     bound.clone()
-                } else if unbound
-                    && index == 0
-                    && !bindings.explicit
+                } else if !bindings.explicit
                     && self.java_has_method_variable(factory, input)
                 {
-                    // Type::instanceMethod exposes Type as its first callback
-                    // input even when no ordinary argument binds that slot.
+                    // A resolved method reference supplies a compatible type
+                    // for an otherwise unconstrained callback input.
                     let ty = self.java_invocation_identity(parameter_owner, parameter?, 0)?;
                     if !self.java_result_bound_accepts(factory, variable, (parameter_owner, &ty)) {
                         return None;
                     }
-                    inferred_receiver = Some((variable.clone(), (parameter_owner, ty.clone())));
+                    inferred_inputs.insert(variable.clone(), (parameter_owner, ty.clone()));
                     (parameter_owner, ty)
                 } else {
                     return None;
@@ -3887,7 +3888,7 @@ impl Builder {
             let ty = Self::java_boxed_type(ty).unwrap_or(ty);
             Some((*target, self.java_invocation_identity(*target, ty, 0)?))
         })()?;
-        bindings.types.extend(inferred_receiver);
+        bindings.types.extend(inferred_inputs);
         Some(result)
     }
 
@@ -4116,6 +4117,16 @@ impl Builder {
         };
         for (index, (input, parameter)) in arguments.iter().zip(parameters.iter()).enumerate() {
             let reference = java.reference_parameter(&symbol.name, symbol.line, symbol.java_site, index);
+            if matches!(input, Some(InvocationArgument::MethodReference(_))) {
+                if let Some(JavaReceiver::Type(path) | JavaReceiver::Parameterized { path, .. }) = reference {
+                    let classes = self.java_invocation_classes(target, path, symbol.java_site);
+                    if let [class] = classes.as_slice() {
+                        if self.syms[*class as usize].kind != "interface" {
+                            return Some(false);
+                        }
+                    }
+                }
+            }
             if !(variadic && phase < 2 && index + 1 == signature.len())
                 && match reference {
                     Some(JavaReceiver::Parameterized { .. }) => true,
@@ -9646,7 +9657,7 @@ impl Builder {
                         })
                 })
             } else {
-                self.java_source_defaults_implement_parent(*class, site, members.clone())
+                self.java_source_methods_cover_parent(*class, template, site, members.clone())
             };
             if !overrides_inherited_method {
                 return None;
@@ -9676,9 +9687,10 @@ impl Builder {
         Some((method, template, parameters.len()))
     }
 
-    fn java_source_defaults_implement_parent(
+    fn java_source_methods_cover_parent(
         &self,
         child: u32,
+        parent_type: &JavaReceiver,
         site: &ReceiverTypeSite,
         members: impl Iterator<Item = u32> + Clone,
     ) -> bool {
@@ -9703,7 +9715,12 @@ impl Builder {
         if owner.kind != "interface"
             || !java
                 .parent_types_at(owner.java_site)
-                .is_some_and(|parents| parents.is_empty())
+                .is_some_and(|parents| parents.iter().all(|path| {
+                    matches!(
+                        self.java_invocation_identity(*parent, path, 0).as_deref(),
+                        Some("java::io::Serializable" | "java::lang::Cloneable")
+                    )
+                }))
         {
             return false;
         }
@@ -9724,7 +9741,7 @@ impl Builder {
                 members.clone().any(|candidate| {
                     let default = &self.syms[candidate as usize];
                     default.name == base.name
-                        && child_java.is_default_method(default.java_site)
+                        && !child_java.is_static_method(&default.name, default.line, default.java_site)
                         && child_java
                             .invocation_signature_at(
                                 &default.name,
@@ -9734,7 +9751,32 @@ impl Builder {
                             .is_some_and(|(actual, actual_variadic)| {
                                 actual_variadic == variadic
                                     && actual.len() == parameters.len()
-                                    && actual.iter().zip(parameters).all(|(actual, expected)| {
+                                    && actual.iter().zip(parameters).enumerate().all(|(index, (actual, expected))| {
+                                        if let Some((parent_parameter, child_parameter)) = java
+                                            .reference_parameter(&base.name, base.line, base.java_site, index)
+                                            .zip(child_java.reference_parameter(
+                                                &default.name, default.line, default.java_site, index,
+                                            ))
+                                        {
+                                            if let (
+                                                JavaReceiver::Parameter(name),
+                                                JavaReceiver::Parameterized { arguments, .. },
+                                            ) = (parent_parameter, parent_type)
+                                            {
+                                                if java.parameter_index(
+                                                    &owner.name, owner.line, owner.java_site, name,
+                                                ).and_then(|index| arguments.get(index))
+                                                    .and_then(Option::as_ref) == Some(child_parameter)
+                                                {
+                                                    return true;
+                                                }
+                                            }
+                                            if self.java_class_projection(
+                                                child, parent_type, *parent, method, parent_parameter, 0,
+                                            ).is_some_and(|(_, projected)| &projected == child_parameter) {
+                                                return true;
+                                            }
+                                        }
                                         actual
                                             .as_deref()
                                             .and_then(|ty| {

@@ -494,6 +494,36 @@ class Probe {
 }
 
 #[test]
+fn nested_href_result_survives_generic_method_reference_factory() {
+    check_direct_callers(
+        r#"import java.io.Serializable;
+class Html {
+ static class Href { Href classes(String... values) { return this; } }
+}
+class Pain {
+ record Method<T, P>(Class<T> owner) {}
+ interface Callback<T, P, R> extends Serializable { R apply(T target, P params); }
+ interface Getter<T, P> extends Callback<T, P, String> { String apply(T target, P params); }
+ record Page<T, P>(Class<T> owner) {
+  Html.Href makeHref(Html text, P params) { return null; }
+  Html.Href makeHref(P params) { return null; }
+ }
+ <T, P> Page<T, P> getPage(Method<T, P> method) { return null; }
+ <T, P> Page<T, P> getPage(Getter<T, P> getter) { return null; }
+}
+class Probe extends Pain {
+ String index(String params) { return params; }
+ void navigation() {
+  getPage(Probe::index).makeHref(new Html(), "").classes("nav");
+ }
+}
+"#,
+        "classes",
+        &[("navigation", 18)],
+    );
+}
+
+#[test]
 fn inherited_default_method_result_uses_the_declaring_interface_slot() {
     check_direct_callers(
         r#"record Item(int leaf) {}
