@@ -494,6 +494,24 @@ class Probe {
 }
 
 #[test]
+fn conditional_lambda_uses_the_declared_functional_interface() {
+    check_direct_callers(
+        r#"record Sensors(String commonLabels) {}
+interface Acceptor { void accept(Sensors sensors); }
+class Probe {
+ void update(boolean primary, Acceptor existing) {
+  Acceptor accept = primary ? sensors -> {
+   sensors.commonLabels();
+  } : existing;
+ }
+}
+"#,
+        "commonLabels",
+        &[("update", 4)],
+    );
+}
+
+#[test]
 fn nested_map_callback_uses_assignment_and_argument_target_types() {
     check_direct_callers(
         r#"import java.util.function.Function;

@@ -2322,11 +2322,15 @@ fn expression_receiver(
                     }
                     let mut parent = scope.parent();
                     let mut expression = scope;
-                    while let Some(parens) =
-                        parent.filter(|node| node.kind() == "parenthesized_expression")
-                    {
-                        expression = parens;
-                        parent = parens.parent();
+                    while let Some(wrapper) = parent.filter(|node| {
+                        node.kind() == "parenthesized_expression"
+                            || node.kind() == "ternary_expression"
+                                && ["consequence", "alternative"].iter().any(|field| {
+                                    node.child_by_field_name(field) == Some(expression)
+                                })
+                    }) {
+                        expression = wrapper;
+                        parent = wrapper.parent();
                     }
                     if let Some(ty) = parent
                         .filter(|node| {
