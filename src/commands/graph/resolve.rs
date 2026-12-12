@@ -6321,7 +6321,7 @@ impl Builder {
         let mut element: Option<(u32, JavaReceiver)> = None;
         while let Some((class, context, value)) = pending.pop() {
             if let Some(previous) = visited.get(&class) {
-                if previous != &(context, value) {
+                if !Self::java_same_projection(previous, &(context, value)) {
                     return None;
                 }
                 continue;
@@ -9022,12 +9022,16 @@ impl Builder {
                 .unwrap_or_default()
                 .iter()
                 .flatten()
-                .all(Self::java_projection_is_bound),
+                .all(|argument| matches!(argument, JavaReceiver::Unknown)
+                    || Self::java_projection_is_bound(argument)),
             JavaReceiver::Parameterized { path, arguments } if path.starts_with("java::") => {
                 arguments.iter().flatten().all(Self::java_projection_is_bound)
             }
             JavaReceiver::Type(path) => path.starts_with("java::") || Self::java_primitive(path),
-            JavaReceiver::ArrayOf(element) => Self::java_projection_is_bound(element),
+            JavaReceiver::ArrayOf(element) | JavaReceiver::UpperBound(element) => {
+                Self::java_projection_is_bound(element)
+            }
+            JavaReceiver::BoundVariable { .. } => true,
             _ => false,
         }
     }
@@ -9199,6 +9203,9 @@ impl Builder {
         match receiver {
             JavaReceiver::ArrayOf(element) => JavaReceiver::ArrayOf(Box::new(
                 self.java_qualified_receiver(source, element, depth + 1),
+            )),
+            JavaReceiver::UpperBound(bound) => JavaReceiver::UpperBound(Box::new(
+                self.java_qualified_receiver(source, bound, depth + 1),
             )),
             JavaReceiver::Type(path) => {
                 let classes = self.resolve_java_type(source, self.namespace_of(source), path, None);

@@ -2930,6 +2930,36 @@ fn future_callback_result_parameters_are_distinct_from_errors() {
 }
 
 #[test]
+fn enhanced_for_merges_wildcard_elements_across_collection_parents() {
+    check_direct_callers_in_files(
+        r#"package app;
+import lib.Items;
+class Response<T> {
+ int defaults() { return 1; }
+ static <T> int merge(Items<? extends Response<T>> responses) {
+  int total = 0;
+  for (var response : responses) {
+   total += response.defaults();
+  }
+  return total;
+ }
+}
+"#,
+        "defaults",
+        &[("merge", 5)],
+        &[(
+            "lib/Items.java",
+            r#"package lib;
+import java.util.Collection;
+import java.util.List;
+interface CollectionView<E> extends Collection<E> {}
+public interface Items<E> extends CollectionView<E>, List<E> {}
+"#,
+        )],
+    );
+}
+
+#[test]
 fn bounded_unbound_method_reference_keeps_form_chain_type() {
     check_direct_callers(
         r#"interface Parameters {}
