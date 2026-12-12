@@ -465,15 +465,22 @@ class Probe {
 #[test]
 fn one_input_foreach_uses_the_inherited_tuple_element() {
     check_direct_callers(
-        r#"import java.util.List;
+        r#"import java.util.Collection;
+import java.util.List;
 record Row(int cells) {}
 record Pair<A, B>(A get1, B get2) {}
-interface Callback<A, B> { void apply(A first, B second); }
-abstract class Pairs<A, B> implements List<Pair<A, B>> {
- void forEach(Callback<A, B> callback) {}
+interface Callback<A, B> extends java.util.function.BiConsumer<A, B> {
+ void apply(A first, B second);
+ default void accept(A first, B second) { apply(first, second); }
 }
-interface Rows<T> {
+interface RowCollection<E> extends Collection<E>, Iterable<E> {}
+interface Rows<T> extends RowCollection<T>, List<T> {
  Pairs<T, Integer> zipWithIndex();
+}
+abstract class AbstractRows<E> implements Rows<E> {}
+abstract class DefaultRows<E> extends AbstractRows<E> implements java.io.Serializable {}
+abstract class Pairs<A, B> extends DefaultRows<Pair<A, B>> {
+ void forEach(Callback<A, B> callback) {}
 }
 class Probe {
  void write(Rows<Row> rows) {
@@ -482,7 +489,7 @@ class Probe {
 }
 "#,
         "cells",
-        &[("write", 12)],
+        &[("write", 19)],
     );
 }
 

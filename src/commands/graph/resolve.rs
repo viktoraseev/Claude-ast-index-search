@@ -8798,6 +8798,7 @@ impl Builder {
             JavaReceiver::Parameterized { path, arguments } if path.starts_with("java::") => {
                 arguments.iter().flatten().all(Self::java_projection_is_bound)
             }
+            JavaReceiver::Type(path) => path.starts_with("java::") || Self::java_primitive(path),
             JavaReceiver::ArrayOf(element) => Self::java_projection_is_bound(element),
             _ => false,
         }
@@ -8980,6 +8981,9 @@ impl Builder {
                         class: *class,
                         arguments: None,
                     }
+                } else if classes.is_empty() {
+                    self.java_lang_type_at(source, path, None)
+                        .map_or_else(|| receiver.clone(), JavaReceiver::Type)
                 } else {
                     receiver.clone()
                 }
