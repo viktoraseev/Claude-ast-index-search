@@ -248,8 +248,8 @@ else:
                 json_mode = explicit or format == 'json'
                 args = ['agrep', pattern, '--lang', 'java'] + (['--json'] if explicit else [])
                 for label, sg, alternate, external_exit, provider, exit_code in (
-                        ('matches', 0, 0, 0, 'sg', 0), ('empty', 0, 0, 1, 'sg', 0),
-                        ('error', 0, 0, 7, 'sg', 1), ('fallback', 7, 0, 0, 'ast-grep', 0),
+                        ('matches', 0, 0, 0, 'ast-grep', 0), ('empty', 0, 0, 1, 'ast-grep', 0),
+                        ('error', 0, 0, 7, 'ast-grep', 1), ('fallback', 0, 7, 0, 'sg', 0),
                         ('unavailable', 127, 127, 0, None, 1)):
                     runner.environment.update(AUDIT_SG_VERSION=str(sg), AUDIT_AST_GREP_VERSION=str(alternate),
                         AUDIT_DELEGATE_EXIT=str(external_exit), AUDIT_DELEGATE_OUTPUT='')

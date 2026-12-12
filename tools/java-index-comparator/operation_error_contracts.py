@@ -278,7 +278,7 @@ def exercise(binary, base):
         if case != 'missing':
             provider.write_text('#!' + sys.executable + '\nimport sys\n' +
                 ("sys.exit(3)\n" if case == 'unusable' else
-                 "if '--version' in sys.argv: sys.exit(0)\n" +
+                 "if '--version' in sys.argv: print('ast-grep 0.0.0-public-fixture'); sys.exit(0)\n" +
                  {'no-match': 'sys.exit(1)\n', 'failure': 'sys.exit(3)\n',
                   'success': 'print(\'[]\'); sys.exit(0)\n'}[case]))
             provider.chmod(0o755)
