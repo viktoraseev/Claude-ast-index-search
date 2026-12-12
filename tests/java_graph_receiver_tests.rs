@@ -2147,6 +2147,53 @@ class Dao {
 }
 
 #[test]
+fn delegated_constructor_callback_infers_its_parameter() {
+    check_direct_callers(
+        r#"import java.util.function.Consumer;
+record Item(int leaf) {}
+class Probe {
+ Probe() { this(item -> item.leaf()); }
+ Probe(Consumer<Item> action) {}
+}
+"#,
+        "leaf",
+        &[("Probe", 4)],
+    );
+}
+
+#[test]
+fn nested_callback_result_infers_filter_map_element() {
+    check_direct_callers(
+        r#"record Marker(String caption) {}
+class Option<T> {}
+interface Function<A, B> extends java.util.function.Function<A, B> {
+ B apply(A value);
+}
+interface Collection<E> {
+ <B> List<B> filterMap(Function<? super E, Option<B>> visitor);
+ <B> List<B> map(Function<? super E, B> visitor);
+}
+interface List<E> extends Collection<E> {
+ List<E> filter(Function<? super E, Boolean> visitor);
+}
+class Lists {
+ static <E> List<E> list(E one) { return null; }
+ static <E> List<E> list(E... values) { return null; }
+}
+class Probe {
+ static Option<Marker> marker(String value) { return null; }
+ List<String> captions(String input) {
+  return Lists.list(input.split(","))
+      .filterMap(Probe::marker).filter(value -> true).map(value -> value.caption());
+ }
+}
+"#,
+        "caption",
+        &[("captions", 19)],
+    );
+}
+
+#[test]
 fn nested_static_factory_types_a_var_receiver() {
     check_direct_callers_in_files(
         "package fixture;\nimport library.Outer;\nclass Probe { int use() { var item = Outer.Item.create(1); return item.leaf(); } }\n",

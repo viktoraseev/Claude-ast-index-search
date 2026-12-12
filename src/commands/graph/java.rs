@@ -2375,6 +2375,37 @@ fn expression_receiver(
                         }
                         parent = node.parent();
                     }
+                    if let Some(delegation) =
+                        parent.filter(|parent| parent.kind() == "explicit_constructor_invocation")
+                    {
+                        if let Some((invocation, parameter, true)) =
+                            enclosing_call_argument(scope, owner, source, scopes, depth + 1)
+                        {
+                            if let JavaReceiver::Invocation {
+                                receiver,
+                                name,
+                                line,
+                                arguments,
+                                ..
+                            } = *invocation
+                            {
+                                return JavaReceiver::Callback {
+                                    constructor: true,
+                                    receiver,
+                                    name,
+                                    line,
+                                    arguments,
+                                    parameter,
+                                    input: index,
+                                    inputs: bindings.len(),
+                                    class_literals: class_literal_arguments(delegation, source),
+                                    enclosing_argument: None,
+                                    context: None,
+                                    library_input: None,
+                                };
+                            }
+                        }
+                    }
                     if let Some(creation) =
                         parent.filter(|parent| parent.kind() == "object_creation_expression")
                     {

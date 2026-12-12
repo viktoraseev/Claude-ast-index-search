@@ -7851,6 +7851,18 @@ impl Builder {
                 }
                 if let Some((context, receiver)) = &bound {
                     let context = *context;
+                    if name == "split"
+                        && matches!(*arguments, 1 | 2)
+                        && matches!(receiver, JavaReceiver::Type(path)
+                            if self.java_lang_type(context, path).as_deref() == Some("java::lang::String"))
+                    {
+                        return Some((
+                            context,
+                            JavaReceiver::ArrayOf(Box::new(JavaReceiver::Type(
+                                "java::lang::String".to_owned(),
+                            ))),
+                        ));
+                    }
                     if name == "forName"
                         && matches!(*arguments, 1..=3)
                         && matches!(receiver, JavaReceiver::Type(path)
