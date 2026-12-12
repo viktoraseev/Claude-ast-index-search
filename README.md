@@ -758,6 +758,9 @@ exclude:
 
 ### 3.57.0
 
+- `symbol --in-file` and `symbol --module` now return prefix matches when
+  a bare name has no exact or last-segment match in scope, keeping results
+  consistent with the pagination total.
 - **Detect Python projects that have no `pyproject.toml`** — `detect-stacks`,
   `/initialize`, `stats` and `map` now recognise pip-tools / uv / pipenv /
   poetry projects by `Pipfile`, `Pipfile.lock` and `poetry.lock` anywhere in
@@ -775,6 +778,11 @@ exclude:
   [#67](https://github.com/defendend/Claude-ast-index-search/issues/67) and
   covers the search-scope part of
   [#62](https://github.com/defendend/Claude-ast-index-search/pull/62).
+- **`agrep` no longer runs the system `sg` instead of ast-grep** — on Linux
+  `sg` is usually the shadow-utils "run as another group" tool, and it was
+  picked first because any binary that could be started counted as ast-grep.
+  `agrep` now tries `ast-grep` before `sg` and accepts a binary only when
+  `--version` succeeds and reports ast-grep.
 
 ### 3.56.0
 
