@@ -33,6 +33,11 @@ class ReplayTests(unittest.TestCase):
         self.assertFalse(target.exists())
         seed_native_indexes(evidence, target, self.root, 'source', 'binary', [])
         self.assertTrue((target / 'index.sqlite').is_file())
+        added_dependencies = [(str(self.root / 'dep'), 'digest')]
+        changed_target = self.directory / 'new-dependencies'
+        seed_native_indexes(evidence, changed_target, self.root, 'source', 'binary', added_dependencies)
+        self.assertTrue((changed_target / 'index.sqlite').is_file())
+        self.assertFalse((changed_target / 'dependency-graph/index.sqlite').exists())
 
     def test_method_binding_correction_requires_identical_replies_and_a_witness(self):
         extra = ["A.java", 2, "caller"]

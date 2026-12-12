@@ -569,13 +569,14 @@ def preserve_expected_truth(state, check, source=None):
 def seed_native_indexes(evidence, directory, root, snapshot, binary_hash, dependencies):
     with closing(connect(evidence, read_only=True)) as state:
         metadata = dict(state.execute('SELECT key,value FROM metadata'))
-        if (metadata.get('project_root'), metadata.get('snapshot_sha256'), metadata.get('binary_sha256'),
-            metadata.get('java_dependency_sources')) != (str(root), snapshot, binary_hash, canonical_json(dependencies)):
-            raise ToolError('native index evidence does not match project, sources, binary or Java dependencies')
+        project_identity = tuple(metadata.get(key) for key in
+                                 ('project_root', 'snapshot_sha256', 'binary_sha256'))
+        if project_identity != (str(root), snapshot, binary_hash):
+            raise ToolError('native index evidence does not match project, sources or binary')
         if not state.execute('SELECT 1 FROM replay_finished LIMIT 1').fetchone():
             raise ToolError('native index evidence requires a completed replay case')
     indexes = [(Path('index.sqlite'), snapshot)]
-    if dependencies:
+    if dependencies and metadata.get('java_dependency_sources') == canonical_json(dependencies):
         indexes.append((Path('dependency-graph/index.sqlite'), stable_id([snapshot, dependencies])))
     for relative, expected in indexes:
         native = evidence.parent / relative
@@ -872,7 +873,7 @@ def main(argv=None):
     parser.add_argument("--case-id", action="append", default=[],
                         help="Replay only this exact recorded problem ID. Repeat to select more cases.")
     parser.add_argument("--native-index-evidence", type=Path,
-                        help="Reuse indexes from a completed replay with matching inputs.")
+                        help="Reuse the project index from a matching replay and its graph if Java dependencies match.")
     parser.add_argument("--oracle-evidence", type=Path, help="Supplemental captured operations from the identical target snapshot")
     parser.add_argument("--java-dependency-root", type=Path, action='append', default=[],
                         help="Attach an explicit Java source directory to the replay graph")
