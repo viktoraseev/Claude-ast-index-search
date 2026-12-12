@@ -17,7 +17,8 @@ name = os.path.basename(sys.argv[0])
 with open(os.environ['AUDIT_DELEGATE_LOG'], 'a') as out:
     out.write(json.dumps([name, os.getcwd(), *sys.argv[1:]]) + '\\n')
 if sys.argv[1:] == ['--version']:
-    print('ast-grep 0.0.0-public-fixture')
+    print('sg from shadow-utils' if name == 'sg' and os.environ.get('AUDIT_SG_OTHER')
+          else 'ast-grep 0.0.0-public-fixture')
     key = 'AUDIT_SG_VERSION' if name == 'sg' else 'AUDIT_AST_GREP_VERSION'
     sys.exit(int(os.environ[key]))
 print(os.environ['AUDIT_DELEGATE_OUTPUT'])
@@ -48,15 +49,17 @@ def exercise(binary, base):
     pattern = 'probe($$$)'
     expected, actual = {'agrep': {}}, {'agrep': {}}
     for label, flags, sg, alternate, external_exit, output, provider, exit_code in (
-            ('java-json', ['--lang', 'java', '--json'], 0, 0, 0, '[{"fixture":true}]', 'sg', 0),
-            ('autodetect-text', [], 0, 0, 0, 'public source match', 'sg', 0),
-            ('no-matches', ['--lang', 'java'], 0, 0, 1, '', 'sg', 0),
-            ('external-error', ['--lang', 'java'], 0, 0, 7, '', 'sg', 1),
-            ('failed-probe-fallback', ['--lang', 'java'], 7, 0, 0, 'public fallback', 'ast-grep', 0),
+            ('java-json', ['--lang', 'java', '--json'], 0, 0, 0, '[{"fixture":true}]', 'ast-grep', 0),
+            ('autodetect-text', [], 0, 0, 0, 'public source match', 'ast-grep', 0),
+            ('no-matches', ['--lang', 'java'], 0, 0, 1, '', 'ast-grep', 0),
+            ('external-error', ['--lang', 'java'], 0, 0, 7, '', 'ast-grep', 1),
+            ('failed-probe-fallback', ['--lang', 'java'], 0, 7, 0, 'public fallback', 'sg', 0),
+            ('unrelated-sg', ['--lang', 'java'], 0, 7, 0, '', None, 1),
             ('missing-dependency', ['--lang', 'java'], 127, 127, 0, '', None, 1)):
         before = len(log.read_text().splitlines()) if log.exists() else 0
         code, text = runner.command('agrep', pattern, *flags, acceptable=(0, 1), environment={
             'AUDIT_SG_VERSION': str(sg), 'AUDIT_AST_GREP_VERSION': str(alternate),
+            'AUDIT_SG_OTHER': '1' if label == 'unrelated-sg' else '',
             'AUDIT_DELEGATE_EXIT': str(external_exit), 'AUDIT_DELEGATE_OUTPUT': output})
         records = [json.loads(line) for line in log.read_text().splitlines()[before:]]
         runs = [row for row in records if row[2:3] == ['run']]

@@ -6,7 +6,7 @@ use std::process::Command;
 use tempfile::TempDir;
 
 #[test]
-fn ast_grep_falls_back_when_sg_version_probe_fails() {
+fn ast_grep_falls_back_to_verified_sg_when_the_preferred_probe_fails() {
     let directory = TempDir::new().unwrap();
     let project = directory.path().join("project");
     fs::create_dir_all(project.join(".git")).unwrap();
@@ -18,10 +18,10 @@ fn ast_grep_falls_back_when_sg_version_probe_fails() {
     let scripts = directory.path().join("bin");
     fs::create_dir(&scripts).unwrap();
     for (name, source) in [
-        ("sg", "#!/bin/sh\nexit 7\n"),
+        ("ast-grep", "#!/bin/sh\nexit 7\n"),
         (
-            "ast-grep",
-            "#!/bin/sh\nif [ \"$1\" = '--version' ]; then exit 0; fi\nprintf '[]\\n'\n",
+            "sg",
+            "#!/bin/sh\nif [ \"$1\" = '--version' ]; then printf 'ast-grep 0.1.0\\n'; exit 0; fi\nprintf '[]\\n'\n",
         ),
     ] {
         let path = scripts.join(name);
