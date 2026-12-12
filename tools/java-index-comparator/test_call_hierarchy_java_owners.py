@@ -641,17 +641,19 @@ class Client {
             'package factory; public class Items { public static values.Item get() { return null; } }'
         )
         declaration = model / 'values' / 'Item.java'
-        declaration.write_text('package values; public record Item(int leaf) {}')
+        declaration.write_text('package values; public record Item(int leaf, int other) {}')
         (self.root / 'caller').mkdir()
         (self.root / 'caller' / 'Client.java').write_text(
-            'package caller; import factory.Items; class Client { int read() { return Items.get().leaf(); } }'
+            'package caller; import factory.Items; class Client { '
+            'int read() { return Items.get().leaf() + Items.get().other(); } }'
         )
         with self.state:
             self.state.execute("INSERT INTO metadata VALUES ('jdk_fingerprint','test')")
             self.state.execute("INSERT INTO metadata VALUES ('java_model_source_roots',?)",
                                (json.dumps([str(api), str(model)]),))
-        sites = {(entry['line'], entry['column'])
-                 for entry in self.fixture.structure('caller/Client.java') if entry.get('name') == 'leaf'}
+        entries = self.fixture.structure('caller/Client.java')
+        sites = {(entry['line'], entry['column']) for entry in entries if entry.get('name') == 'leaf'}
+        other = {(entry['line'], entry['column']) for entry in entries if entry.get('name') == 'other'}
         self.assertEqual(len(sites), 1)
         server = structure_server(self.fixture.database.parent)
         with patch.object(server, 'source_methods', wraps=server.source_methods) as attribute:
@@ -659,9 +661,12 @@ class Client {
             self.assertEqual([(binding['file'], binding['name']) for binding in bindings],
                              [(declaration.as_uri(), 'leaf')])
             self.assertEqual(attribute.call_count, 2)
-            self.assertEqual(attribute.call_args.args[1], sorted(sites))
+            self.assertEqual(len(attribute.call_args.args[1]), 4)
         with patch.object(server, 'source_methods', side_effect=AssertionError('unexpected compiler rerun')):
             self.assertEqual(self.fixture.javac_source_methods('caller/Client.java', sites), bindings)
+            second = self.fixture.javac_source_methods('caller/Client.java', other)
+            self.assertEqual([(binding['file'], binding['name']) for binding in second],
+                             [(declaration.as_uri(), 'other')])
 
     def test_lombok_fallback_attributes_only_missing_positions_and_pins_cache(self):
         source = self.root / 'Probe.java'

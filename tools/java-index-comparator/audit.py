@@ -822,18 +822,19 @@ class Fixture:
                           if entry.get('usage_kind') in kinds}
             if requested <= file_sites and len(file_sites) <= 2048:
                 positions = sorted(file_sites)
-        attempts = [positions]
-        if len(positions) > len(requested):
-            # If full-file attribution exceeds javac's bound, try the exact sites.
-            attempts.append(sorted(requested))
-        bindings = attributed(attempts, source_roots, sparse=len(positions) > 32 * len(requested))
+        def attribute_sites(sites, roots, **options):
+            exact = sorted(sites)
+            attempts = [positions, exact] if len(positions) > len(exact) else [exact]
+            return attributed(attempts, roots, sparse=len(positions) > 32 * len(exact), **options)
+
+        bindings = attribute_sites(requested, source_roots)
         found = [binding for binding in bindings or []
                  if (binding['line'], binding['column']) in requested]
         missing = requested - {(binding['line'], binding['column']) for binding in found}
         if missing and expanded_roots != source_roots:
             # An imported declaration can expose a type from a different
             # module even when the caller never imports that type itself.
-            expanded = attributed([sorted(missing)], expanded_roots)
+            expanded = attribute_sites(missing, expanded_roots)
             found.extend(binding for binding in expanded or []
                          if (binding['line'], binding['column']) in missing)
         if self.lombok:
