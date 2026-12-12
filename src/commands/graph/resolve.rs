@@ -2105,7 +2105,13 @@ impl Builder {
             }
             let input_container = self.java_known_container(input_owner, &input_raw);
             let parameter_container = self.java_known_container(parameter_owner, &parameter_raw);
-            if input_container.is_some()
+            let widens_container = matches!(
+                (input_container.as_deref(), parameter_container.as_deref()),
+                (Some("List" | "Set"), Some("Collection" | "Iterable"))
+                    | (Some("Collection"), Some("Iterable"))
+            );
+            if !widens_container
+                && input_container.is_some()
                 && self
                     .java_lang_type_at(parameter_owner, &parameter_raw, parameter_position)
                     .is_some_and(|parameter_jdk| {
@@ -2114,20 +2120,6 @@ impl Builder {
                     })
             {
                 return Some(false);
-            }
-            if matches!(
-                (input_container.as_deref(), parameter_container.as_deref()),
-                (
-                    Some("List" | "Set" | "Collection"),
-                    Some("Collection" | "Iterable")
-                )
-            ) {
-                let Some(parameters) = Self::java_invariant_arguments(parameter) else {
-                    return Some(true);
-                };
-                if parameters.iter().all(|parameter| *parameter == "?") {
-                    return Some(true);
-                }
             }
             // A parameterized subclass needs type-argument substitution before
             // comparing the formal's invariant arguments.
@@ -2197,7 +2189,7 @@ impl Builder {
                 {
                     return Some(false);
                 }
-                if self
+                if widens_container || self
                     .java_invocation_identity_at(input_owner, &input_raw, 0, input_position)
                     .zip(self.java_invocation_identity_at(
                         parameter_owner,

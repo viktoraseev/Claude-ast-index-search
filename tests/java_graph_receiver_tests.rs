@@ -433,6 +433,36 @@ class Probe {
 }
 
 #[test]
+fn two_input_foreach_uses_the_declared_callback_or_the_map_slots() {
+    check_direct_callers(
+        r#"import java.util.Map;
+import java.util.function.BiConsumer;
+record Builder(int finish) {}
+interface Callback<K, V> extends BiConsumer<K, V> {
+ void apply(K key, V value);
+ default void accept(K key, V value) { apply(key, value); }
+}
+class Entries<K, V> {
+ void forEach(Callback<K, V> consumer) {}
+}
+class Store<K, V> {
+ Entries<K, V> entries() { return null; }
+}
+class Probe {
+ void custom(Store<String, Builder> values) {
+  values.entries().forEach((key, builder) -> builder.finish());
+ }
+ void standard(Map<String, Builder> values) {
+  values.forEach((key, builder) -> builder.finish());
+ }
+}
+"#,
+        "finish",
+        &[("custom", 15), ("standard", 18)],
+    );
+}
+
+#[test]
 fn inherited_default_method_result_uses_the_declaring_interface_slot() {
     check_direct_callers(
         r#"record Item(int leaf) {}
@@ -2093,6 +2123,26 @@ class Probe { String use() { return Outer.Nested.leaf(); } }
 "#,
         "leaf",
         &[],
+    );
+}
+
+#[test]
+fn nested_static_call_accepts_a_widened_generic_collection() {
+    check_direct_callers(
+        r#"import java.util.Collection;
+record Id(int value) {}
+class Flight {
+ static class Filter {
+  static Filter byIds(Iterable<Id> ids) { return null; }
+ }
+}
+class Dao {
+ void findIncludingArchived(Flight.Filter filter) {}
+ void find(Collection<Id> ids) { findIncludingArchived(Flight.Filter.byIds(ids)); }
+}
+"#,
+        "byIds",
+        &[("find", 10)],
     );
 }
 

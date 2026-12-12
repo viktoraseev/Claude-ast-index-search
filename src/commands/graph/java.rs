@@ -2480,22 +2480,6 @@ fn expression_receiver(
                                     };
                                 }
                             }
-                            if text(method, source) == "forEach"
-                                && bindings.len() == 2
-                                && index <= 1
-                            {
-                                return JavaReceiver::Element {
-                                    receiver: Box::new(expression_receiver(
-                                        object,
-                                        owner,
-                                        source,
-                                        scopes,
-                                        depth + 1,
-                                    )),
-                                    operation: if index == 0 { "map-key" } else { "map-value" }
-                                        .to_owned(),
-                                };
-                            }
                             if matches!(text(method, source), "max" | "min" | "sorted")
                                 && index <= 1
                             {
@@ -2598,7 +2582,9 @@ fn expression_receiver(
                                 }
                                 return JavaReceiver::Unknown;
                             }
-                            if index > 0 {
+                            let map_callback =
+                                text(method, source) == "forEach" && bindings.len() == 2;
+                            if index > 0 && !map_callback {
                                 return JavaReceiver::Unknown;
                             }
                             let invocation_receiver = object;
@@ -2631,7 +2617,13 @@ fn expression_receiver(
                             let library_input = JavaReceiver::Element {
                                 receiver: Box::new(receiver),
                                 operation:
-                                    if matches!(operation, "ifPresent" | "ifPresentOrElse") {
+                                    if map_callback {
+                                        if index == 0 {
+                                            "map-key"
+                                        } else {
+                                            "map-value"
+                                        }
+                                    } else if matches!(operation, "ifPresent" | "ifPresentOrElse") {
                                         "optional-element"
                                     } else if matches!(
                                         operation,
@@ -2693,7 +2685,7 @@ fn expression_receiver(
                                             ),
                                             context: None,
                                             library_input: (values.len() == 1
-                                                && bindings.len() == 1)
+                                                && (bindings.len() == 1 || map_callback))
                                                 .then(|| Box::new(library_input)),
                                         };
                                     }
