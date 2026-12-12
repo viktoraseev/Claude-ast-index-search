@@ -3603,10 +3603,11 @@ impl Builder {
                 else {
                     continue;
                 };
-                let Some((_, slot)) = self.java_member_projection(target, formal, method, result, 0) else {
+                let context = self.java_callback_factory_slots(target, formal.clone(), true);
+                let Some((_, slot)) = self.java_member_projection(target, &context, method, result, 0) else {
                     continue;
                 };
-                projected = slot;
+                projected = self.java_callback_factory_slots(target, slot, false);
                 &projected
             };
             if !self.java_has_method_variable(target, slot) {
@@ -3760,7 +3761,11 @@ impl Builder {
             if library_arity.is_some() {
                 Some((factory, Self::java_functional_input(callback, index)?.clone()))
             } else {
-                self.java_source_callback_input(factory, callback, index, inputs, 0)
+                let context = self.java_callback_factory_slots(factory, callback.clone(), true);
+                self.java_source_callback_input(factory, &context, index, inputs, 0)
+                    .map(|(owner, input)| {
+                        (owner, self.java_callback_factory_slots(factory, input, false))
+                    })
             }
         };
         let qualifier_is_type =
@@ -9760,6 +9765,39 @@ impl Builder {
         self.java_member_projection(source, callback, target, template, depth + 1)
     }
 
+    /// Keep a factory's method variables distinct from like-named variables
+    /// on the SAM's declaring interface while projecting inherited members.
+    fn java_callback_factory_slots(
+        &self,
+        factory: u32,
+        mut value: JavaReceiver,
+        bind: bool,
+    ) -> JavaReceiver {
+        let is_method_variable = bind && self.java_has_method_variable(factory, &value);
+        match &mut value {
+            JavaReceiver::Parameter(name) if is_method_variable => {
+                return JavaReceiver::BoundVariable { declaration: factory, name: name.clone() };
+            }
+            JavaReceiver::BoundVariable { declaration, name } if !bind && *declaration == factory => {
+                return JavaReceiver::Parameter(name.clone());
+            }
+            JavaReceiver::Parameterized { arguments, .. }
+            | JavaReceiver::BoundType { arguments: Some(arguments), .. } => {
+                for argument in arguments.iter_mut() {
+                    *argument = argument.take().map(|value| {
+                        self.java_callback_factory_slots(factory, value, bind)
+                    });
+                }
+            }
+            JavaReceiver::ArrayOf(element) | JavaReceiver::UpperBound(element) => {
+                let value = std::mem::replace(&mut **element, JavaReceiver::Unknown);
+                **element = self.java_callback_factory_slots(factory, value, bind);
+            }
+            _ => {}
+        }
+        value
+    }
+
     fn java_source_callback_template(
         &self,
         source: u32,
@@ -9768,6 +9806,9 @@ impl Builder {
         inputs: Option<usize>,
         depth: usize,
     ) -> Option<(u32, &JavaReceiver, usize)> {
+        if depth > 32 {
+            return None;
+        }
         let classes = self.java_receiver_classes(source, callback, depth + 1);
         let [class] = classes.as_slice() else {
             return None;
@@ -9830,6 +9871,12 @@ impl Builder {
                     }
                 };
                 return Some((*class, parameter, arity));
+            }
+            if members.clone().all(|member| {
+                let symbol = &self.syms[member as usize];
+                java.is_static_method(&symbol.name, symbol.line, symbol.java_site)
+            }) {
+                return self.java_source_callback_template(*class, template, input, inputs, depth + 1);
             }
             let library_method =
                 if self.java_is_factory(*class, &parent, "java::util::function::Predicate") {

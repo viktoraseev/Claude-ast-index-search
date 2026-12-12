@@ -2930,6 +2930,39 @@ fn future_callback_result_parameters_are_distinct_from_errors() {
 }
 
 #[test]
+fn bounded_unbound_method_reference_keeps_form_chain_type() {
+    check_direct_callers(
+        r#"interface Parameters {}
+record Param(String value) implements Parameters {
+ static Param make(String value) { return new Param(value); }
+ static Param empty() { return new Param(""); }
+}
+interface Handler<T, P extends Parameters, R> { R apply(T target, P params); }
+interface PostHandler<T, P extends Parameters> extends Handler<T, P, P> {}
+class Form { Form decorate(boolean enabled, String message) { return this; } }
+class Post<P extends Parameters> {
+ Form form(P params) { return null; }
+ Form form(String label, P params) { return null; }
+}
+class Page {
+ static <T, P extends Parameters> Post<P> post(PostHandler<T, P> handler) { return null; }
+}
+class Probe {
+ Param save(Param params) { return params; }
+ Form use(Param value) {
+  return Page.post(Probe::save).form(value).decorate(true, "active");
+ }
+ Form explicit(Param value) {
+  return Page.<Probe, Param>post(Probe::save).form(value).decorate(true, "active");
+ }
+}
+"#,
+        "decorate",
+        &[("use", 18), ("explicit", 21)],
+    );
+}
+
+#[test]
 fn enum_name_keeps_the_string_overload_receiver_type() {
     check_direct_callers(
         r#"enum State { ACTIVE }
