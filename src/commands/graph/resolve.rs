@@ -7495,6 +7495,17 @@ impl Builder {
                 context,
                 library_input,
             } => {
+                if name == "mockConstruction"
+                    && matches!(*arguments, 2 | 3)
+                    && *parameter + 1 == *arguments
+                    && *inputs == 2
+                    && *input == 0
+                    && self.java_is_mockito_static(source, receiver.as_deref(), name)
+                {
+                    if let Some(Some(ty)) = class_literals.first() {
+                        return Some((source, JavaReceiver::Type(ty.clone())));
+                    }
+                }
                 if *arguments == 1
                     && *parameter == 0
                     && *input == 0
@@ -8513,6 +8524,33 @@ impl Builder {
                     && self.java_is_mockito_static(source, receiver.as_deref(), name)
                 {
                     return Some((source, JavaReceiver::Type("org::mockito::InOrder".to_owned())));
+                }
+                if targets.is_empty()
+                    && name == "mockConstruction"
+                    && matches!(*arguments, 1..=3)
+                    && self.java_is_mockito_static(source, receiver.as_deref(), name)
+                {
+                    let JavaReceiver::Parameterized { path, arguments } = first_argument.as_deref()? else {
+                        return None;
+                    };
+                    if path == "java::lang::Class" {
+                        return Some((source, JavaReceiver::Parameterized {
+                            path: "org::mockito::MockedConstruction".to_owned(),
+                            arguments: arguments.clone(),
+                        }));
+                    }
+                }
+                if targets.is_empty() && name == "constructed" && *arguments == 0 {
+                    if let Some((owner, JavaReceiver::Parameterized { path, arguments })) = &bound {
+                        if self.java_invocation_identity(*owner, path, 0).as_deref()
+                            == Some("org::mockito::MockedConstruction")
+                        {
+                            return Some((*owner, JavaReceiver::Parameterized {
+                                path: "java::util::List".to_owned(),
+                                arguments: arguments.clone(),
+                            }));
+                        }
+                    }
                 }
                 if targets.is_empty() && name == "get" && *arguments == 1 {
                     let java = self.files[self.syms[source as usize].file as usize]

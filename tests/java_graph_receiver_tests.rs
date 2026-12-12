@@ -2447,6 +2447,28 @@ class LocalVerify {
 }
 
 #[test]
+fn mockito_construction_preserves_the_mock_type() {
+    check_direct_callers(
+        r#"import static org.mockito.Mockito.mockConstruction;
+import static org.mockito.Mockito.verify;
+class Mocked { void leaf() {} }
+class Probe {
+ void initializer() {
+  try (var mocks = mockConstruction(Mocked.class, (mock, context) -> mock.leaf())) {}
+ }
+ void constructed() {
+  try (var mocks = mockConstruction(Mocked.class)) {
+   verify(mocks.constructed().get(0)).leaf();
+  }
+ }
+}
+"#,
+        "leaf",
+        &[("initializer", 5), ("constructed", 8)],
+    );
+}
+
+#[test]
 fn mockito_in_order_verify_keeps_the_mock_type() {
     check_direct_callers(
         r#"import org.mockito.InOrder;
