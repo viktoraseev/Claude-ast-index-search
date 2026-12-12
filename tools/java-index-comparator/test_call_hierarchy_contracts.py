@@ -336,6 +336,31 @@ class CallHierarchyContractsTests(unittest.TestCase):
         self.assertEqual(result['verdict'], 'pass', result['error'])
         self.assertEqual(json.loads(result['expected_json'])['items'], [['Probe.java', 4, 'entry']])
 
+    def test_method_references_retry_the_declaration_after_hierarchy_caret_mismatch(self):
+        column = self.state.execute(
+            "SELECT column FROM call_hierarchy_anchors WHERE path='Probe.java' AND name='leaf'",
+        ).fetchone()[0]
+
+        def response(tool, request):
+            value = self.response(tool, request)
+            if tool == 'ide_call_hierarchy':
+                value['element'].update(
+                    line=1 if request['column'] == column else 3, column=column,
+                )
+            elif request['column'] != column:
+                value['resolvedSymbol'].update(kind='class', name='Probe')
+            return value
+
+        self.oracle.call.side_effect = response
+        result = self.evaluate()
+        self.assertEqual(result['verdict'], 'pass', result['error'])
+        self.assertEqual(json.loads(result['expected_json'])['items'], [['Probe.java', 4, 'entry']])
+        self.assertEqual(
+            [call.args[1]['column'] for call in self.oracle.call.call_args_list
+             if call.args[0] == 'ide_find_references'],
+            [2, column],
+        )
+
     def test_generated_accessor_references_bind_the_successful_usage_anchor(self):
         (self.root / 'Leaf.java').write_text('record Leaf(int leaf) {}\n')
         (self.root / 'Use.java').write_text('class Use {\n java.util.function.ToIntFunction<Leaf> read = Leaf::leaf;\n}\n')

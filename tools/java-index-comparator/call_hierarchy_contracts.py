@@ -40,6 +40,10 @@ class ReferenceCollectionCap(UnsupportedHierarchy):
     pass
 
 
+class ReferenceSelectionMismatch(UnsupportedHierarchy):
+    pass
+
+
 SCHEMA = '''
 CREATE TABLE IF NOT EXISTS call_hierarchy_anchors(
  name TEXT NOT NULL,path TEXT NOT NULL,line INTEGER NOT NULL,
@@ -265,7 +269,7 @@ def selected_references(fixture, check, request, anchor, resolved_kinds, *, part
                         or resolved.get('name') != anchor['name'] \
                         or relative(resolved.get('file'), fixture.root) != anchor['path'] \
                         or resolved.get('line') != anchor['line']:
-                    raise UnsupportedHierarchy('accessor references resolved a different component')
+                    raise ReferenceSelectionMismatch('selected references resolved a different declaration')
             usages = response.get('usages', response.get('references'))
             if not isinstance(usages, list) or any(not isinstance(usage, dict) for usage in usages):
                 raise UnsupportedHierarchy('unknown MCP component reference shape')
@@ -503,7 +507,13 @@ def anchor_owners(fixture, check, anchor, *, exact_member=False, pending_methods
                     selected = response.get('element')
                     if isinstance(selected, dict) and relative(selected.get('file'), fixture.root) == anchor['path'] \
                             and (selected.get('line'), selected.get('column')) == (anchor['line'], anchor['column']):
-                        return callable_reference_owners(fixture, check, anchor, method_column=column), False
+                        try:
+                            references = callable_reference_owners(fixture, check, anchor, method_column=column)
+                        except ReferenceSelectionMismatch:
+                            # The hierarchy and references tools can interpret the
+                            # same caret differently. Validate the declaration caret too.
+                            references = callable_reference_owners(fixture, check, anchor)
+                        return references, False
         raise UnsupportedHierarchy('MCP selected a different call hierarchy declaration')
     if len(same_line) > 1 and selected.get('column') != anchor['column']:
         raise UnsupportedHierarchy('same-line callable selection requires exact MCP column')
