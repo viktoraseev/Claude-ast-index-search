@@ -1952,9 +1952,12 @@ impl Builder {
         let java = self.files[self.syms[context as usize].file as usize]
             .java
             .as_ref()?;
+        // None of TYPES is declared in java.io or java.util. An indexed
+        // declaration with the same name was already checked above.
         if java.imports.iter().any(|import| {
             (import.ends_with(&format!("::{short}")) && import != &format!("java::lang::{short}"))
-                || (import.ends_with("::*") && import != "java::lang::*")
+            || (import.ends_with("::*")
+                && !matches!(import.as_str(), "java::lang::*" | "java::io::*" | "java::util::*"))
         }) || java
             .static_imports
             .iter()
@@ -11206,6 +11209,8 @@ mod tests {
         std::fs::create_dir_all(&base).unwrap();
         let root = tempfile::tempdir_in(base).unwrap();
         std::fs::write(root.path().join("Probe.java"), r#"package view;
+import java.io.*;
+import java.util.*;
 import java.util.function.Function;
 class Maybe<T> {
     <U> Maybe<U> flatMap(Function<? super T, ? extends Maybe<? extends U>> f) { return null; }
