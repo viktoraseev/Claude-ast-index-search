@@ -523,26 +523,30 @@ fn nested_href_result_survives_generic_method_reference_factory() {
 class Html {
  static class Href { Href classes(String... values) { return this; } }
 }
+interface Params {
+ record Empty() implements Params { static Empty empty() { return new Empty(); } }
+}
 class Pain {
- record Method<T, P>(Class<T> owner) {}
- interface Callback<T, P, R> extends Serializable { R apply(T target, P params); }
- interface Getter<T, P> extends Callback<T, P, String> { String apply(T target, P params); }
- record Page<T, P>(Class<T> owner) {
+ record Request<P extends Params>(P params) {}
+ record Method<T, P extends Params>(Class<T> owner) {}
+ interface Callback<T, P extends Params, R> extends Serializable { R apply(T target, Request<P> params); }
+ interface Getter<T, P extends Params> extends Callback<T, P, String> { String apply(T target, Request<P> params); }
+ record Page<T, P extends Params>(Class<T> owner) {
   Html.Href makeHref(Html text, P params) { return null; }
   Html.Href makeHref(P params) { return null; }
  }
- <T, P> Page<T, P> getPage(Method<T, P> method) { return null; }
- <T, P> Page<T, P> getPage(Getter<T, P> getter) { return null; }
+ <T, P extends Params> Page<T, P> getPage(Method<T, P> method) { return null; }
+ <T, P extends Params> Page<T, P> getPage(Getter<T, P> getter) { return null; }
 }
 class Probe extends Pain {
- String index(String params) { return params; }
+ String index(Request<Params.Empty> request) { return ""; }
  void navigation() {
-  getPage(Probe::index).makeHref(new Html(), "").classes("nav");
+  getPage(Probe::index).makeHref(new Html(), Params.Empty.empty()).classes("nav");
  }
 }
 "#,
         "classes",
-        &[("navigation", 18)],
+        &[("navigation", 22)],
     );
 }
 

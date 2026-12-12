@@ -3772,7 +3772,10 @@ impl Builder {
         ) {
             return None;
         }
-        let mut inferred_inputs = HashMap::new();
+        let mut inferred_inputs = JavaResultBindings {
+            types: bindings.types.clone(),
+            explicit: bindings.explicit,
+        };
         let mut unbound_receiver = None;
         let mut method_bindings = JavaResultBindings {
             types: HashMap::new(),
@@ -3796,7 +3799,7 @@ impl Builder {
                 (*target, parameters.get(index - usize::from(unbound))?.as_deref())
             };
             let (context, input) = if let JavaReceiver::Parameter(variable) = input {
-                if let Some(bound) = bindings.types.get(variable).or_else(|| inferred_inputs.get(variable)) {
+                if let Some(bound) = inferred_inputs.types.get(variable) {
                     bound.clone()
                 } else if !bindings.explicit
                     && self.java_has_method_variable(factory, input)
@@ -3807,14 +3810,35 @@ impl Builder {
                     if !self.java_result_bound_accepts(factory, variable, (parameter_owner, &ty)) {
                         return None;
                     }
-                    inferred_inputs.insert(variable.clone(), (parameter_owner, ty.clone()));
+                    inferred_inputs
+                        .types
+                        .insert(variable.clone(), (parameter_owner, ty.clone()));
                     (parameter_owner, ty)
                 } else {
                     return None;
                 }
             } else {
-                let value =
-                    self.java_substitute_result_slots(input_scope, input, &bindings.types, 0)?;
+                if !inferred_inputs.explicit
+                    && self.java_has_method_variable(factory, input)
+                    && Self::java_type_variable_matches(input, &|name| {
+                        !inferred_inputs.types.contains_key(name)
+                    })
+                {
+                    // Parameterized reference inputs constrain nested type
+                    // variables invariantly, even with a fixed SAM result.
+                    let identity = self.java_invocation_identity(parameter_owner, parameter?, 0)?;
+                    self.java_match_result_slot(
+                        factory,
+                        input,
+                        (parameter_owner, &identity),
+                        &mut inferred_inputs,
+                        true,
+                        0,
+                    )?;
+                }
+                let value = self.java_substitute_result_slots(
+                    input_scope, input, &inferred_inputs.types, 0,
+                )?;
                 self.java_receiver_invocation_type(input_scope, &value)?
             };
             let mut projected_parameter = None;
@@ -3892,7 +3916,7 @@ impl Builder {
             let ty = Self::java_boxed_type(ty).unwrap_or(ty);
             Some((*target, self.java_invocation_identity(*target, ty, 0)?))
         })()?;
-        bindings.types.extend(inferred_inputs);
+        bindings.types = inferred_inputs.types;
         Some(result)
     }
 
