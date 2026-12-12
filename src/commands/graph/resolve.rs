@@ -2859,7 +2859,9 @@ impl Builder {
     ) -> bool {
         match template {
             JavaReceiver::Parameter(parameter) => predicate(parameter),
-            JavaReceiver::ArrayOf(element) => Self::java_type_variable_matches(element, predicate),
+            JavaReceiver::ArrayOf(element) | JavaReceiver::UpperBound(element) => {
+                Self::java_type_variable_matches(element, predicate)
+            }
             JavaReceiver::Parameterized { arguments, .. }
             | JavaReceiver::BoundType { arguments: Some(arguments), .. } => arguments
                 .iter()
@@ -3003,6 +3005,14 @@ impl Builder {
         let java = self.files[symbol.file as usize].java.as_ref()?;
         let (input_owner, input) = input;
         match template {
+            JavaReceiver::UpperBound(bound) => self.java_match_result_slot(
+                target,
+                bound,
+                (input_owner, input),
+                bindings,
+                false,
+                depth + 1,
+            ),
             JavaReceiver::ArrayOf(element) => self.java_match_result_slot(
                 target,
                 element,
@@ -6515,28 +6525,44 @@ impl Builder {
         receiver: Option<&JavaReceiver>,
         depth: usize,
     ) -> bool {
-        const MOCKITO: &str = "org::mockito::Mockito";
-        if let Some(receiver) = receiver {
-            return self.java_is_factory(source, receiver, MOCKITO)
-                || self.java_value_receiver(source, receiver, depth + 1)
+        self.java_is_mockito_static(source, receiver, "verify")
+            || receiver.is_some_and(|receiver| {
+                self.java_value_receiver(source, receiver, depth + 1)
                     .and_then(|(owner, value)| self.java_declared_receiver(owner, &value, depth + 1))
                     .and_then(|(owner, value)| match value {
                         JavaReceiver::Type(path) => self.java_invocation_identity(owner, &path, 0),
+                        JavaReceiver::BoundType { class, arguments: None } => {
+                            Some(self.syms[class as usize].qual.clone())
+                        }
                         _ => None,
                     })
-                    .as_deref() == Some("org::mockito::InOrder");
+                    .as_deref() == Some("org::mockito::InOrder")
+            })
+    }
+
+    fn java_is_mockito_static(
+        &self,
+        source: u32,
+        receiver: Option<&JavaReceiver>,
+        name: &str,
+    ) -> bool {
+        const MOCKITO: &str = "org::mockito::Mockito";
+        if let Some(receiver) = receiver {
+            return self.java_is_factory(source, receiver, MOCKITO);
         }
         let file = self.syms[source as usize].file;
         let Some(java) = &self.files[file as usize].java else {
             return false;
         };
+        let suffix = format!("::{name}");
+        let import = format!("{MOCKITO}{suffix}");
         let mut imports = java
             .static_imports
             .iter()
-            .filter(|name| name.ends_with("::verify"));
-        imports.next().map(String::as_str) == Some("org::mockito::Mockito::verify")
+            .filter(|name| name.ends_with(&suffix));
+        imports.next() == Some(&import)
             && imports.next().is_none()
-            && self.resolve_in_class_scope(source, "verify").is_none()
+            && self.resolve_in_class_scope(source, name).is_none()
             && self
                 .resolve_java_type(source, self.namespace_of(source), MOCKITO, None)
                 .is_empty()
@@ -8290,6 +8316,13 @@ impl Builder {
                     && self.java_is_mockito_verify(source, receiver.as_deref(), depth)
                 {
                     return Some((source, first_argument.as_deref()?.clone()));
+                }
+                if targets.is_empty()
+                    && name == "inOrder"
+                    && *arguments > 0
+                    && self.java_is_mockito_static(source, receiver.as_deref(), name)
+                {
+                    return Some((source, JavaReceiver::Type("org::mockito::InOrder".to_owned())));
                 }
                 if targets.is_empty() && name == "get" && *arguments == 1 {
                     let java = self.files[self.syms[source as usize].file as usize]
@@ -11166,6 +11199,46 @@ pub fn build_symbol_graph(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn java_nested_callback_wildcard_preserves_fluent_receiver() {
+        let base = Path::new(env!("CARGO_MANIFEST_DIR")).join(".artifacts/tests");
+        std::fs::create_dir_all(&base).unwrap();
+        let root = tempfile::tempdir_in(base).unwrap();
+        std::fs::write(root.path().join("Probe.java"), r#"package view;
+import java.util.function.Function;
+class Maybe<T> {
+    <U> Maybe<U> flatMap(Function<? super T, ? extends Maybe<? extends U>> f) { return null; }
+    <U> Maybe<U> map(Function<? super T, ? extends U> f) { return null; }
+}
+class Query {
+    static Maybe<Query> parse(String value) { return null; }
+    Query remove() { return this; }
+    Query append() { return this; }
+}
+class Other {
+    Other append() { return this; }
+}
+class Probe {
+    Maybe<Query> run(Maybe<String> value) {
+        return value.flatMap(Query::parse).map(query -> query.remove().append());
+    }
+}
+"#).unwrap();
+        let mut conn = Connection::open_in_memory().unwrap();
+        db::init_db(&conn).unwrap();
+        crate::indexer::index_directory(&mut conn, root.path(), false, false).unwrap();
+        build_symbol_graph(&mut conn, root.path(), false).unwrap();
+        let mut targets = conn.prepare(
+            "SELECT target.qualified_name FROM symbol_edges edge
+             JOIN symbols caller ON caller.id = edge.source_id
+             JOIN symbols target ON target.id = edge.target_id
+             WHERE caller.name = 'run' AND target.name = 'append'",
+        ).unwrap();
+        let targets = targets.query_map([], |row| row.get::<_, String>(0)).unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>().unwrap();
+        assert_eq!(targets, ["view.Query.append"]);
+    }
 
     #[test]
     fn java_scalar_generic_result_uses_invocation_witness() {

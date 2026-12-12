@@ -2153,11 +2153,16 @@ class Probe {
  void ordered(Mocked mock) { InOrder order = inOrder(mock); order.verify(mock).leaf(); }
  void withMode(InOrder order, Mocked mock) { order.verify(mock, null).leaf(); }
  void unrelated(Other.InOrder order, Mocked mock) { order.verify(mock).leaf(); }
+ void inferred(Mocked mock) { var order = inOrder(mock); order.verify(mock).leaf(); }
 }
 class Other { static class InOrder { Object verify(Mocked mock) { return null; } } }
+class Shadowed {
+ Other.InOrder inOrder(Mocked mock) { return null; }
+ void inferredLocal(Mocked mock) { var order = inOrder(mock); order.verify(mock).leaf(); }
+}
 "#,
         "leaf",
-        &[("ordered", 5), ("withMode", 6)],
+        &[("ordered", 5), ("withMode", 6), ("inferred", 8)],
     );
 }
 
