@@ -494,6 +494,30 @@ class Probe {
 }
 
 #[test]
+fn block_lambda_returns_preserve_the_shared_fluent_result_type() {
+    check_direct_callers(
+        r#"import java.util.function.Function;
+import java.util.function.Predicate;
+record Block(boolean completed) {}
+interface Items<T> {
+ <R> Items<R> map(Function<? super T, R> mapper);
+ Items<T> filter(Predicate<? super T> predicate);
+}
+class Probe {
+ void normalize(Items<Block> blocks, boolean keep) {
+  blocks.map(block -> {
+   if (keep) return block;
+   return new Block(false);
+  }).filter(block -> block.completed());
+ }
+}
+"#,
+        "completed",
+        &[("normalize", 9)],
+    );
+}
+
+#[test]
 fn returned_generic_factory_targets_its_lambda_argument() {
     check_direct_callers(
         r#"import java.util.function.UnaryOperator;

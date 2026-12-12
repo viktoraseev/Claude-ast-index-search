@@ -1819,6 +1819,31 @@ fn invocation_argument_types(
                             .count()
                     };
                     let result = argument.child_by_field_name("body").and_then(|body| {
+                        if body.kind() == "block" {
+                            let mut returns = Vec::new();
+                            let mut complete = true;
+                            walk_tree_preorder(&body, |node| match node.kind() {
+                                "lambda_expression" | "class_body" => WalkControl::SkipChildren,
+                                "return_statement" => {
+                                    let expression = node.named_children(&mut node.walk())
+                                        .find(|child| !child.is_extra());
+                                    if let Some(expression) = expression.filter(|_| returns.len() < 8) {
+                                        returns.push(expression_receiver(expression, owner, source, scopes, 0));
+                                        WalkControl::SkipChildren
+                                    } else {
+                                        complete = false;
+                                        WalkControl::Stop
+                                    }
+                                }
+                                _ => WalkControl::Continue,
+                            });
+                            return complete.then(|| returns.into_iter().reduce(|first, second| {
+                                JavaReceiver::Conditional {
+                                    consequence: Box::new(first),
+                                    alternative: Box::new(second),
+                                }
+                            })).flatten().map(FunctionalResult::Expression);
+                        }
                         if body.kind() == "identifier" {
                             let name = text(body, source);
                             if parameters.kind() == "identifier" {
