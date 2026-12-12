@@ -697,6 +697,15 @@ public class JavaStructure {
             }
             if (!classPath.isEmpty()) options.addAll(List.of("-classpath", classPath));
             if (!sourcePath.isEmpty()) options.addAll(List.of("-sourcepath", sourcePath));
+            var archives = new HashSet<Path>();
+            if (!classPath.isEmpty()) {
+                for (String entry : classPath.split(Pattern.quote(File.pathSeparator))) {
+                    var archive = Path.of(entry);
+                    if (entry.endsWith(".jar") && Files.isRegularFile(archive)) {
+                        archives.add(archive.toRealPath());
+                    }
+                }
+            }
             var compiledSources = new ArrayList<Path>(List.of(file));
             if (!processorSources.isEmpty()) {
                 for (String source : processorSources.split(java.util.regex.Pattern.quote(java.io.File.pathSeparator)))
@@ -809,6 +818,27 @@ public class JavaStructure {
                                         + ",\"platform_module\":" + quote(moduleName) + "}");
                             } catch (IOException error) {
                                 // An unavailable platform module does not establish a binding.
+                            }
+                        } else if (!archives.isEmpty()) {
+                            try {
+                                String binary = task.getElements().getBinaryName(owner).toString();
+                                var compiled = manager.getJavaFileForInput(
+                                    StandardLocation.CLASS_PATH, binary, JavaFileObject.Kind.CLASS);
+                                if (compiled != null && "jar".equals(compiled.toUri().getScheme())) {
+                                    String location = compiled.toUri().getRawSchemeSpecificPart();
+                                    int member = location.indexOf("!/");
+                                    if (member >= 0) {
+                                        var archive = Path.of(java.net.URI.create(location.substring(0, member))).toRealPath();
+                                        if (archives.contains(archive)) {
+                                            matches.add("{\"line\":" + line + ",\"column\":" + column
+                                                + ",\"name\":" + quote(method.getSimpleName().toString())
+                                                + ",\"classpath_archive\":" + quote(archive.toUri().toString())
+                                                + ",\"binary_owner\":" + quote(binary) + "}");
+                                        }
+                                    }
+                                }
+                            } catch (IOException | IllegalArgumentException error) {
+                                // An unavailable or unconfigured archive cannot prove an external binding.
                             }
                         }
                         return;

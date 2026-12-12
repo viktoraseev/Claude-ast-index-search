@@ -644,7 +644,7 @@ def method_position_owners(fixture, check, known, candidates=None):
                 position = binding['line'], binding['column']
                 if position not in remaining or binding['name'] != name:
                     continue
-                if 'platform_module' in binding:
+                if 'platform_module' in binding or 'classpath_archive' in binding:
                     positions.pop(position, None)
                     continue
                 uri = urlparse(binding['file'])

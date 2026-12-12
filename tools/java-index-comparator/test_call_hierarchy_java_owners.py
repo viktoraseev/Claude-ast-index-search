@@ -873,6 +873,27 @@ class Client {
         self.assertIsNotNone(binding)
         self.assertEqual(binding['first'][0], 4)
 
+    def test_javac_reports_methods_loaded_from_explicit_classpath_archives(self):
+        dependency = self.directory / 'BinaryType.java'
+        dependency.write_text('package deps; public class BinaryType { public int value() { return 1; } }')
+        classes = self.directory / 'classes'
+        subprocess.run(['javac', '-d', str(classes), str(dependency)], check=True, capture_output=True)
+        jar = self.directory / 'dependency.jar'
+        with ZipFile(jar, 'w') as archive:
+            archive.write(classes / 'deps/BinaryType.class', 'deps/BinaryType.class')
+        (self.root / 'Probe.java').write_text(
+            'import deps.BinaryType; class Probe { int read(BinaryType value) { return value.value(); } }'
+        )
+        entries = self.fixture.structure('Probe.java')
+        sites = {(e['line'], e['column']) for e in entries if e.get('usage_kind') == 'call'}
+        self.assertEqual(self.fixture.javac_source_methods('Probe.java', sites), [])
+        self.fixture.java_classpath = java_classpath_snapshot([jar])
+        bindings = self.fixture.javac_source_methods('Probe.java', sites)
+        self.assertEqual(len(bindings), 1)
+        self.assertEqual(bindings[0]['name'], 'value')
+        self.assertEqual(bindings[0]['binary_owner'], 'deps.BinaryType')
+        self.assertEqual(bindings[0]['classpath_archive'], jar.resolve().as_uri())
+
     def test_javac_diagnostic_limit_does_not_produce_empty_attribution(self):
         source = self.root / 'Probe.java'
         source.write_text('class Probe { void call() { missing(0); } }\n')
