@@ -2948,29 +2948,34 @@ fn nested_collection_factories_preserve_lambda_element_types() {
     check_direct_callers(
         r#"import java.util.Collection;
 import java.util.List;
-import java.util.function.Function;
-interface Deferred<T> { T get(); }
+interface Deferred<T> extends java.util.concurrent.Callable<T> { T call(); }
 class Maybe<T> {
  static <T> Maybe<T> ofNullable(T value) { return null; }
  T getOrElse(T fallback) { return fallback; }
- T getOrElse(Deferred<T> fallback) { return fallback.get(); }
+ T getOrElse(Deferred<T> fallback) { return fallback.call(); }
 }
-interface Values<E> { <R> List<R> map(Function<? super E, R> mapper); }
+interface Mapping<T, R> extends java.util.function.Function<T, R> { R apply(T value); }
+interface Values<E> extends Collection<E> { <R> List<R> map(Mapping<? super E, R> mapper); }
+interface ListValues<E> extends Values<E>, List<E> {}
 class CollectionsEx {
  static <E> Values<E> wrap(Collection<E> values) { return null; }
- static <E> Values<E> wrap(List<E> values) { return null; }
+ static <E> ListValues<E> wrap(List<E> values) { return null; }
 }
-record Item(int amount) { int leaf() { return amount; } }
-record Result(List<Item> items) {}
 class Probe {
- List<Integer> use(Result result) {
+ List<Integer> reference(Result result) {
   return CollectionsEx.wrap(Maybe.ofNullable(result.items()).getOrElse(List::of))
       .map(item -> item.leaf());
  }
+ List<Integer> value(Result result) {
+  return CollectionsEx.wrap(Maybe.ofNullable(result.items()).getOrElse(List.of()))
+      .map(item -> item.leaf());
+ }
+ record Item(int amount) { int leaf() { return amount; } }
+ record Result(List<Item> items) {}
 }
 "#,
         "leaf",
-        &[("use", 18)],
+        &[("reference", 17), ("value", 21)],
     );
 }
 

@@ -2425,6 +2425,16 @@ impl Builder {
             {
                 return Some(false);
             }
+            if inputs.is_empty()
+                && parameters.len() == 1
+                && !self.syms[parameters[0] as usize].qual.starts_with("java::")
+                && self.java_invocation_identity_at(input_owner, input, 0, input_position)
+                    .is_some_and(|path| matches!(
+                        path.as_str(), "java::util::List" | "java::util::Set" | "java::util::Map"
+                    ))
+            {
+                return Some(false);
+            }
             return None;
         };
         if self.syms[*parameter_class as usize].kind == "class" {
@@ -2800,6 +2810,17 @@ impl Builder {
         else {
             return None;
         };
+        // An empty factory needs a target to infer its element type, but its
+        // collection erasure is independent of that target.
+        if name == "of" && *arguments == 0 {
+            if let Some(receiver) = receiver.as_deref() {
+                for class in ["java::util::List", "java::util::Set", "java::util::Map"] {
+                    if self.java_is_factory(source, receiver, class) {
+                        return Some((source, class.to_owned()));
+                    }
+                }
+            }
+        }
         let targets =
             self.java_invocation_targets(source, receiver.as_deref(), name, *line, *arguments, 0);
         let [target] = targets.as_slice() else {
