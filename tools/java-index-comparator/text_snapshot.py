@@ -3,6 +3,7 @@
 This is text evidence only, never a replacement for semantic navigation.
 Every stored line is confirmed by both its MCP location and full-line preview.
 """
+from functools import lru_cache
 import hashlib
 import json
 import re
@@ -399,23 +400,35 @@ def copy_snapshot(source, destination, root):
     if not ready or ready[0] != 'true':
         raise ToolError('recorded full-line snapshot is incomplete')
     files = {row['path']: row for row in source.execute('SELECT * FROM text_snapshot_files')}
+    template = TextSnapshot(root, destination, None, None)
+
+    def decode_page(response_id, tool, request_json, response_json):
+        if response_id != oracle_response_id(tool, request_json, response_json):
+            raise ToolError('recorded full-line response/request identity is invalid')
+        return json.loads(request_json), json.loads(response_json)
+
+    cached_page = lru_cache(maxsize=8)(decode_page)
     seen = set()
     for path in java_files(root):
         relative = path.relative_to(root).as_posix()
         row = files.get(relative)
-        if row is None or row['status'] != 'complete' or row['sha256'] != file_sha256(path):
+        if row is None or row['status'] != 'complete':
             raise ToolError('recorded full-line source inventory differs')
         data, lines = source_lines(path)
+        if row['sha256'] != hashlib.sha256(data).hexdigest():
+            raise ToolError('recorded full-line source inventory differs')
         partitions = iter(line_partitions(lines, TextSnapshot.RESULT_CAP))
         planned = next(partitions)
         matches, cursor, pages, cursors = [], None, [], set()
-        initial = TextSnapshot(root, destination, None, None).arguments(relative)
+        initial = template.arguments(relative)
         allowed = None
         for page in source.execute('''SELECT p.page,r.* FROM text_snapshot_pages p
             JOIN oracle_responses r ON r.id=p.response_id WHERE p.path=? ORDER BY p.page''', (relative,)):
-            request, response = json.loads(page['request_json']), json.loads(page['response_json'])
-            if page['id'] != oracle_response_id(page['tool'], page['request_json'], page['response_json']):
-                raise ToolError('recorded full-line response/request identity is invalid')
+            request_json, response_json = page['request_json'], page['response_json']
+            # Group pages recur for adjacent files. Key on the raw bytes so
+            # an updated archive row cannot reuse an earlier validation.
+            decode = cached_page if len(request_json) + len(response_json) <= 256 * 1024 else decode_page
+            request, response = decode(page['id'], page['tool'], request_json, response_json)
             if not cursor:
                 paths = request.get('paths') if isinstance(request, dict) else None
                 if (not isinstance(paths, list) or not paths or len(paths) > TextSnapshot.GROUP_FILES

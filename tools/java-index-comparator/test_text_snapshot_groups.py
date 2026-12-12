@@ -163,7 +163,9 @@ class GroupedTests(unittest.TestCase):
         self.state.execute("UPDATE text_snapshot_lines SET content='FAKE'")
         self.state.commit()
         destination = self.database('replay')
-        copy_snapshot(self.state, destination, self.root)
+        with patch('text_snapshot.json.loads', wraps=json.loads) as decode:
+            copy_snapshot(self.state, destination, self.root)
+        self.assertEqual(decode.call_count, 2)
         self.assertIn('Ω', destination.execute("SELECT content FROM text_snapshot_lines WHERE path='A.java'").fetchone()[0])
 
     def test_interruption_keeps_completed_groups_and_resume_queries_only_missing_file(self):

@@ -191,9 +191,9 @@ class TextSnapshotTests(unittest.TestCase):
             result = replay(self.directory / 'evidence.sqlite', self.root, binary, self.directory / 'replay')
         self.assertTrue(result['verified'], json.dumps(result))
         self.assertEqual(result['counts'], {'pass': 3})
-        # Two files: validate archived raw proof once, validate the shared
-        # snapshot once. Adding replay cases must not add project-wide hashes.
-        self.assertEqual(fingerprints.call_count, 4)
+        # Replay hashes the bytes it reads to check the raw proof. The
+        # shared snapshot is revalidated once for both files.
+        self.assertEqual(fingerprints.call_count, 2)
 
     def test_shared_replay_session_still_rejects_sources_changed_mid_batch(self):
         binary = Path(os.environ.get('AST_INDEX_TEST_BINARY', 'target/release/ast-index')).resolve()
