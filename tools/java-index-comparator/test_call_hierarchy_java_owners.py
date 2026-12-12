@@ -616,7 +616,7 @@ class Client {
 
     def test_sparse_javac_attribution_skips_large_unrequested_batch(self):
         source = self.root / 'Probe.java'
-        calls = '\n'.join('valid();' for _ in range(64))
+        calls = '\n'.join('valid();' for _ in range(300))
         source.write_text('class Probe { void valid() {} void test() {\n' + calls + '\n} }\n')
         server = structure_server(self.fixture.database.parent)
         with self.state:
@@ -629,6 +629,18 @@ class Client {
             attribute.assert_called_once()
         with patch.object(server, 'source_methods', side_effect=AssertionError('unexpected compiler rerun')):
             self.assertEqual(self.fixture.javac_source_methods('Probe.java', requested), bindings)
+
+    def test_javac_method_attribution_reuses_a_bounded_batch_across_names(self):
+        source = self.root / 'Probe.java'
+        calls = '\n'.join('alpha(); beta();' for _ in range(32))
+        source.write_text('class Probe { void alpha() {} void beta() {} void test() {\n' + calls + '\n} }\n')
+        with self.state:
+            self.state.execute("INSERT INTO metadata VALUES ('jdk_fingerprint','test')")
+        server = structure_server(self.fixture.database.parent)
+        with patch.object(server, 'source_methods', wraps=server.source_methods) as attribute:
+            self.assertEqual(self.fixture.javac_source_methods('Probe.java', {(2, 1)})[0]['name'], 'alpha')
+            self.assertEqual(self.fixture.javac_source_methods('Probe.java', {(2, 10)})[0]['name'], 'beta')
+            attribute.assert_called_once()
 
     def test_javac_constructor_attribution_reuses_a_bounded_batch_across_names(self):
         source = self.root / 'Probe.java'
