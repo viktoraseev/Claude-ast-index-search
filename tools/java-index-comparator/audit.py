@@ -826,7 +826,12 @@ class Fixture:
         def attribute_sites(sites, roots, **options):
             exact = sorted(sites)
             attempts = [positions, exact] if len(positions) > len(exact) else [exact]
-            return attributed(attempts, roots, sparse=len(positions) > 32 * len(exact), **options)
+            # Constructor checks are grouped by name across the project. A
+            # bounded file batch can serve several independent name checks.
+            bounded_constructors = attribution == 'source_constructors' and len(positions) <= 256
+            return attributed(attempts, roots,
+                              sparse=not bounded_constructors and len(positions) > 32 * len(exact),
+                              **options)
 
         bindings = attribute_sites(requested, source_roots)
         found = [binding for binding in bindings or []

@@ -610,6 +610,24 @@ class Client {
         with patch.object(server, 'source_methods', side_effect=AssertionError('unexpected compiler rerun')):
             self.assertEqual(self.fixture.javac_source_methods('Probe.java', requested), bindings)
 
+    def test_javac_constructor_attribution_reuses_a_bounded_batch_across_names(self):
+        source = self.root / 'Probe.java'
+        calls = '\n'.join('new Alpha(); new Beta();' for _ in range(32))
+        source.write_text('class Probe { void test() {\n' + calls + '\n} }\n'
+                          'class Alpha { Alpha() {} } class Beta { Beta() {} }')
+        with self.state:
+            self.state.execute("INSERT INTO metadata VALUES ('jdk_fingerprint','test')")
+        entries = self.fixture.structure('Probe.java')
+        sites = {entry['name']: (entry['line'], entry['column']) for entry in entries
+                 if entry.get('usage_kind') == 'constructor_call'}
+        server = structure_server(self.fixture.database.parent)
+        with patch.object(server, 'source_constructors', wraps=server.source_constructors) as attribute:
+            first = self.fixture.javac_source_constructors('Probe.java', {sites['Alpha']})
+            second = self.fixture.javac_source_constructors('Probe.java', {sites['Beta']})
+        self.assertEqual([binding['name'] for binding in first + second], ['Alpha', 'Beta'])
+        attribute.assert_called_once()
+        self.assertGreaterEqual(len(attribute.call_args.args[1]), 64)
+
     def test_javac_worker_resolves_each_source_snapshot_and_recovers_after_exit(self):
         source = self.root / 'Probe.java'
         server = structure_server(self.fixture.database.parent)
