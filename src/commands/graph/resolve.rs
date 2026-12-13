@@ -2164,6 +2164,9 @@ impl Builder {
                             loose, depth + 1,
                         );
                     }
+                    if self.java_hierarchy_is_known(inputs[0]) {
+                        return Some(false);
+                    }
                 }
             }
             if parameters.len() == 1
@@ -11620,6 +11623,7 @@ class RetryPolicy<R> implements Policy<R> {}
 class Factory {
     static <R, P extends Policy<R>> Executor<R> with(P policy, P... rest) { return null; }
     static <R, P extends Policy<R>> Executor<R> with(P[] policies) { return null; }
+    static <R> Executor<R> with(java.util.List<? extends Policy<R>> policies) { return null; }
 }
 class Executor<R> {
     <T extends R> T get(Supplier<T> supplier) { return supplier.get(); }
