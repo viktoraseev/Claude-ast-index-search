@@ -3415,7 +3415,13 @@ impl Builder {
                     let Some((owner, spelling)) = self.java_receiver_invocation_type(owner, &parent) else {
                         continue;
                     };
-                    let identity = self.java_invocation_identity(owner, &spelling, 0)?;
+                    let (owner, identity) = self.java_invocation_identity(owner, &spelling, 0)
+                        .map(|identity| (owner, identity))
+                        .or_else(|| {
+                            // The projection can still contain nested types from the caller.
+                            self.java_invocation_identity(input_owner, &spelling, 0)
+                                .map(|identity| (input_owner, identity))
+                        })?;
                     self.java_match_result_slot(
                         target, template, (owner, &identity), bindings, true, 0,
                     )?;
@@ -11615,22 +11621,35 @@ class Probe {
         std::fs::create_dir_all(&base).unwrap();
         let root = tempfile::tempdir_in(base).unwrap();
         std::fs::write(
-            root.path().join("Probe.java"),
-            r#"interface Supplier<T> { T get(); }
-interface Contextual<T> { T get(Object context); }
+            root.path().join("Factory.java"),
+            r#"package library;
 interface Policy<R> {}
-class RetryPolicy<R> implements Policy<R> {}
-class Factory {
-    static <R, P extends Policy<R>> Executor<R> with(P policy, P... rest) { return null; }
-    static <R, P extends Policy<R>> Executor<R> with(P[] policies) { return null; }
-    static <R> Executor<R> with(java.util.List<? extends Policy<R>> policies) { return null; }
+class PolicyListeners<S, R> {}
+abstract class FailurePolicy<S, R> extends PolicyListeners<S, R> implements Policy<R> {}
+abstract class DelayablePolicy<S, R> extends FailurePolicy<S, R> {}
+public class Factory {
+    public interface Supplier<T> { T get(); }
+    public interface Contextual<T> { T get(Object context); }
+    public static class RetryPolicy<R> extends DelayablePolicy<RetryPolicy<R>, R> {}
+    public static class Executor<R> extends PolicyListeners<Executor<R>, R> {
+        public <T extends R> T get(Supplier<T> supplier) { return supplier.get(); }
+        public <T extends R> T get(Contextual<T> supplier) { return supplier.get(null); }
+    }
+    public static <R, P extends Policy<R>> Executor<R> with(P policy, P... rest) { return null; }
+    public static <R, P extends Policy<R>> Executor<R> with(P[] policies) { return null; }
+    public static <R> Executor<R> with(java.util.List<? extends Policy<R>> policies) { return null; }
 }
-class Executor<R> {
-    <T extends R> T get(Supplier<T> supplier) { return supplier.get(); }
-    <T extends R> T get(Contextual<T> supplier) { return supplier.get(null); }
-}
-record Result(int value) {}
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.path().join("Probe.java"),
+            r#"import library.Factory;
+import library.Factory.Executor;
+import library.Factory.RetryPolicy;
+import library.Factory.Supplier;
 class Probe {
+    record Result(int value) {}
     int run(Executor<Result> executor, Supplier<Result> supplier) {
         return executor.get(supplier).value();
     }
