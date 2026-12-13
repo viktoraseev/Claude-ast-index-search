@@ -3051,7 +3051,9 @@ impl Builder {
                     .parameter_index(&symbol.name, symbol.line, symbol.java_site, parameter)
                     .is_some();
                 if method_parameter
-                    && !self.java_result_bound_accepts(target, parameter, (input_owner, input))
+                    && !self.java_result_bound_accepts_with_bindings(
+                        target, parameter, (input_owner, input), &bindings.types,
+                    )
                 {
                     return None;
                 }
@@ -3142,6 +3144,16 @@ impl Builder {
     }
 
     fn java_result_bound_accepts(&self, target: u32, parameter: &str, input: (u32, &str)) -> bool {
+        self.java_result_bound_accepts_with_bindings(target, parameter, input, &HashMap::new())
+    }
+
+    fn java_result_bound_accepts_with_bindings(
+        &self,
+        target: u32,
+        parameter: &str,
+        input: (u32, &str),
+        bindings: &HashMap<String, (u32, String)>,
+    ) -> bool {
         if Self::java_primitive(input.1) {
             return false;
         }
@@ -3151,6 +3163,14 @@ impl Builder {
         };
         java.type_bounds(&symbol.name, symbol.line, symbol.java_site, parameter)
             .first().is_none_or(|bound| {
+                if let Some(JavaReceiver::Parameter(variable)) = &bound.template {
+                    if let Some((scope, ty)) = bindings.get(variable) {
+                        return input.1 == ty
+                            || self.java_invocation_conversion_at(
+                                (input.0, input.1, None), (*scope, ty, None), false, 0,
+                            ) == Some(true);
+                    }
+                }
                 if let Some(JavaReceiver::Parameterized { arguments, .. }) = &bound.template {
                     if matches!(arguments.as_slice(), [Some(JavaReceiver::Parameter(name))] if name == parameter)
                         && self.java_lang_type_at(target, &bound.path, Some(bound.position)).as_deref()
@@ -3464,7 +3484,8 @@ impl Builder {
             call_java.invocation_witnesses(&owner.name, owner.line, owner.java_site, line, name)?;
         let inputs =
             call_java.invocation_arguments(&owner.name, owner.line, owner.java_site, line, name)?;
-        if formals.len() != inputs.len() {
+        let omitted_varargs = variadic && inputs.len() + 1 == formals.len();
+        if formals.len() != inputs.len() && !omitted_varargs {
             return None;
         }
         let mut bindings = JavaResultBindings {
@@ -3497,7 +3518,9 @@ impl Builder {
             }
             for (parameter, witness) in variables.iter().zip(witnesses) {
                 let identity = self.java_invocation_identity(source, witness, 0)?;
-                if !self.java_result_bound_accepts(target, parameter, (source, &identity)) {
+                if !self.java_result_bound_accepts_with_bindings(
+                    target, parameter, (source, &identity), &bindings.types,
+                ) {
                     return None;
                 }
                 bindings.types.insert(parameter.clone(), (source, identity));
@@ -11581,6 +11604,53 @@ class Probe {
         let targets = targets.query_map([], |row| row.get::<_, String>(0)).unwrap()
             .collect::<rusqlite::Result<Vec<_>>>().unwrap();
         assert_eq!(targets, ["view.Query.append"]);
+    }
+
+    #[test]
+    fn java_generic_result_uses_receiver_bound() {
+        let base = Path::new(env!("CARGO_MANIFEST_DIR")).join(".artifacts/tests");
+        std::fs::create_dir_all(&base).unwrap();
+        let root = tempfile::tempdir_in(base).unwrap();
+        std::fs::write(
+            root.path().join("Probe.java"),
+            r#"interface Supplier<T> { T get(); }
+interface Contextual<T> { T get(Object context); }
+interface Policy<R> {}
+class RetryPolicy<R> implements Policy<R> {}
+class Factory {
+    static <R, P extends Policy<R>> Executor<R> with(P policy, P... rest) { return null; }
+    static <R, P extends Policy<R>> Executor<R> with(P[] policies) { return null; }
+}
+class Executor<R> {
+    <T extends R> T get(Supplier<T> supplier) { return supplier.get(); }
+    <T extends R> T get(Contextual<T> supplier) { return supplier.get(null); }
+}
+record Result(int value) {}
+class Probe {
+    int run(Executor<Result> executor, Supplier<Result> supplier) {
+        return executor.get(supplier).value();
+    }
+    int fromFactory(RetryPolicy<Result> policy, Supplier<Result> supplier) {
+        var result = Factory.with(policy).get(supplier);
+        return result.value();
+    }
+}
+"#,
+        )
+        .unwrap();
+        let mut conn = Connection::open_in_memory().unwrap();
+        db::init_db(&conn).unwrap();
+        crate::indexer::index_directory(&mut conn, root.path(), false, false).unwrap();
+        build_symbol_graph(&mut conn, root.path(), false).unwrap();
+        let callers: i64 = conn.query_row(
+            "SELECT count(*) FROM symbol_edges edge
+             JOIN symbols caller ON caller.id = edge.source_id
+             JOIN symbols target ON target.id = edge.target_id
+             WHERE caller.name IN ('run', 'fromFactory') AND target.name = 'value'",
+            [],
+            |row| row.get(0),
+        ).unwrap();
+        assert_eq!(callers, 2);
     }
 
     #[test]

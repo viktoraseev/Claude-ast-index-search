@@ -4114,11 +4114,15 @@ impl JavaSource {
                                         Some(JavaTypeBound {
                                             path: type_name(child, source)?,
                                             position: child.start_byte(),
-                                            template: (child.kind() == "generic_type")
-                                                .then(|| generic_receiver_at(
-                                                    child, node, source, 0, true,
-                                                ))
-                                                .flatten(),
+                                            template: if child.kind() == "generic_type" {
+                                                generic_receiver_at(child, node, source, 0, true)
+                                            } else if child.kind() == "type_identifier"
+                                                && type_parameter(node, text(child, source), source)
+                                            {
+                                                Some(JavaReceiver::Parameter(text(child, source).to_owned()))
+                                            } else {
+                                                None
+                                            },
                                         })
                                     })
                                     .collect::<Option<Vec<_>>>()
