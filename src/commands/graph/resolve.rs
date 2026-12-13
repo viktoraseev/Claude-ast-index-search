@@ -8291,9 +8291,10 @@ impl Builder {
                         }
                     }
                     if (name == "get"
-                        && matches!(
+                        && ((*arguments == 1 && Self::java_map_container(kind.as_deref()))
+                            || matches!(
                             (kind.as_deref(), *arguments),
-                            (Some("List" | "Map"), 1)
+                            (Some("List"), 1)
                                 | (
                                     Some(
                                         "Optional"
@@ -8304,7 +8305,7 @@ impl Builder {
                                     ),
                                     0
                                 )
-                        ))
+                        )))
                         || (matches!(name.as_str(), "getFirst" | "getLast")
                             && kind.as_deref() == Some("List")
                             && *arguments == 0)
@@ -11714,7 +11715,7 @@ class Probe {
         let base = Path::new(env!("CARGO_MANIFEST_DIR")).join(".artifacts/tests");
         std::fs::create_dir_all(&base).unwrap();
         let root = tempfile::tempdir_in(base).unwrap();
-        let source = r#"import java.util.Map;
+        let source = r#"import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.Predicate;
 class Option<T> {
     static <T> Option<T> ofNullable(T value) { return null; }
@@ -11726,7 +11727,7 @@ class Digests {
 }
 class Probe {
     record Ref(String key, String digest) {}
-    Option<byte[]> find(Map<String, byte[]> values, Ref ref) {
+    Option<byte[]> find(ConcurrentHashMap<String, byte[]> values, Ref ref) {
         return Option.ofNullable(values.get(ref.key()))
             .filter(value -> Digests.digest(value).equals(ref.digest()));
     }
