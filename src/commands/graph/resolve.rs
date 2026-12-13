@@ -2729,7 +2729,15 @@ impl Builder {
                     }
                     _ => false,
                 };
-                self.java_receiver_invocation_type_with_arrays(source, receiver, enum_values)
+                let inferred_value = matches!(
+                    receiver,
+                    JavaReceiver::Callback { .. }
+                        | JavaReceiver::FunctionalInput { .. }
+                        | JavaReceiver::Invocation { .. }
+                );
+                self.java_receiver_invocation_type_with_arrays(
+                    source, receiver, enum_values || inferred_value,
+                )
             }
             InvocationArgument::Lambda { .. }
             | InvocationArgument::MethodReference(_)
@@ -6896,6 +6904,7 @@ impl Builder {
                     depth + 1,
                 )));
             }
+            JavaReceiver::Type(path) if Self::java_primitive(path) => return receiver.clone(),
             JavaReceiver::Type(path) => (path, None),
             JavaReceiver::Parameterized { path, arguments } => (path, Some(arguments)),
             _ => return receiver.clone(),
@@ -11613,6 +11622,46 @@ class Probe {
         let targets = targets.query_map([], |row| row.get::<_, String>(0)).unwrap()
             .collect::<rusqlite::Result<Vec<_>>>().unwrap();
         assert_eq!(targets, ["view.Query.append"]);
+    }
+
+    #[test]
+    fn java_inferred_array_argument_selects_overload_inside_callback() {
+        let base = Path::new(env!("CARGO_MANIFEST_DIR")).join(".artifacts/tests");
+        std::fs::create_dir_all(&base).unwrap();
+        let root = tempfile::tempdir_in(base).unwrap();
+        let source = r#"import java.util.Map;
+import java.util.function.Predicate;
+class Option<T> {
+    static <T> Option<T> ofNullable(T value) { return null; }
+    Option<T> filter(Predicate<? super T> predicate) { return this; }
+}
+class Digests {
+    static String digest(String text) { return text; }
+    static String digest(byte[] bytes) { return ""; }
+}
+class Probe {
+    record Ref(String key, String digest) {}
+    Option<byte[]> find(Map<String, byte[]> values, Ref ref) {
+        return Option.ofNullable(values.get(ref.key()))
+            .filter(value -> Digests.digest(value).equals(ref.digest()));
+    }
+}
+"#;
+        std::fs::write(root.path().join("Probe.java"), source).unwrap();
+        let mut conn = Connection::open_in_memory().unwrap();
+        db::init_db(&conn).unwrap();
+        crate::indexer::index_directory(&mut conn, root.path(), false, false).unwrap();
+        build_symbol_graph(&mut conn, root.path(), false).unwrap();
+        let line = source.lines().position(|line| line.contains("digest(byte[]")).unwrap() as i64 + 1;
+        let mut statement = conn.prepare(
+            "SELECT target.line FROM symbol_edges edge
+             JOIN symbols caller ON caller.id = edge.source_id
+             JOIN symbols target ON target.id = edge.target_id
+             WHERE caller.name = 'find' AND target.qualified_name = 'Digests.digest'",
+        ).unwrap();
+        let targets = statement.query_map([], |row| row.get::<_, i64>(0)).unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>().unwrap();
+        assert_eq!(targets, [line]);
     }
 
     #[test]
