@@ -7313,11 +7313,17 @@ impl Builder {
                 if elements.is_empty() {
                     return None;
                 }
+                let concat = matches!(invocation.as_ref(), JavaReceiver::Invocation { name, .. } if name == "concat");
                 let mut common = None;
                 for element in elements {
-                    let (owner, mut value) =
+                    let (mut owner, mut value) =
                         self.java_declared_receiver(source, element, depth + 1)?;
-                    if elements.len() == 1 {
+                    if concat {
+                        if self.java_collection_kind(owner, &value, depth + 1).as_deref() != Some("Stream") {
+                            return None;
+                        }
+                        (owner, value) = self.java_argument_receiver(owner, &value, 0, depth + 1)?;
+                    } else if elements.len() == 1 {
                         if let Some((_, element)) =
                             self.java_array_element_receiver(owner, &value, depth + 1)
                         {
@@ -7335,7 +7341,7 @@ impl Builder {
                     source,
                     JavaReceiver::Parameterized {
                         path: "java::util::stream::Stream".to_owned(),
-                        arguments: vec![common.map(JavaReceiver::Type)],
+                        arguments: vec![Some(Self::java_receiver_from_signature(&common?, 0)?)],
                     },
                 ))
             }
@@ -11629,6 +11635,37 @@ class Probe {
         let targets = targets.query_map([], |row| row.get::<_, String>(0)).unwrap()
             .collect::<rusqlite::Result<Vec<_>>>().unwrap();
         assert_eq!(targets, ["view.Query.append"]);
+    }
+
+    #[test]
+    fn java_stream_concat_preserves_parameterized_element_type() {
+        let base = Path::new(env!("CARGO_MANIFEST_DIR")).join(".artifacts/tests");
+        std::fs::create_dir_all(&base).unwrap();
+        let root = tempfile::tempdir_in(base).unwrap();
+        std::fs::write(root.path().join("Probe.java"), r#"
+import java.util.stream.Stream;
+record Pair<T>(T value) {}
+class Item { int signal() { return 1; } }
+class Probe {
+    Stream<Integer> run(Item item, Stream<Pair<Item>> other) {
+        return Stream.concat(Stream.of(new Pair<Item>(item)), other)
+            .map(pair -> pair.value().signal());
+    }
+}
+"#).unwrap();
+        let mut conn = Connection::open_in_memory().unwrap();
+        db::init_db(&conn).unwrap();
+        crate::indexer::index_directory(&mut conn, root.path(), false, false).unwrap();
+        build_symbol_graph(&mut conn, root.path(), false).unwrap();
+        let count: i64 = conn.query_row(
+            "SELECT count(*) FROM symbol_edges edge
+             JOIN symbols caller ON caller.id = edge.source_id
+             JOIN symbols target ON target.id = edge.target_id
+             WHERE caller.name = 'run' AND target.qualified_name = 'Item.signal'",
+            [],
+            |row| row.get(0),
+        ).unwrap();
+        assert_eq!(count, 1);
     }
 
     #[test]

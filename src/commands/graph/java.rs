@@ -3034,7 +3034,7 @@ fn expression_receiver(
             else {
                 return JavaReceiver::Unknown;
             };
-            if text(name, source) == "of" {
+            if text(name, source) == "of" || (text(name, source) == "concat" && arguments == 2) {
                 if let (Some(object), Some(values)) = (
                     node.child_by_field_name("object"),
                     node.child_by_field_name("arguments"),
@@ -3058,7 +3058,7 @@ fn expression_receiver(
                             .collect();
                         let invocation = JavaReceiver::Invocation {
                             receiver: Some(Box::new(qualifier.clone())),
-                            name: "of".to_owned(),
+                            name: text(name, source).to_owned(),
                             line: name.start_position().row as i64 + 1,
                             position: Some(name.start_byte()),
                             arguments,
