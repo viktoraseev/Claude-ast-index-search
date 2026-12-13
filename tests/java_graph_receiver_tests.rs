@@ -2930,6 +2930,26 @@ fn future_callback_result_parameters_are_distinct_from_errors() {
 }
 
 #[test]
+fn generic_results_from_class_literals_survive_unresolved_independent_arguments() {
+    check_direct_callers(
+        r#"import java.lang.reflect.Type;
+record Checkpoint(String data) {}
+interface Converter {
+ <T> T fromPayload(outside.Payload payload, Class<T> valueClass, Type valueType);
+}
+class Probe {
+ String read(Converter converter, outside.Payload payload) {
+  var restored = converter.fromPayload(payload, Checkpoint.class, Checkpoint.class);
+  return restored.data();
+ }
+}
+"#,
+        "data",
+        &[("read", 7)],
+    );
+}
+
+#[test]
 fn enhanced_for_merges_wildcard_elements_across_collection_parents() {
     check_direct_callers_in_files(
         r#"package app;

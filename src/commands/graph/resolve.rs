@@ -3508,13 +3508,12 @@ impl Builder {
             let formal =
                 java.reference_parameter(&symbol.name, symbol.line, symbol.java_site, index)?;
             let trailing_vararg = variadic && index + 1 == formals.len();
-            let independent = !trailing_vararg && matches!(formal, JavaReceiver::Type(_));
-            let Some(input) = input.as_ref() else {
-                if independent {
-                    continue;
-                }
-                return None;
-            };
+            // A fixed formal cannot constrain result slots. Applicability
+            // already checks it, including widening from a different type.
+            if !trailing_vararg && matches!(formal, JavaReceiver::Type(_)) {
+                continue;
+            }
+            let input = input.as_ref()?;
             if trailing_vararg {
                 // A reference array can supply the trailing varargs array directly.
                 // Its component type is the witness for the declared element type.
@@ -3553,13 +3552,7 @@ impl Builder {
                 let (owner, component) = self.java_array_invocation_component(source, input)?;
                 (owner, format!("{component}[]"))
             } else {
-                match self.java_invocation_argument(source, input) {
-                    Some(argument) => argument,
-                    // This formal has no type slots to infer. Invocation
-                    // applicability still handles known incompatible inputs.
-                    None if independent => continue,
-                    None => return None,
-                }
+                self.java_invocation_argument(source, input)?
             };
             let ty = if matches!(formal, JavaReceiver::Parameter(_)) {
                 Self::java_boxed_type(&ty).unwrap_or(&ty)
