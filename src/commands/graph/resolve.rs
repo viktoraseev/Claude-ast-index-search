@@ -7072,16 +7072,17 @@ impl Builder {
         result
     }
 
-    /// Preserve a declared return type shared by all remaining overloads.
-    fn java_common_simple_return(&self, targets: &[u32]) -> Option<JavaReceiver> {
+    /// Preserve the shared nominal result when overloads disagree on type arguments.
+    fn java_common_return_class(&self, targets: &[u32]) -> Option<JavaReceiver> {
         let mut common = None;
         for &target in targets {
             let symbol = &self.syms[target as usize];
             let java = self.files[symbol.file as usize].java.as_ref()?;
-            if java.return_receiver(&symbol.name, symbol.line, symbol.java_site).is_some() {
-                return None;
-            }
-            let path = java.return_type(&symbol.name, symbol.line, symbol.java_site)?;
+            let path = match java.return_receiver(&symbol.name, symbol.line, symbol.java_site) {
+                Some(JavaReceiver::Type(path) | JavaReceiver::Parameterized { path, .. }) => path,
+                Some(_) => return None,
+                None => java.return_type(&symbol.name, symbol.line, symbol.java_site)?,
+            };
             let classes = self.resolve_java_type(target, self.namespace_of(target), path, None);
             let [class] = classes.as_slice() else {
                 return None;
@@ -8664,7 +8665,7 @@ impl Builder {
                 }
                 let [target] = targets.as_slice() else {
                     return self
-                        .java_common_simple_return(&targets)
+                        .java_common_return_class(&targets)
                         .map(|value| (source, value));
                 };
                 let symbol = &self.syms[*target as usize];
@@ -11622,6 +11623,47 @@ class Probe {
         let targets = targets.query_map([], |row| row.get::<_, String>(0)).unwrap()
             .collect::<rusqlite::Result<Vec<_>>>().unwrap();
         assert_eq!(targets, ["view.Query.append"]);
+    }
+
+    #[test]
+    fn java_overloads_preserve_shared_generic_return_class() {
+        let base = Path::new(env!("CARGO_MANIFEST_DIR")).join(".artifacts/tests");
+        std::fs::create_dir_all(&base).unwrap();
+        let root = tempfile::tempdir_in(base).unwrap();
+        std::fs::write(
+            root.path().join("Probe.java"),
+            r#"import java.util.concurrent.Callable;
+class Retry<T> {
+    static <T> Retry<T> retry(Callable<T> action) { return null; }
+    static Retry<Void> retry(Runnable action) { return null; }
+    Retry<T> withAttempts(int count) { return this; }
+    T doRetry() { return null; }
+}
+class Probe {
+    void throwsOnly() {
+        Retry.retry(() -> { throw new IllegalStateException(); }).withAttempts(3).doRetry();
+    }
+    String returnsValue() {
+        return Retry.retry(() -> "").withAttempts(3).doRetry();
+    }
+}
+"#,
+        )
+        .unwrap();
+        let mut conn = Connection::open_in_memory().unwrap();
+        db::init_db(&conn).unwrap();
+        crate::indexer::index_directory(&mut conn, root.path(), false, false).unwrap();
+        build_symbol_graph(&mut conn, root.path(), false).unwrap();
+        let mut statement = conn.prepare(
+            "SELECT caller.name FROM symbol_edges edge
+             JOIN symbols caller ON caller.id = edge.source_id
+             JOIN symbols target ON target.id = edge.target_id
+             WHERE target.qualified_name = 'Retry.doRetry'
+             ORDER BY caller.name",
+        ).unwrap();
+        let callers = statement.query_map([], |row| row.get::<_, String>(0)).unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>().unwrap();
+        assert_eq!(callers, ["returnsValue", "throwsOnly"]);
     }
 
     #[test]
