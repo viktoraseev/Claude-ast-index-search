@@ -1974,12 +1974,16 @@ fn invocation_argument_type(
             }
         }
         "binary_expression" => {
-            let left = recurse(node.child_by_field_name("left")?)?;
-            let right = recurse(node.child_by_field_name("right")?)?;
+            let left = recurse(node.child_by_field_name("left")?);
+            let right = recurse(node.child_by_field_name("right")?);
             let operator = text(node.child_by_field_name("operator")?, source);
-            if operator == "+" && (left == "java::lang::String" || right == "java::lang::String") {
+            if operator == "+"
+                && (left.as_deref() == Some("java::lang::String")
+                    || right.as_deref() == Some("java::lang::String"))
+            {
                 return Some("java::lang::String".to_owned());
             }
+            let (left, right) = (left?, right?);
             if matches!(
                 operator,
                 "==" | "!=" | "<" | ">" | "<=" | ">=" | "&&" | "||"

@@ -11632,6 +11632,39 @@ class Probe {
     }
 
     #[test]
+    fn java_string_concatenation_selects_fluent_overload() {
+        let base = Path::new(env!("CARGO_MANIFEST_DIR")).join(".artifacts/tests");
+        std::fs::create_dir_all(&base).unwrap();
+        let root = tempfile::tempdir_in(base).unwrap();
+        std::fs::write(root.path().join("Probe.java"), r#"
+class Span { Span danger() { return this; } }
+class Text { Span span() { return new Span(); } }
+class Other {}
+class Html {
+    static Text text(String value) { return new Text(); }
+    static Other text(java.time.Instant value) { return new Other(); }
+}
+class Probe {
+    int amount() { return 1; }
+    Span render() { return Html.text(amount() + " USD " + amount()).span().danger(); }
+}
+"#).unwrap();
+        let mut conn = Connection::open_in_memory().unwrap();
+        db::init_db(&conn).unwrap();
+        crate::indexer::index_directory(&mut conn, root.path(), false, false).unwrap();
+        build_symbol_graph(&mut conn, root.path(), false).unwrap();
+        let callers: i64 = conn.query_row(
+            "SELECT count(*) FROM symbol_edges edge
+             JOIN symbols caller ON caller.id = edge.source_id
+             JOIN symbols target ON target.id = edge.target_id
+             WHERE caller.name = 'render' AND target.qualified_name = 'Span.danger'",
+            [],
+            |row| row.get(0),
+        ).unwrap();
+        assert_eq!(callers, 1);
+    }
+
+    #[test]
     fn java_nested_static_class_finds_enclosing_static_field_after_inherited_members() {
         let base = Path::new(env!("CARGO_MANIFEST_DIR")).join(".artifacts/tests");
         std::fs::create_dir_all(&base).unwrap();
