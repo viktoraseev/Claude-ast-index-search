@@ -11631,6 +11631,44 @@ class Probe {
     }
 
     #[test]
+    fn java_nested_static_class_finds_enclosing_static_field_after_inherited_members() {
+        let base = Path::new(env!("CARGO_MANIFEST_DIR")).join(".artifacts/tests");
+        std::fs::create_dir_all(&base).unwrap();
+        let root = tempfile::tempdir_in(base).unwrap();
+        std::fs::write(root.path().join("Probe.java"), r#"
+class Codec { int decode(String value) { return 1; } }
+class Other { int decode(String value) { return 2; } }
+class Base {}
+class Shadow { static final Other CODEC = new Other(); }
+class Probe {
+    private static final Codec CODEC = new Codec();
+    static class Nested extends Base {
+        int enclosing() { return CODEC.decode(""); }
+    }
+    static class NestedShadow extends Shadow {
+        int inherited() { return CODEC.decode(""); }
+    }
+}
+"#).unwrap();
+        let mut conn = Connection::open_in_memory().unwrap();
+        db::init_db(&conn).unwrap();
+        crate::indexer::index_directory(&mut conn, root.path(), false, false).unwrap();
+        build_symbol_graph(&mut conn, root.path(), false).unwrap();
+        let mut statement = conn.prepare(
+            "SELECT caller.name, target.qualified_name FROM symbol_edges edge
+             JOIN symbols caller ON caller.id = edge.source_id
+             JOIN symbols target ON target.id = edge.target_id
+             WHERE target.name = 'decode' ORDER BY caller.name",
+        ).unwrap();
+        let edges = statement.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))
+            .unwrap().collect::<rusqlite::Result<Vec<_>>>().unwrap();
+        assert_eq!(edges, [
+            ("enclosing".to_owned(), "Codec.decode".to_owned()),
+            ("inherited".to_owned(), "Other.decode".to_owned()),
+        ]);
+    }
+
+    #[test]
     fn java_overloads_preserve_shared_generic_return_class() {
         let base = Path::new(env!("CARGO_MANIFEST_DIR")).join(".artifacts/tests");
         std::fs::create_dir_all(&base).unwrap();

@@ -2042,6 +2042,7 @@ fn captured_field(
     let mut ancestor = node.parent();
     let mut boundary = None;
     let mut require_known_hierarchy = false;
+    let mut static_only = false;
     while let Some(scope) = ancestor {
         if let Some(bindings) = scopes.get(&scope.id()).and_then(|scope| scope.get(name)) {
             if let Some(binding) = bindings
@@ -2049,7 +2050,7 @@ fn captured_field(
                 .filter(|binding| binding.field || binding.position < node.start_byte())
                 .max_by_key(|binding| binding.position)
             {
-                if !binding.field {
+                if !binding.field || (static_only && !binding.static_field) {
                     return None;
                 }
                 let mut value = binding
@@ -2084,10 +2085,10 @@ fn captured_field(
             if boundary.is_some()
                 || class.kind() != "class_declaration"
                 || class.child_by_field_name("superclass").is_none()
-                || is_static(class, source)
             {
                 return None;
             }
+            static_only = is_static(class, source);
             boundary = Some(text(class.child_by_field_name("name")?, source).to_owned());
             require_known_hierarchy = true;
         }
