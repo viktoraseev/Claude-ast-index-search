@@ -3467,6 +3467,11 @@ impl Builder {
                     &JavaReceiver::Parameter(parameter.clone()), 0,
                 );
                 if let Some(identity) = projection.and_then(|(owner, value)| {
+                    if let JavaReceiver::Type(path) = &value {
+                        if self.java_lang_type(owner, path).as_deref() == Some("java::lang::Object") {
+                            return Some((owner, "java::lang::Object".to_owned()));
+                        }
+                    }
                     let owner = match value {
                         JavaReceiver::BoundType { class, arguments: None } => class,
                         _ => owner,
@@ -11748,6 +11753,10 @@ class Probe {
         var result = Factory.with(policy).get(supplier);
         return result.value();
     }
+    int fromObjectPolicy(RetryPolicy<Object> policy, Supplier<Result> supplier) {
+        var result = Factory.with(policy).get(supplier);
+        return result.value();
+    }
 }
 "#,
         )
@@ -11760,11 +11769,11 @@ class Probe {
             "SELECT count(*) FROM symbol_edges edge
              JOIN symbols caller ON caller.id = edge.source_id
              JOIN symbols target ON target.id = edge.target_id
-             WHERE caller.name IN ('run', 'fromFactory') AND target.name = 'value'",
+             WHERE caller.name IN ('run', 'fromFactory', 'fromObjectPolicy') AND target.name = 'value'",
             [],
             |row| row.get(0),
         ).unwrap();
-        assert_eq!(callers, 2);
+        assert_eq!(callers, 3);
     }
 
     #[test]
