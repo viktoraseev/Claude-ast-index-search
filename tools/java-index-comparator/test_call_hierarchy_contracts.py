@@ -20,6 +20,14 @@ class GraphBuildDeadlineTests(unittest.TestCase):
             run_command(['ast-index', 'graph', 'build'], Path.cwd(), {}, timeout=30)
             self.assertEqual(run.call_args.kwargs['timeout'], 30)
 
+    def test_graph_build_deadline_can_be_extended_without_affecting_queries(self):
+        environment = {'AST_INDEX_AUDIT_GRAPH_TIMEOUT': '1800'}
+        with patch('audit.subprocess.run', return_value=Mock(returncode=0, stdout='')) as run:
+            run_command(['ast-index', '--format', 'json', 'graph', 'build'], Path.cwd(), environment)
+            self.assertEqual(run.call_args.kwargs['timeout'], 1800)
+            run_command(['ast-index', 'call-tree', 'Item'], Path.cwd(), environment)
+            self.assertEqual(run.call_args.kwargs['timeout'], 120)
+
 
 class CallHierarchyContractsTests(unittest.TestCase):
     def setUp(self):

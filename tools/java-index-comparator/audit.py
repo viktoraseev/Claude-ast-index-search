@@ -443,7 +443,14 @@ def run_command(command: list[str], root: Path, environment: dict[str, str], tim
         arguments = command[3:] if command[1:2] == ['--format'] else command[1:]
         # Graph construction visits the full project before the first caller
         # check. Keep the shorter deadline for individual CLI operations.
-        timeout = 600 if arguments[:2] == ['graph', 'build'] else 120
+        timeout = 120
+        if arguments[:2] == ['graph', 'build']:
+            try:
+                timeout = int(environment.get('AST_INDEX_AUDIT_GRAPH_TIMEOUT', '600'))
+                if timeout <= 0:
+                    raise ValueError
+            except ValueError as error:
+                raise ToolError('AST_INDEX_AUDIT_GRAPH_TIMEOUT must be a positive number of seconds') from error
     result = subprocess.run(command, cwd=root, env=environment, capture_output=True, text=True, timeout=timeout)
     if result.returncode:
         # Project data may be present in stdout; keep it in evidence, not logs.
