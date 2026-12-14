@@ -10229,12 +10229,12 @@ impl Builder {
 
     /// Java library callback signatures require a matching receiver.
     fn java_callback_context_valid(&self, source: u32, context: &JavaReceiver) -> bool {
-        let Some(JavaReceiver::Element {
-            receiver,
-            operation,
-        }) = Self::java_functional_input(context, 0)
-        else {
-            return true;
+        let (receiver, operation) = match Self::java_functional_input(context, 0) {
+            Some(JavaReceiver::Element { receiver, operation }) => (receiver, operation),
+            Some(input @ JavaReceiver::Callback { .. }) => {
+                return self.java_declared_receiver(source, input, 0).is_some();
+            }
+            _ => return true,
         };
         let kind = self.java_collection_kind(source, receiver, 0);
         match operation.as_str() {

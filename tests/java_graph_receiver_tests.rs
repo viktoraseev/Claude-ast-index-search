@@ -2126,6 +2126,17 @@ class Use {
  ToIntFunction<Item> returned() { return Item::leaf; }
  Object cast = (ToIntFunction<Item>) Item::leaf;
 }
+interface Callback<T, R> { R apply(T value); }
+abstract class Box<T> {
+ abstract <U> Box<U> map(Callback<? super T, U> callback);
+}
+interface Input { Box<Text> input(); }
+class Text {}
+class Converter {
+ int convert(Text text) { return 1; }
+ int convert(Item item) { return 2; }
+ Box<Integer> mapped(Input source) { return source.input().map(this::convert); }
+}
 "#,
     )
     .unwrap();
@@ -2139,6 +2150,7 @@ class Use {
         ("staticCall", "staticLeaf", 4),
         ("returned", "leaf", 2),
         ("cast", "leaf", 2),
+        ("mapped", "convert", 26),
     ] {
         let output = run(
             project.path(),

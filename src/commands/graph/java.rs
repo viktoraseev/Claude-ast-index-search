@@ -1391,7 +1391,8 @@ fn method_reference_context(
             "argument_list" => {
                 let constant = parent.parent()?;
                 if constant.kind() == "method_invocation" {
-                    let method = text(constant.child_by_field_name("name")?, source);
+                    let method_name = constant.child_by_field_name("name")?;
+                    let method = text(method_name, source);
                     let object = constant.child_by_field_name("object")?;
                     let mut cursor = parent.walk();
                     let arguments: Vec<_> = parent
@@ -1424,24 +1425,43 @@ fn method_reference_context(
                     } else {
                         "Function"
                     };
+                    let receiver = Box::new(expression_receiver(object, owner, source, scopes, 0));
+                    let element = JavaReceiver::Element {
+                        receiver: receiver.clone(),
+                        operation: if future {
+                            "future-element"
+                        } else if method == "forEach" {
+                            "forEach"
+                        } else {
+                            "stream-element"
+                        }
+                        .to_owned(),
+                    };
+                    let constructor = node
+                        .child(node.child_count().saturating_sub(1) as u32)
+                        .is_some_and(|last| last.kind() == "new");
+                    let input = if method == "map" && !constructor {
+                        JavaReceiver::Callback {
+                            constructor: false,
+                            receiver: Some(receiver),
+                            name: method.to_owned(),
+                            line: method_name.start_position().row as i64 + 1,
+                            arguments: arguments.len(),
+                            parameter: 0,
+                            input: 0,
+                            inputs: 1,
+                            class_literals: Vec::new(),
+                            expected_result: None,
+                            enclosing_argument: None,
+                            context: None,
+                            library_input: Some(Box::new(element)),
+                        }
+                    } else {
+                        element
+                    };
                     return Some(JavaReceiver::Parameterized {
                         path: format!("java::util::function::{function}"),
-                        arguments: vec![
-                            Some(JavaReceiver::Element {
-                                receiver: Box::new(expression_receiver(
-                                    object, owner, source, scopes, 0,
-                                )),
-                                operation: if future {
-                                    "future-element"
-                                } else if method == "forEach" {
-                                    "forEach"
-                                } else {
-                                    "stream-element"
-                                }
-                                .to_owned(),
-                            }),
-                            None,
-                        ],
+                        arguments: vec![Some(input), None],
                     });
                 }
                 if constant.kind() != "enum_constant" {
