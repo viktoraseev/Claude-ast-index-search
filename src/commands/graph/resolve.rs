@@ -3533,7 +3533,10 @@ impl Builder {
         let inputs =
             call_java.invocation_arguments(&owner.name, owner.line, owner.java_site, line, name)?;
         let omitted_varargs = variadic && inputs.len() + 1 == formals.len();
-        if formals.len() != inputs.len() && !omitted_varargs {
+        if formals.len() != inputs.len()
+            && !omitted_varargs
+            && !(variadic && inputs.len() > formals.len())
+        {
             return None;
         }
         let mut bindings = JavaResultBindings {
@@ -3576,27 +3579,30 @@ impl Builder {
         }
         let mut callbacks = Vec::new();
         for (index, input) in inputs.iter().enumerate() {
-            let formal =
-                java.reference_parameter(&symbol.name, symbol.line, symbol.java_site, index)?;
-            let trailing_vararg = variadic && index + 1 == formals.len();
+            let trailing_vararg = variadic && index + 1 >= formals.len();
+            let formal_index = if trailing_vararg { formals.len() - 1 } else { index };
+            let formal = java.reference_parameter(
+                &symbol.name, symbol.line, symbol.java_site, formal_index,
+            )?;
             // A fixed formal cannot constrain result slots. Applicability
             // already checks it, including widening from a different type.
             if !trailing_vararg && matches!(formal, JavaReceiver::Type(_)) {
                 continue;
             }
             let input = input.as_ref()?;
-            if trailing_vararg {
+            if trailing_vararg && inputs.len() == formals.len() {
                 // A reference array can supply the trailing varargs array directly.
                 // Its component type is the witness for the declared element type.
-                let (context, element) = self.java_array_invocation_component(source, input)?;
-                if matches!(formal, JavaReceiver::Parameter(_)) && Self::java_primitive(&element) {
-                    return None;
+                if let Some((context, element)) = self.java_array_invocation_component(source, input) {
+                    if matches!(formal, JavaReceiver::Parameter(_)) && Self::java_primitive(&element) {
+                        return None;
+                    }
+                    let identity = self.java_invocation_identity(context, &element, 0)?;
+                    self.java_match_result_slot(
+                        target, formal, (context, &identity), &mut bindings, false, 0,
+                    )?;
+                    continue;
                 }
-                let identity = self.java_invocation_identity(context, &element, 0)?;
-                self.java_match_result_slot(
-                    target, formal, (context, &identity), &mut bindings, false, 0,
-                )?;
-                continue;
             }
             if let InvocationArgument::MethodReference(reference) = input {
                 let callback =
@@ -11820,6 +11826,53 @@ class Probe {
         let callers = statement.query_map([], |row| row.get::<_, String>(0)).unwrap()
             .collect::<rusqlite::Result<Vec<_>>>().unwrap();
         assert_eq!(callers, ["returnsValue", "throwsOnly"]);
+    }
+
+    #[test]
+    fn java_expanded_varargs_infer_fluent_receiver_type() {
+        let base = Path::new(env!("CARGO_MANIFEST_DIR")).join(".artifacts/tests");
+        std::fs::create_dir_all(&base).unwrap();
+        let root = tempfile::tempdir_in(base).unwrap();
+        std::fs::write(
+            root.path().join("Probe.java"),
+            r#"class Attr {}
+class Item {}
+class Attrs<T> {
+    static <T> Attrs<T> of(T... values) { return null; }
+    Attrs<T> copy() { return this; }
+}
+class Probe {
+    static Item el(String tag, Attrs<Attr> attributes, Item... children) { return null; }
+    static Item el(String tag, Item... children) { return null; }
+    static Item el(String tag, String text) { return null; }
+    Item expanded(Attr a, Attr b) { return el("input", Attrs.of(a, b).copy()); }
+    Item single(Attr a) { return el("input", Attrs.of(a).copy()); }
+    Item array(Attr[] a) { return el("input", Attrs.of(a).copy()); }
+}
+"#,
+        )
+        .unwrap();
+        let mut conn = Connection::open_in_memory().unwrap();
+        db::init_db(&conn).unwrap();
+        crate::indexer::index_directory(&mut conn, root.path(), false, false).unwrap();
+        build_symbol_graph(&mut conn, root.path(), false).unwrap();
+        let mut statement = conn
+            .prepare(
+                "SELECT caller.name, target.line FROM symbol_edges edge
+                 JOIN symbols caller ON caller.id = edge.source_id
+                 JOIN symbols target ON target.id = edge.target_id
+                 WHERE target.qualified_name = 'Probe.el' ORDER BY caller.name, target.line",
+            )
+            .unwrap();
+        let edges = statement
+            .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        assert_eq!(
+            edges,
+            [("array".into(), 8), ("expanded".into(), 8), ("single".into(), 8)]
+        );
     }
 
     #[test]
