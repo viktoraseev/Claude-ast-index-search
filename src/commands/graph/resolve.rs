@@ -3181,6 +3181,10 @@ impl Builder {
                                 (input.0, input.1, None), (*scope, ty, None), false, 0,
                             ) == Some(true);
                     }
+                    return java.parameter_index(&symbol.name, symbol.line, symbol.java_site, variable)
+                        .is_some()
+                        && java.type_bounds(&symbol.name, symbol.line, symbol.java_site, variable)
+                            .is_empty();
                 }
                 if let Some(JavaReceiver::Parameterized { arguments, .. }) = &bound.template {
                     if matches!(arguments.as_slice(), [Some(JavaReceiver::Parameter(name))] if name == parameter)
@@ -3391,11 +3395,10 @@ impl Builder {
         while Self::java_type_variable_matches(result, &|name| !bindings.types.contains_key(name)) {
             let previous = bindings.types.len();
             for parameter in parameters {
-                let Some((input_owner, input)) = bindings.types.get(parameter) else {
+                let Some((input_owner, input)) = bindings.types.get(parameter).cloned() else {
                     continue;
                 };
-                let input_owner = *input_owner;
-                let value = Self::java_receiver_from_signature(input, 0)?;
+                let value = Self::java_receiver_from_signature(&input, 0)?;
                 for bound in java.type_bounds(&symbol.name, symbol.line, symbol.java_site, parameter) {
                     let Some(template) = bound.template.as_ref() else {
                         continue;
@@ -3403,6 +3406,14 @@ impl Builder {
                     if !Self::java_type_variable_matches(template, &|name| {
                         !bindings.types.contains_key(name)
                     }) {
+                        continue;
+                    }
+                    if let JavaReceiver::Parameter(variable) = template {
+                        if parameters.contains(variable) {
+                            self.java_match_result_slot(
+                                target, template, (input_owner, &input), bindings, true, 0,
+                            )?;
+                        }
                         continue;
                     }
                     let classes = self.resolve_java_type_reference(
@@ -3437,6 +3448,22 @@ impl Builder {
             }
             if previous == bindings.types.len() {
                 break;
+            }
+        }
+        for parameter in parameters {
+            let Some((owner, input)) = bindings.types.get(parameter) else {
+                continue;
+            };
+            for bound in java.type_bounds(&symbol.name, symbol.line, symbol.java_site, parameter) {
+                let Some(JavaReceiver::Parameter(variable)) = &bound.template else {
+                    continue;
+                };
+                let (scope, ty) = bindings.types.get(variable)?;
+                if input != ty && self.java_invocation_conversion_at(
+                    (*owner, input, None), (*scope, ty, None), false, 0,
+                ) != Some(true) {
+                    return None;
+                }
             }
         }
         Some(())
@@ -11818,6 +11845,39 @@ class Probe {
         let targets = statement.query_map([], |row| row.get::<_, i64>(0)).unwrap()
             .collect::<rusqlite::Result<Vec<_>>>().unwrap();
         assert_eq!(targets, [line]);
+    }
+
+    #[test]
+    fn java_class_literal_infers_linked_method_bound() {
+        let base = Path::new(env!("CARGO_MANIFEST_DIR")).join(".artifacts/tests");
+        std::fs::create_dir_all(&base).unwrap();
+        let root = tempfile::tempdir_in(base).unwrap();
+        std::fs::write(root.path().join("Probe.java"), r#"
+class Captor<T> {
+    static <U, S extends U> Captor<U> forClass(Class<S> value) { return null; }
+    T getValue() { return null; }
+}
+class Report { void submit() {} }
+class Probe {
+    void run() {
+        var captor = Captor.forClass(Report.class);
+        captor.getValue().submit();
+    }
+}
+"#).unwrap();
+        let mut conn = Connection::open_in_memory().unwrap();
+        db::init_db(&conn).unwrap();
+        crate::indexer::index_directory(&mut conn, root.path(), false, false).unwrap();
+        build_symbol_graph(&mut conn, root.path(), false).unwrap();
+        let callers: i64 = conn.query_row(
+            "SELECT count(*) FROM symbol_edges edge
+             JOIN symbols caller ON caller.id = edge.source_id
+             JOIN symbols target ON target.id = edge.target_id
+             WHERE caller.name = 'run' AND target.qualified_name = 'Report.submit'",
+            [],
+            |row| row.get(0),
+        ).unwrap();
+        assert_eq!(callers, 1);
     }
 
     #[test]
