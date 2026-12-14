@@ -2459,6 +2459,29 @@ class LocalVerify {
 }
 
 #[test]
+fn lambda_rejects_an_overload_with_distinct_abstract_methods() {
+    check_direct_callers(
+        r#"interface Settings { void first(); void second(); }
+interface Initializer<T> { void initialize(T mock, String context); }
+class Mocked { void leaf() {} }
+class Handle<T> {
+    T value() { return null; }
+    static <T> Handle<T> make(Class<T> type, Settings settings) { return null; }
+    static <T> Handle<T> make(Class<T> type, Initializer<T> initializer) { return null; }
+}
+class Probe {
+    void configured() {
+        var handle = Handle.make(Mocked.class, (mock, context) -> {});
+        handle.value().leaf();
+    }
+}
+"#,
+        "leaf",
+        &[("configured", 10)],
+    );
+}
+
+#[test]
 fn mockito_construction_preserves_the_mock_type() {
     check_direct_callers(
         r#"import static org.mockito.Mockito.mockConstruction;

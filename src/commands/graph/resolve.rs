@@ -4475,6 +4475,7 @@ impl Builder {
                 if classes
                     .iter()
                     .any(|class| self.syms[*class as usize].kind == "class")
+                    || matches!(classes.as_slice(), [class] if self.java_has_distinct_abstract_methods(*class))
                     || self.java_known_container(target, raw).is_some()
                     || self.java_lang_type(target, raw).is_some()
                 {
@@ -9903,6 +9904,25 @@ impl Builder {
             _ => {}
         }
         value
+    }
+
+    fn java_has_distinct_abstract_methods(&self, class: u32) -> bool {
+        let interface = &self.syms[class as usize];
+        let file = &self.files[interface.file as usize];
+        let Some(java) = file.java.as_ref().filter(|_| interface.kind == "interface") else {
+            return false;
+        };
+        // Distinct declared names cannot describe the same abstract method.
+        // Object methods do not count toward the single abstract method.
+        let mut names = file.symbols.iter().map(|&member| &self.syms[member as usize])
+            .filter(|member| {
+                member.container == Some(class)
+                    && java.direct_interface_method(member.java_site)
+                    && java.bodyless_method(member.java_site)
+                    && !matches!(member.name.as_str(), "equals" | "hashCode" | "toString")
+            })
+            .map(|member| member.name.as_str());
+        names.next().is_some_and(|first| names.any(|name| name != first))
     }
 
     fn java_source_callback_template(
