@@ -811,8 +811,7 @@ public class JavaStructure {
                         if (module != null && !module.isUnnamed()) {
                             String moduleName = module.getQualifiedName().toString();
                             try {
-                                if (moduleName.startsWith("java.")
-                                    && manager.getLocationForModule(StandardLocation.SYSTEM_MODULES, moduleName) != null)
+                                if (manager.getLocationForModule(StandardLocation.SYSTEM_MODULES, moduleName) != null)
                                     matches.add("{\"line\":" + line + ",\"column\":" + column
                                         + ",\"name\":" + quote(method.getSimpleName().toString())
                                         + ",\"platform_module\":" + quote(moduleName) + "}");

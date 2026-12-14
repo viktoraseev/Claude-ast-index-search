@@ -614,6 +614,17 @@ class Client {
         (roots[1] / 'dep/External.java').write_text('package dep; public interface External {}\n')
         self.assertEqual(self.fixture.javac_source_methods('Probe.java', positions), [])
 
+    def test_javac_attribution_recognizes_jdk_system_modules(self):
+        source = self.root / 'Probe.java'
+        source.write_text('import com.sun.net.httpserver.HttpServer;\n'
+                          'class Probe { void test(HttpServer server) { server.createContext("/"); } }\n')
+        site = next(entry for entry in self.fixture.structure('Probe.java')
+                    if entry.get('usage_kind') == 'call')
+        line, column = site['line'], site['column']
+        self.assertEqual(self.fixture.javac_source_methods('Probe.java', {(line, column)}), [
+            {'line': line, 'column': column, 'name': 'createContext', 'platform_module': 'jdk.httpserver'},
+        ])
+
     def test_sparse_javac_attribution_skips_large_unrequested_batch(self):
         source = self.root / 'Probe.java'
         calls = '\n'.join('valid();' for _ in range(300))
