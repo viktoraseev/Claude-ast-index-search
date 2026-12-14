@@ -6074,7 +6074,7 @@ impl Builder {
     /// A qualified type is possible only while every prefix has type syntax
     /// and no value binding takes precedence.
     fn java_qualifier_path(&self, source: u32, receiver: &JavaReceiver, depth: usize) -> Option<String> {
-        if depth >= 32 {
+        if depth >= JAVA_RECEIVER_RESOLUTION_DEPTH {
             return None;
         }
         match receiver {
@@ -6104,7 +6104,7 @@ impl Builder {
         receiver: &JavaReceiver,
         depth: usize,
     ) -> Option<String> {
-        if depth >= 32 {
+        if depth >= JAVA_RECEIVER_RESOLUTION_DEPTH {
             return None;
         }
         if let Some((owner, value)) = self.java_value_receiver(source, receiver, depth + 1) {
@@ -6301,7 +6301,7 @@ impl Builder {
         operation: &str,
         depth: usize,
     ) -> Option<(u32, JavaReceiver)> {
-        if depth >= 32 {
+        if depth >= JAVA_RECEIVER_RESOLUTION_DEPTH {
             return None;
         }
         let (context, value) = self.java_declared_receiver(source, receiver, depth + 1)?;
@@ -6487,7 +6487,7 @@ impl Builder {
     }
 
     fn java_element_classes(&self, source: u32, receiver: &JavaReceiver, depth: usize) -> Vec<u32> {
-        if depth >= 32 {
+        if depth >= JAVA_RECEIVER_RESOLUTION_DEPTH {
             return Vec::new();
         }
         if let Some((owner, value)) = self.java_value_receiver(source, receiver, depth + 1) {
@@ -6777,7 +6777,7 @@ impl Builder {
         name: &str,
         depth: usize,
     ) -> Vec<u32> {
-        if depth >= 32 {
+        if depth >= JAVA_RECEIVER_RESOLUTION_DEPTH {
             return Vec::new();
         }
         let classes = self.java_receiver_classes(source, receiver, depth + 1);
@@ -8909,7 +8909,7 @@ impl Builder {
         template: &JavaReceiver,
         depth: usize,
     ) -> Option<(u32, JavaReceiver)> {
-        if depth >= 32 {
+        if depth >= JAVA_RECEIVER_RESOLUTION_DEPTH {
             return None;
         }
         let class = self.class_scope(target)?;
@@ -8941,7 +8941,7 @@ impl Builder {
         depth: usize,
         visiting: &mut HashSet<u32>,
     ) -> Option<(u32, JavaReceiver)> {
-        if depth >= 32 {
+        if depth >= JAVA_RECEIVER_RESOLUTION_DEPTH {
             return None;
         }
         if matches!(receiver, JavaReceiver::Super) {
@@ -9125,7 +9125,7 @@ impl Builder {
         template: &JavaReceiver,
         depth: usize,
     ) -> Option<(u32, JavaReceiver)> {
-        if depth >= 32 {
+        if depth >= JAVA_RECEIVER_RESOLUTION_DEPTH {
             return None;
         }
         let owner = &self.syms[class as usize];
@@ -9244,7 +9244,7 @@ impl Builder {
         receiver: &JavaReceiver,
         depth: usize,
     ) -> JavaReceiver {
-        if depth >= 32 {
+        if depth >= JAVA_RECEIVER_RESOLUTION_DEPTH {
             return JavaReceiver::Unknown;
         }
         match receiver {
@@ -9321,7 +9321,7 @@ impl Builder {
         receiver: &JavaReceiver,
         depth: usize,
     ) -> Option<(u32, JavaReceiver)> {
-        if depth >= 32 {
+        if depth >= JAVA_RECEIVER_RESOLUTION_DEPTH {
             return None;
         }
         let kind = self.java_collection_kind(source, receiver, depth + 1)?;
@@ -9365,7 +9365,7 @@ impl Builder {
         receiver: &JavaReceiver,
         depth: usize,
     ) -> Vec<u32> {
-        if depth >= 32 {
+        if depth >= JAVA_RECEIVER_RESOLUTION_DEPTH {
             return Vec::new();
         }
         if let Some((owner, element)) =
