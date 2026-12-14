@@ -121,6 +121,9 @@ reuse native indexes from a saved replay.
 Set `AST_INDEX_AUDIT_GRAPH_TIMEOUT` to a positive number of seconds to
 extend the 600-second graph build deadline for large projects. Individual
 CLI queries keep their own deadlines.
+Set `AST_INDEX_AUDIT_JAVAC_HEAP_MIB` to adjust the maximum heap of the
+persistent javac worker. The default is 512 MiB. A larger heap can avoid
+restarting the worker for source graphs that exceed the default.
 
 The cycle driver automates build, audit, agent work, original-batch replay,
 workspace tests, commit and push. It requires a feature branch and a clean

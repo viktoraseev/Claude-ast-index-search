@@ -75,6 +75,12 @@ def structure_json(payload: str | bytes, *, limit: int | None = None) -> bytes:
 
 class JavaStructure:
     def __init__(self, directory: Path):
+        try:
+            self.source_worker_heap_mib = int(os.environ.get('AST_INDEX_AUDIT_JAVAC_HEAP_MIB', '512'))
+        except ValueError as error:
+            raise ToolError('AST_INDEX_AUDIT_JAVAC_HEAP_MIB must be a positive integer') from error
+        if self.source_worker_heap_mib <= 0:
+            raise ToolError('AST_INDEX_AUDIT_JAVAC_HEAP_MIB must be a positive integer')
         source = Path(__file__).with_name('JavaStructure.java')
         base = directory / 'java-structure'
         base.mkdir(parents=True, exist_ok=True)
@@ -239,7 +245,8 @@ class JavaStructure:
             self._close_source_worker()
         if self.source_worker is None:
             self.source_worker = subprocess.Popen(
-                ['java', '-Xmx512m', '-cp', str(self.classes), 'JavaStructure', '--source-worker'],
+                ['java', f'-Xmx{self.source_worker_heap_mib}m', '-cp', str(self.classes),
+                 'JavaStructure', '--source-worker'],
                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
             )
         worker = self.source_worker
