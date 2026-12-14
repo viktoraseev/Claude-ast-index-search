@@ -143,6 +143,7 @@ pub(super) struct JavaSource {
     creation_types: HashMap<CallKey, Vec<Option<String>>>,
     invocation_types: HashMap<CallKey, Option<SharedInvocationArguments>>,
     invocation_sites: HashMap<usize, SharedInvocationArguments>,
+    explicit_invocation_site_witnesses: HashMap<usize, Option<Vec<String>>>,
     invocation_witnesses: HashMap<CallKey, Option<Vec<String>>>,
     invocation_parameters: HashMap<(String, i64), Vec<Option<String>>>,
     /// Declaration order distinguishes overloads with the same name and line.
@@ -5424,6 +5425,10 @@ impl JavaSource {
                     values
                 },
             );
+            if node.child_by_field_name("type_arguments").is_some() {
+                result.explicit_invocation_site_witnesses
+                    .insert(name.start_byte(), witnesses.clone());
+            }
             result
                 .invocation_witnesses
                 .entry(key.clone())
@@ -6206,6 +6211,12 @@ impl JavaSource {
         self.invocation_witnesses
             .get(&self.call_key(owner, owner_line, owner_site, line, name)?)?
             .as_deref()
+    }
+
+    pub fn invocation_witnesses_at(&self, position: usize) -> Option<&[String]> {
+        self.explicit_invocation_site_witnesses
+            .get(&position)
+            .map_or(Some(&[]), Option::as_deref)
     }
 
     pub fn method_type_parameters(&self, name: &str, line: i64, site: Option<usize>) -> &[String] {

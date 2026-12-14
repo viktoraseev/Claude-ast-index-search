@@ -2927,7 +2927,7 @@ impl Builder {
                 return None;
             }
             let result = self.java_inferred_result_slots(
-                source, target, call_line, call_name,
+                source, target, (call_line, call_name, None),
                 template, None, receiver,
             );
             JAVA_ACTIVE_CALLBACKS.with(|active| active.borrow_mut().remove(&site));
@@ -3516,22 +3516,29 @@ impl Builder {
         &self,
         source: u32,
         target: u32,
-        line: i64,
-        name: &str,
+        call: (i64, &str, Option<usize>),
         template: &JavaReceiver,
         expected: Option<&str>,
         receiver: Option<&JavaReceiver>,
     ) -> Option<JavaReceiver> {
+        let (line, name, position) = call;
         let symbol = &self.syms[target as usize];
         let java = self.files[symbol.file as usize].java.as_ref()?;
         let (formals, variadic) =
             java.invocation_signature_at(&symbol.name, symbol.line, symbol.java_callable_ordinal)?;
         let owner = &self.syms[source as usize];
         let call_java = self.files[owner.file as usize].java.as_ref()?;
-        let witnesses =
-            call_java.invocation_witnesses(&owner.name, owner.line, owner.java_site, line, name)?;
-        let inputs =
-            call_java.invocation_arguments(&owner.name, owner.line, owner.java_site, line, name)?;
+        let (witnesses, inputs) = if let Some(position) = position {
+            (
+                call_java.invocation_witnesses_at(position)?,
+                call_java.invocation_arguments_at(position)?,
+            )
+        } else {
+            (
+                call_java.invocation_witnesses(&owner.name, owner.line, owner.java_site, line, name)?,
+                call_java.invocation_arguments(&owner.name, owner.line, owner.java_site, line, name)?,
+            )
+        };
         let omitted_varargs = variadic && inputs.len() + 1 == formals.len();
         if formals.len() != inputs.len()
             && !omitted_varargs
@@ -4529,6 +4536,7 @@ impl Builder {
                             line,
                             receiver,
                             arguments,
+                            position,
                             ..
                         }) = input
                         else {
@@ -4569,8 +4577,7 @@ impl Builder {
                             self.java_inferred_result_slots(
                                 source,
                                 *method_id,
-                                *line,
-                                name,
+                                (*line, name, *position),
                                 template,
                                 Some(&expected),
                                 receiver.as_deref(),
@@ -8744,8 +8751,7 @@ impl Builder {
                         .java_inferred_result_slots(
                             source,
                             *target,
-                            *line,
-                            name,
+                            (*line, name, *position),
                             template,
                             None,
                             receiver.as_deref(),
@@ -8803,7 +8809,7 @@ impl Builder {
                     {
                         let template = JavaReceiver::Parameter(parameter.to_owned());
                         if let Some(result) = self.java_inferred_result_slots(
-                            source, *target, *line, name, &template, None, receiver.as_deref(),
+                            source, *target, (*line, name, *position), &template, None, receiver.as_deref(),
                         ) {
                             return Some((
                                 source,
@@ -11848,6 +11854,8 @@ class Probe {
     Item expanded(Attr a, Attr b) { return el("input", Attrs.of(a, b).copy()); }
     Item single(Attr a) { return el("input", Attrs.of(a).copy()); }
     Item array(Attr[] a) { return el("input", Attrs.of(a).copy()); }
+    static Item el(String tag, Attrs<Attr> attributes, Attrs<Item> children) { return null; }
+    Item sameLine(Item child) { return el("input", Attrs.of(), Attrs.of(child)); }
 }
 "#,
         )
@@ -11871,7 +11879,12 @@ class Probe {
             .unwrap();
         assert_eq!(
             edges,
-            [("array".into(), 8), ("expanded".into(), 8), ("single".into(), 8)]
+            [
+                ("array".into(), 8),
+                ("expanded".into(), 8),
+                ("sameLine".into(), 14),
+                ("single".into(), 8),
+            ]
         );
     }
 
