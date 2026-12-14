@@ -2733,7 +2733,6 @@ impl Builder {
                     receiver,
                     JavaReceiver::Callback { .. }
                         | JavaReceiver::FunctionalInput { .. }
-                        | JavaReceiver::Invocation { .. }
                 );
                 self.java_receiver_invocation_type_with_arrays(
                     source, receiver, enum_values || inferred_value,
@@ -3623,6 +3622,8 @@ impl Builder {
             let (context, ty) = if matches!(formal, JavaReceiver::ArrayOf(_)) {
                 let (owner, component) = self.java_array_invocation_component(source, input)?;
                 (owner, format!("{component}[]"))
+            } else if let InvocationArgument::Value(value @ JavaReceiver::Invocation { .. }) = input {
+                self.java_receiver_invocation_type_with_arrays(source, value, true)?
             } else {
                 self.java_invocation_argument(source, input)?
             };
