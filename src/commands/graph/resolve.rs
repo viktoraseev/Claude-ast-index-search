@@ -8612,6 +8612,19 @@ impl Builder {
                         }
                     }
                 }
+                if targets.is_empty() && name == "toString" && *arguments == 1 {
+                    if let Some(path) = receiver.as_deref().and_then(|value|
+                        self.java_qualifier_path(source, value, depth + 1)
+                    ) {
+                        if matches!(self.java_lang_type_at(source, &path, *position).as_deref(),
+                            Some("java::lang::Integer" | "java::lang::Long" | "java::lang::Short"
+                                | "java::lang::Byte" | "java::lang::Float" | "java::lang::Double"
+                                | "java::lang::Boolean" | "java::lang::Character"))
+                        {
+                            return Some((source, JavaReceiver::Type("java::lang::String".to_owned())));
+                        }
+                    }
+                }
                 if targets.is_empty() && name == "name" && *arguments == 0 && qualifier.is_none() {
                     if let Some((owner, value)) = &bound {
                         let types = self.java_receiver_classes(*owner, value, depth + 1);
@@ -11712,6 +11725,7 @@ class Html {
 class Probe {
     int amount() { return 1; }
     Span render() { return Html.text(amount() + " USD " + amount()).span().danger(); }
+    Span renderInteger() { return Html.text(Integer.toString(amount())).span().danger(); }
 }
 "#).unwrap();
         let mut conn = Connection::open_in_memory().unwrap();
@@ -11722,11 +11736,11 @@ class Probe {
             "SELECT count(*) FROM symbol_edges edge
              JOIN symbols caller ON caller.id = edge.source_id
              JOIN symbols target ON target.id = edge.target_id
-             WHERE caller.name = 'render' AND target.qualified_name = 'Span.danger'",
+             WHERE caller.name IN ('render', 'renderInteger') AND target.qualified_name = 'Span.danger'",
             [],
             |row| row.get(0),
         ).unwrap();
-        assert_eq!(callers, 1);
+        assert_eq!(callers, 2);
     }
 
     #[test]
