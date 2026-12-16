@@ -101,6 +101,31 @@ class ProjectCyclesTests(unittest.TestCase):
         with patch.object(cycle, 'changed_files', return_value=[]):
             self.assertEqual([ordinal for ordinal, _ in projects.target_order(self.repository, self.targets, 'head')], [1, 2])
 
+    def test_dependency_child_identity_is_accepted_for_proof_and_dirty_resume(self):
+        target = self.targets[0]
+        jar = self.directory / 'dependency.jar'
+        jar.write_bytes(b'classpath fingerprint')
+        options = {'java_classpath_jars': [str(jar)]}
+        self.journal(target)
+        state = connect(target[1] / 'cycle.sqlite')
+        self.addCleanup(state.close)
+        with patch.object(cycle, 'git', return_value='feature'), \
+                patch.object(cycle, 'command_summary', return_value={'verified': True, 'checks': 10}), \
+                patch.object(cycle, 'verify_equivalence'), \
+                patch.object(projects, 'evidence_matches_target', return_value=True):
+            with state:
+                state.execute("UPDATE configuration SET value=? WHERE key='identity'",
+                              (canonical_json(projects.child_identity(self.repository, target[0], options)),))
+            self.assertEqual(projects.proof(self.repository, target, 'head', self.output, options)['checks'], 10)
+            with state:
+                state.execute("UPDATE rounds SET phase='agent'")
+            with patch.object(cycle, 'changed_files', return_value=['src/java.rs']):
+                self.assertEqual(projects.target_order(self.repository, self.targets, 'head',
+                                                      {str(target[0]): options})[0][1], target)
+                jar.write_bytes(b'changed dependency')
+                with self.assertRaisesRegex(ToolError, 'another target or HEAD'):
+                    projects.target_order(self.repository, self.targets, 'head', {str(target[0]): options})
+
     def test_dirty_resume_does_not_guess_between_two_unfinished_targets(self):
         for target in self.targets:
             self.journal(target, complete=False, phase='agent')

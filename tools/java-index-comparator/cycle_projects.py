@@ -31,6 +31,18 @@ CREATE TABLE IF NOT EXISTS targets(
 """
 
 
+def child_identity(repository, root, options=None):
+    options = options or {}
+    identity = {'root': str(root), 'repository': str(repository),
+                'branch': cycle.git(repository, 'branch', '--show-current')}
+    if options.get('java_lombok_jar'):
+        identity['java_lombok_processor'] = lombok_snapshot(options['java_lombok_jar'])
+    classpath = java_classpath_snapshot(options.get('java_classpath_jars', ()))
+    if classpath:
+        identity['java_classpath'] = classpath
+    return json.loads(canonical_json(identity))
+
+
 def lock_directory(directory, stack):
     directory.mkdir(parents=True, exist_ok=True)
     handle = stack.enter_context((directory / 'cycle.lock').open('a'))
@@ -74,8 +86,7 @@ change its required features while another project is being processed.
     try:
         state.execute('BEGIN')
         identity = state.execute("SELECT value FROM configuration WHERE key='identity'").fetchone()
-        expected = {'root': str(root), 'repository': str(repository),
-                    'branch': cycle.git(repository, 'branch', '--show-current')}
+        expected = child_identity(repository, root, options)
         if not identity or json.loads(identity[0]) != expected:
             raise ToolError('child journal belongs to another target, repository or branch')
         row = state.execute('SELECT * FROM rounds ORDER BY id DESC LIMIT 1').fetchone()
@@ -202,7 +213,7 @@ def child_command(arguments, target):
     return command
 
 
-def target_order(repository, targets, head):
+def target_order(repository, targets, head, target_options=None):
     """Resume the owner of unfinished dirty repairs before older target proofs."""
     ordered = list(enumerate(targets, 1))
     if not cycle.changed_files(repository):
@@ -219,8 +230,7 @@ def target_order(repository, targets, head):
             if not row or row['phase'] == 'done':
                 continue
             identity = state.execute("SELECT value FROM configuration WHERE key='identity'").fetchone()
-            expected = {'root': str(root), 'repository': str(repository),
-                        'branch': cycle.git(repository, 'branch', '--show-current')}
+            expected = child_identity(repository, root, (target_options or {}).get(str(root)))
             if not identity or json.loads(identity[0]) != expected or row['base_head'] != head:
                 raise ToolError('unfinished dirty checkpoint belongs to another target or HEAD')
             active.append((ordinal, target))
@@ -287,7 +297,7 @@ def run(arguments):
         while True:
             head = cycle.git(repository, 'rev-parse', 'HEAD')
             refreshed = False
-            for ordinal, target in target_order(repository, targets, head):
+            for ordinal, target in target_order(repository, targets, head, arguments.target_options):
                 wait_for_child(target[1], ordinal)
                 if cycle.git(repository, 'rev-parse', 'HEAD') != head:
                     refreshed = True
