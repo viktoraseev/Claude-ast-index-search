@@ -169,6 +169,34 @@ class ReplayTests(unittest.TestCase):
                              oracle_evidence=archive)
         self.assertTrue(resumed['verified'], resumed['counts'])
 
+    def test_live_replay_binds_new_text_mirror_to_original_model_and_sources(self):
+        from idea_model import model_fingerprint
+        from prepare_text_mirror import create_model, prepare
+        model = self.directory / 'model'
+        create_model(self.root, model)
+        original = model_fingerprint(model)
+        with self.source:
+            self.source.executemany('INSERT INTO metadata VALUES (?,?)', [
+                ('mcp_idea_model', str(model)), ('mcp_idea_model_sha256', original)])
+        mirror, _ = prepare(self.root, model)
+        with patch('replay.build_ast_index'), patch('idea_model.IdeaModelClient.initialize', return_value={}), \
+                patch('audit.Fixture.cli', return_value={'items': [
+                    {'name': 'A', 'path': 'A.java', 'line': 1, 'qualified_name': 'p.A'}]}):
+            def verify(archive=None):
+                return replay(self.evidence, self.root, self.binary, self.directory / 'replay',
+                              mcp_url='fixture', oracle_evidence=archive)
+            result = verify()
+            self.assertTrue(result['verified'], result['counts'])
+            with closing(connect(Path(result['verification']), read_only=True)) as state:
+                metadata = dict(state.execute('SELECT key,value FROM metadata'))
+            self.assertEqual(metadata['mcp_text_mirror'], str(mirror))
+            self.assertEqual(metadata['mcp_idea_model_sha256'], model_fingerprint(model, mirror))
+            self.assertEqual(dict(self.source.execute('SELECT key,value FROM metadata'))['mcp_idea_model_sha256'], original)
+            self.assertTrue(verify(Path(result['verification']))['verified'])
+            (model / '.idea/compiler.xml').write_text('<project/>')
+            with self.assertRaisesRegex(ToolError, 'model differs'):
+                verify()
+
     def test_supplemental_query_can_extend_original_evidence_without_replacing_it(self):
         archive = self.directory / 'archive.sqlite'
         extra = dict(self.arguments, query='B')

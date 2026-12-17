@@ -126,7 +126,12 @@ def evidence_matches_target(evidence, options):
         metadata = dict(state.execute('SELECT key,value FROM metadata'))
     if 'mcp_idea_model' in options and metadata.get('mcp_idea_model') != options['mcp_idea_model']:
         return False
-    if metadata.get('mcp_text_mirror') != options.get('mcp_text_mirror'):
+    mirror = options.get('mcp_text_mirror')
+    if model := options.get('mcp_idea_model'):
+        from idea_model import configured_text_mirror
+        resolved = configured_text_mirror(Path(model), mirror)
+        mirror = str(resolved) if resolved is not None else None
+    if metadata.get('mcp_text_mirror') != mirror:
         return False
     if 'java_dependency_roots' in options:
         actual = {root for root, _ in json.loads(metadata.get('java_dependency_sources', '[]'))}

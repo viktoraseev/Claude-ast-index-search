@@ -133,3 +133,27 @@ class IdeaModelClientTest(unittest.TestCase):
             client.call('ide_find_references', arguments)
         request.assert_called_once_with('ide_find_references', {
             **arguments, 'project_path': str(client.model), 'file': str(self.root / arguments['file'])})
+
+    def test_prepared_default_text_mirror_routes_external_model_requests(self):
+        from prepare_text_mirror import prepare
+        source = self.add_module('module')
+        source.write_text('@Deprecated class Example {}\n')
+        mirror, _ = prepare(self.root, self.model)
+        client = self.client()
+        client.verify_text_mirror(source_snapshot(self.root)[1])
+        relative = 'module/Example.java'
+        mirrored = mirror.relative_to(self.model).as_posix() + '/' + relative
+        reply = {'matches': [{'file': mirrored, 'line': 1}]}
+        with patch.object(StreamableHttpMcpClient, 'call', return_value=reply) as request:
+            result = client.call('ide_search_text', {'paths': [relative], 'query': '@Deprecated'})
+        request.assert_called_once_with('ide_search_text', {
+            'project_path': str(self.model), 'paths': [mirrored], 'query': '@Deprecated'})
+        self.assertEqual(result['matches'], [{'file': relative, 'line': 1}])
+        source.write_text('class Changed {}\n')
+        with self.assertRaisesRegex(ToolError, 'differs'):
+            client.verify_text_mirror(source_snapshot(self.root)[1])
+        (self.model / 'overlap.iml').write_text(
+            '<module><content url="file://$MODULE_DIR$"><sourceFolder url="file://$MODULE_DIR$"/>'
+            '</content></module>')
+        with self.assertRaisesRegex(ToolError, 'overlaps'):
+            self.client()

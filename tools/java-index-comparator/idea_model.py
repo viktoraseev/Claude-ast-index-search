@@ -15,6 +15,14 @@ def resolve_text_mirror(model, value):
     return mirror
 
 
+def configured_text_mirror(model, value=None):
+    if value is None:
+        value = model / 'audit-text-mirror'
+        if not value.exists() and not value.is_symlink():
+            return None
+    return resolve_text_mirror(model, value)
+
+
 def verify_text_mirror(mirror, source_files):
     expected = {entry['path']: entry['sha256'] for entry in source_files}
     for path in mirror.rglob('*'):
@@ -49,7 +57,7 @@ class IdeaModelClient(StreamableHttpMcpClient):
         super().__init__(url, timeout, metrics=metrics)
         self.model = model
         self.root = root
-        self.text_mirror = resolve_text_mirror(model, text_mirror) if text_mirror is not None else None
+        self.text_mirror = configured_text_mirror(model, text_mirror)
         self.roots = {root}
         self.java_source_roots = set()
         files = sorted(model.rglob('*.iml'))
@@ -64,6 +72,9 @@ class IdeaModelClient(StreamableHttpMcpClient):
                         continue
                     path = Path(unquote(url[7:]).replace('$MODULE_DIR$', str(file.parent))
                                 .replace('$PROJECT_DIR$', str(model))).resolve()
+                    if node.tag == 'sourceFolder' and self.text_mirror is not None and (
+                            path.is_relative_to(self.text_mirror) or self.text_mirror.is_relative_to(path)):
+                        raise ToolError('IntelliJ text mirror overlaps a module source folder')
                     if path.is_relative_to(root):
                         self.roots.add(path)
                         if node.tag == 'sourceFolder' and not node.get('packagePrefix'):

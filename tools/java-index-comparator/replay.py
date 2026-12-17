@@ -631,17 +631,36 @@ def replay(evidence: Path, root: Path, binary: Path, output: Path, limit: int = 
                 raise ToolError('supplemental oracle target differs from the captured source snapshot')
             if archived_metadata.get('inventory_sha256', inventory_hash) != inventory_hash:
                 raise ToolError('supplemental oracle file-type inventory differs from target')
-            if archived_metadata.get('mcp_idea_model_sha256') != metadata.get('mcp_idea_model_sha256'):
-                raise ToolError('supplemental oracle IntelliJ model differs from captured evidence')
             if 'mcp_server' in metadata and 'mcp_server' in archived_metadata \
                     and archived_metadata['mcp_server'] != metadata['mcp_server']:
                 raise ToolError('supplemental oracle MCP server differs from captured evidence')
+        model_client = None
+        if mcp_url and (model := metadata.get('mcp_idea_model')):
+            from idea_model import IdeaModelClient, model_fingerprint
+            model_client = IdeaModelClient(mcp_url, 120, model=Path(model), root=root, metrics=None,
+                                          text_mirror=metadata.get('mcp_text_mirror'))
+            # Compare the model as originally captured before changing the text route.
+            captured_fingerprint = (model_fingerprint(Path(model))
+                                    if model_client.text_mirror and not metadata.get('mcp_text_mirror')
+                                    else model_client.fingerprint)
+            if captured_fingerprint != metadata.get('mcp_idea_model_sha256'):
+                raise ToolError('IntelliJ model differs from captured evidence')
+            model_client.verify_text_mirror(source_files)
+        if archive is not None:
+            allowed_models = {metadata.get('mcp_idea_model_sha256')}
+            if (model_client is not None and model_client.text_mirror is not None
+                    and archived_metadata.get('mcp_text_mirror') == str(model_client.text_mirror)
+                    and archived_metadata.get('mcp_idea_model') == str(model_client.model)):
+                allowed_models.add(model_client.fingerprint)
+            if archived_metadata.get('mcp_idea_model_sha256') not in allowed_models:
+                raise ToolError('supplemental oracle IntelliJ model differs from captured evidence')
         binary, binary_hash = capture_binary(binary, output / 'binaries')
         contract = adapter_digest()
         jdk = jdk_fingerprint()
         file_size_limit = native_file_size_limit()
         epoch = stable_id({"evidence": str(evidence.resolve()), "snapshot": snapshot, "inventory": inventory_hash, "binary": binary_hash, "limit": limit,
                            "fixture": contract, "mcp_url": mcp_url, "jdk": jdk,
+                           **({'idea_model': model_client.fingerprint} if model_client else {}),
                            "native_max_file_size": file_size_limit,
                            "java_dependency_sources": dependency_snapshots,
                            **({"java_lombok_processor": lombok} if lombok else {}),
@@ -698,14 +717,13 @@ def replay(evidence: Path, root: Path, binary: Path, output: Path, limit: int = 
                                   source.execute("SELECT feature,status,reason FROM coverage"))
             live = None
             if mcp_url:
-                client = StreamableHttpMcpClient(mcp_url)
-                if model := metadata.get('mcp_idea_model'):
-                    from idea_model import IdeaModelClient
-                    client = IdeaModelClient(mcp_url, 120, model=Path(model), root=root, metrics=None,
-                                             text_mirror=metadata.get('mcp_text_mirror'))
-                    client.verify_text_mirror(source_files)
-                    if client.fingerprint != metadata.get('mcp_idea_model_sha256'):
-                        raise ToolError('IntelliJ model differs from captured evidence')
+                client = model_client or StreamableHttpMcpClient(mcp_url)
+                if model_client and model_client.text_mirror:
+                    with state:
+                        state.executemany("INSERT OR REPLACE INTO metadata VALUES (?,?)", (
+                            ('mcp_idea_model_sha256', model_client.fingerprint),
+                            ('mcp_text_mirror', str(model_client.text_mirror)),
+                        ))
                 server = client.initialize()
                 if 'mcp_server' in metadata and canonical_json(server) != metadata['mcp_server']:
                     raise ToolError('live oracle MCP server differs from captured evidence')

@@ -153,7 +153,8 @@ python3 tools/java-index-comparator/prepare_text_mirror.py \
   --project-root SOURCE --mcp-idea-model MODEL
 ```
 
-Pass the reported directory to `--mcp-text-mirror`. The audit checks the
+The audit automatically uses the prepared `audit-text-mirror` directory.
+Use `--mcp-text-mirror` to select a different directory. The audit checks the
 inventory and contents against the source snapshot and records the mirror
 path for live replay.
 

@@ -48,6 +48,9 @@ class CycleTests(unittest.TestCase):
     def test_unfixed_batch_returns_to_agent_before_expensive_full_tests(self):
         self.exercise_cycle(rejected_batch_once=True)
 
+    def test_error_only_batch_must_be_replayed_before_commit(self):
+        self.exercise_cycle(rejected_batch_once=True, verdict='error')
+
     def test_pr_requires_the_audited_head_and_clean_worktree(self):
         for head, changed in (('different-head', []), ('audited-head', ['src/changed.rs'])):
             with self.subTest(head=head, changed=changed), patch.object(cycle, 'git', return_value=head), patch.object(cycle, 'changed_files', return_value=changed), patch.object(cycle, 'verify_completed_evidence') as verify:
@@ -208,7 +211,7 @@ class CycleTests(unittest.TestCase):
     def test_explicit_pr_creation_overrides_persisted_deferral(self):
         self.exercise_cycle(defer_pr=False, persisted_defer=True)
 
-    def exercise_cycle(self, failed_stage=None, resume=False, defer_pr=False, persisted_defer=False, stale_ready=False, no_progress_once=False, rejected_batch_once=False):
+    def exercise_cycle(self, failed_stage=None, resume=False, defer_pr=False, persisted_defer=False, stale_ready=False, no_progress_once=False, rejected_batch_once=False, verdict='fail'):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             arguments = argparse.Namespace(
@@ -256,7 +259,7 @@ class CycleTests(unittest.TestCase):
                     status["failed"] = True
                     raise cycle.CommandFailed(failed_stage, 1)
 
-            summary = {"evidence": str(root / "evidence.sqlite"), "counts": {"fail": 100},
+            summary = {"evidence": str(root / "evidence.sqlite"), "counts": {verdict: 100},
                        "remaining_checks": 20, "unimplemented_features": 1, "complete": False}
             final = {**summary, "counts": {"pass": 120}, "remaining_checks": 0,
                      "unimplemented_features": 0, "complete": True}

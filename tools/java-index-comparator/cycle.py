@@ -294,7 +294,7 @@ def set_phase(state: sqlite3.Connection, round_id: int, phase: str, **values: st
 def verify_equivalence(state: sqlite3.Connection, summary: dict, directory: Path) -> None:
     """Do not let optimizations silently drop established case/feature scopes."""
     policy = state.execute("SELECT value FROM configuration WHERE key='equivalence_reference'").fetchone()
-    if not policy or summary.get('remaining_checks') or any(summary.get('counts', {}).get(key) for key in ('fail', 'unsupported', 'error')):
+    if not policy or summary.get('remaining_checks') or has_recorded_problems(summary.get('counts', {})):
         # A deliberately bounded repair batch is not a completed full audit.
         return
     try:
@@ -354,6 +354,10 @@ def assert_ready(summary: dict, root: Path, repository: Path, expected_head: str
     return verify_completed_evidence(Path(summary['evidence']), root, repository / 'target/release/ast-index')
 
 
+def has_recorded_problems(counts):
+    return any(counts.get(verdict) for verdict in ('fail', 'unsupported', 'error'))
+
+
 def seed_summary(evidence: Path, root: Path, binary: Path) -> dict:
     source = connect(evidence.resolve(), read_only=True)
     try:
@@ -365,7 +369,7 @@ def seed_summary(evidence: Path, root: Path, binary: Path) -> dict:
         if metadata.get("native_max_file_size") != native_file_size_limit():
             raise ToolError("seed evidence uses a different AST_INDEX_MAX_FILE_SIZE")
         counts = dict(source.execute("SELECT verdict,count(*) FROM checks WHERE status='complete' GROUP BY verdict"))
-        if not counts.get("fail") and not counts.get("unsupported"):
+        if not has_recorded_problems(counts):
             raise ToolError("seed evidence has no recorded repair work")
         return {"evidence": str(evidence.resolve()), "counts": counts, "complete": False,
                 "remaining_checks": source.execute("SELECT count(*) FROM checks WHERE status!='complete'").fetchone()[0],
@@ -511,7 +515,7 @@ def run(arguments: argparse.Namespace) -> int:
                             # Reject an unresolved recorded batch before costly
                             # full tests. The post-test replay below still binds
                             # acceptance to the executable/adapters after tests.
-                            if summary["counts"].get("fail") or summary["counts"].get("unsupported"):
+                            if has_recorded_problems(summary["counts"]):
                                 preflight = replay_batch(Path(summary["evidence"]), root, repository / "target/release/ast-index", directory / "batch-verification", mcp_url=arguments.mcp_url or discover_mcp_url(arguments.mcp_name),
                                                    oracle_evidence=Path(summary['verification']['verification']) if summary.get('verification', {}).get('verification') else None)
                                 if not preflight["verified"]:
@@ -521,7 +525,7 @@ def run(arguments: argparse.Namespace) -> int:
                             # Fixture tests invoke the production release CLI;
                             # never test new adapters against a stale executable.
                             logged([sys.executable, "-m", "unittest", "discover", "-s", "tools/java-index-comparator", "-p", "test_*.py"], repository, directory, "tool-tests")
-                            if summary["counts"].get("fail") or summary["counts"].get("unsupported"):
+                            if has_recorded_problems(summary["counts"]):
                                 result = replay_batch(Path(summary["evidence"]), root, repository / "target/release/ast-index", directory / "batch-verification", mcp_url=arguments.mcp_url or discover_mcp_url(arguments.mcp_name),
                                                 oracle_evidence=Path(summary['verification']['verification']) if summary.get('verification', {}).get('verification') else None)
                                 if not result["verified"]:
