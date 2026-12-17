@@ -43,6 +43,15 @@ class ReplayTests(unittest.TestCase):
         seed_native_indexes(evidence, changed_target, self.root, 'source', 'binary', added_dependencies)
         self.assertTrue((changed_target / 'index.sqlite').is_file())
         self.assertFalse((changed_target / 'dependency-graph/index.sqlite').exists())
+        compiler = {'java_classpath': '["library"]', 'java_model_source_roots': '["source"]',
+                    'mcp_idea_model_sha256': 'model', 'jdk_fingerprint': 'jdk'}
+        with closing(connect(evidence)) as state, state:
+            state.executemany('INSERT INTO metadata VALUES (?,?)', compiler.items())
+        for key in compiler:
+            destination = self.directory / key
+            seed_native_indexes(evidence, destination, self.root, 'source', 'binary', [],
+                                compiler={**compiler, key: 'other'})
+            self.assertFalse(destination.exists())
 
     def test_method_binding_correction_requires_identical_replies_and_a_witness(self):
         extra = ["A.java", 2, "caller"]

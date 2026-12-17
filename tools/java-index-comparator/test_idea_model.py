@@ -6,7 +6,7 @@ from unittest.mock import patch
 from common import StreamableHttpMcpClient, ToolError, source_snapshot
 from audit import relative_path, Unsupported
 from call_hierarchy_contracts import UnsupportedHierarchy, relative
-from idea_model import IdeaModelClient
+from idea_model import IdeaModelClient, compiler_scopes
 
 
 class IdeaModelClientTest(unittest.TestCase):
@@ -30,6 +30,30 @@ class IdeaModelClientTest(unittest.TestCase):
 
     def client(self):
         return IdeaModelClient('http://localhost', 1, model=self.model, root=self.root, metrics=None)
+
+    def test_compiler_preserves_binary_precedence_and_test_only_dependencies(self):
+        jars = [self.model / f'{name}.jar' for name in ('api', 'test')]
+        directory = self.model / '.idea/libraries'
+        directory.mkdir()
+        for jar in jars:
+            (directory / (jar.stem + '.xml')).write_text(
+                f'<component><library name="{jar.stem}"><CLASSES><root url="jar://{jar}!/"/>'
+                '</CLASSES></library></component>')
+        main, test, api = [self.root / name for name in ('main', 'test', 'api')]
+        (self.model / 'consumer.iml').write_text(f'''<module>
+          <sourceFolder url="{main.as_uri()}"/><sourceFolder url="{test.as_uri()}" isTestSource="true"/>
+          <orderEntry type="sourceFolder"/><orderEntry type="library" name="api"/>
+          <orderEntry type="module" module-name="provider"/><orderEntry type="library" name="test" scope="TEST"/>
+        </module>''')
+        (self.model / 'provider.iml').write_text(f'<module><sourceFolder url="{api.as_uri()}"/>'
+                                                 '<orderEntry type="sourceFolder"/></module>')
+        (self.model / '.idea/modules.xml').write_text('<project><module filepath="$PROJECT_DIR$/consumer.iml"/>'
+                                                      '<module filepath="$PROJECT_DIR$/provider.iml"/></project>')
+        (self.model / 'obsolete.iml').write_text('<broken')
+        groups = {tuple(group['roots']): group['search_path']
+                  for group in compiler_scopes(self.model, self.root, jars)}
+        self.assertEqual(groups[(str(main),)], list(map(str, (main, jars[0], api))))
+        self.assertEqual(groups[(str(test),)], list(map(str, (test, main, jars[0], api, jars[1]))))
 
     def test_fingerprint_includes_sdk_compiler_and_project_libraries(self):
         self.add_module('module')

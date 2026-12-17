@@ -24,6 +24,7 @@ import re
 import sqlite3
 import subprocess
 import sys
+import tempfile
 import time
 import tomllib
 from typing import Any
@@ -446,7 +447,8 @@ def run_command(command: list[str], root: Path, environment: dict[str, str], tim
         timeout = 120
         if arguments[:2] == ['graph', 'build']:
             try:
-                timeout = int(environment.get('AST_INDEX_AUDIT_GRAPH_TIMEOUT', '600'))
+                default_timeout = 3600 if environment.get('AST_INDEX_JAVA_MODEL') else 600
+                timeout = int(environment.get('AST_INDEX_AUDIT_GRAPH_TIMEOUT', default_timeout))
                 if timeout <= 0:
                     raise ValueError
             except ValueError as error:
@@ -705,6 +707,30 @@ class Fixture:
             "AST_INDEX_ROOT": str(root),
             "AST_INDEX_CACHE_DIR": str(database.parent / "cache"), "NO_COLOR": "1",
         }
+        roots = state.execute("SELECT value FROM metadata WHERE key='java_model_source_roots'").fetchone()
+        if java_classpath and roots:
+            jdk = state.execute("SELECT value FROM metadata WHERE key='jdk_fingerprint'").fetchone()
+            config = {'classpath': [str(path) for path, _ in java_classpath],
+                      'source_roots': json.loads(roots[0]),
+                      'dependency_identity': stable_id([(str(path), digest) for path, digest in java_classpath]),
+                      'jdk_identity': jdk[0] if jdk else None}
+            idea = state.execute("SELECT value FROM metadata WHERE key='mcp_idea_model'").fetchone()
+            if idea:
+                from idea_model import compiler_scopes, model_fingerprint
+                model = Path(idea[0])
+                mirror = state.execute("SELECT value FROM metadata WHERE key='mcp_text_mirror'").fetchone()
+                fingerprint = state.execute(
+                    "SELECT value FROM metadata WHERE key='mcp_idea_model_sha256'").fetchone()
+                if not fingerprint or model_fingerprint(model, Path(mirror[0]) if mirror else None) != fingerprint[0]:
+                    raise ToolError('Java graph model differs from captured evidence')
+                config['scopes'] = compiler_scopes(model, root, config['classpath'])
+                config['source_roots'] = sorted({path for scope in config['scopes'] for path in scope['roots']})
+            model_path = database.parent / ('native-java-' + stable_id(config) + '.json')
+            with tempfile.TemporaryDirectory(dir=database.parent) as staging:
+                manifest = Path(staging) / 'model.json'
+                manifest.write_text(canonical_json(config), encoding='utf-8')
+                manifest.replace(model_path)
+            self.environment['AST_INDEX_JAVA_MODEL'] = str(model_path)
 
     def structure(self, file: str) -> list[dict[str, Any]]:
         path = self.root / relative_path(file, self.root)
@@ -3430,14 +3456,19 @@ def scan(arguments: argparse.Namespace) -> dict[str, Any]:
         return scan_locked(arguments)
 
 
-def restore_text_evidence(state, source_path, root, metadata, server):
+def restore_text_evidence(state, source_path, root, metadata, server, *, automatic=False):
     """Reuse request-verified text without carrying over previous verdicts."""
     keys = ('project_root', 'snapshot_sha256', 'mcp_idea_model', 'mcp_idea_model_sha256')
     with closing(connect(source_path, read_only=True)) as source:
         previous = dict(source.execute('SELECT key,value FROM metadata'))
+        if automatic and (previous.get('text_snapshot_complete') != 'true'
+                          or previous.get('fixture_invalidated') == '1'):
+            return
         reject_invalid_adapter_snapshot(previous)
         if any(previous.get(key) != metadata.get(key) for key in keys) \
                 or previous.get('mcp_server') != canonical_json(server):
+            if automatic:
+                return
             raise ToolError('text evidence belongs to a different source or MCP snapshot')
         text_snapshot.copy_snapshot(source, state, root)
 
@@ -3565,13 +3596,18 @@ def scan_locked(arguments: argparse.Namespace) -> dict[str, Any]:
         with state:
             state.execute("INSERT OR REPLACE INTO metadata VALUES ('mcp_server',?)", (canonical_json(server),))
         seed = getattr(arguments, 'text_evidence', None)
+        automatic = seed is None
+        if automatic and (previous := getattr(arguments, 'previous_audit', None)):
+            candidate = Path(previous).resolve()
+            if candidate != (directory / 'evidence.sqlite').resolve() and candidate.is_file():
+                seed = candidate
         if seed is not None and text_mode == 'batch' and not state.execute(
             "SELECT 1 FROM metadata WHERE key='text_snapshot_complete' AND value='true'"
         ).fetchone():
             seed = seed.expanduser().resolve()
             if seed == (directory / 'evidence.sqlite').resolve():
                 raise ToolError('text evidence must be a separate completed snapshot')
-            restore_text_evidence(state, seed, root, metadata, server)
+            restore_text_evidence(state, seed, root, metadata, server, automatic=automatic)
         oracle_seed = getattr(arguments, 'oracle_evidence', None)
         if oracle_seed is not None:
             oracle_seed = oracle_seed.expanduser().resolve()
@@ -3702,6 +3738,8 @@ def main() -> int:
                         help='MCP full-line acquisition or legacy per-name searches; native CLI checks stay unchanged')
     parser.add_argument('--text-evidence', type=Path,
                         help='Revalidate a completed MCP text snapshot for the same project and server')
+    parser.add_argument('--previous-audit', type=Path,
+                        help='Use the previous round for text only when its completed snapshot still matches')
     parser.add_argument('--oracle-evidence', type=Path,
                         help='Reuse complete MCP replies for exactly the same project and server snapshot')
     parser.add_argument("--case-limit", type=int)

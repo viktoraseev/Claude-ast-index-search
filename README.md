@@ -503,6 +503,16 @@ ast-index graph path OrdersController Invoice      # how one reaches the other
 ast-index graph top --kind class --exclude-tests   # most central symbols
 ```
 
+For Java projects with binary dependencies, set `AST_INDEX_JAVA_MODEL` to a
+JSON file when building and querying the graph. The file takes a `classpath` array of
+absolute JAR paths and a `source_roots` array of absolute project directories.
+With a JDK 17+ on `PATH`, the graph uses javac to resolve calls through generic
+library APIs. Annotation processing is disabled. For multi-module projects,
+each entry in the optional `scopes` array provides its owning `roots` and an
+ordered `search_path` drawn from the configured directories and JARs. Changing
+the manifest or replacing a dependency JAR marks the graph stale. Use
+`graph build` or a graph query with `--refresh` to rebuild it.
+
 `search --rank <preset>` re-orders the Files and Symbols of a search by the
 collected Git history and the graph: `proven` (safe to copy), `hotspots`
 (keeps being fixed), `risky` (many dependents and unstable history), `central`

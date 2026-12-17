@@ -116,6 +116,12 @@ def command_summary(command: list[str], directory: Path, label: str) -> dict:
     return result
 
 
+def previous_audit(state, round_id):
+    row = state.execute("SELECT summary_json FROM rounds WHERE phase='done' AND id < ? "
+                        "ORDER BY id DESC LIMIT 1", (round_id,)).fetchone()
+    return json.loads(row[0]).get('evidence') if row and row[0] else None
+
+
 def scan(arguments: argparse.Namespace) -> dict:
     # Each invocation imports the current adapter implementation. A long-lived
     # driver must not keep using the pre-repair Python module after agent edits.
@@ -136,7 +142,7 @@ def scan(arguments: argparse.Namespace) -> dict:
         command.extend(['--java-lombok-jar', str(lombok)])
     for jar in getattr(arguments, 'java_classpath_jar', ()):
         command.extend(['--java-classpath-jar', str(jar)])
-    for option in ('oracle_evidence', 'text_evidence'):
+    for option in ('oracle_evidence', 'text_evidence', 'previous_audit'):
         if archive := getattr(arguments, option, None):
             command.extend(['--' + option.replace('_', '-'), str(archive)])
     if arguments.case_limit is not None:
@@ -477,6 +483,7 @@ def run(arguments: argparse.Namespace) -> int:
                             java_classpath_jar=classpath_jars,
                             oracle_evidence=getattr(arguments, 'oracle_evidence', None),
                             text_evidence=getattr(arguments, 'text_evidence', None),
+                            previous_audit=previous_audit(state, round_id),
                         )
                         summary = scan(scan_arguments)
                         print(canonical_json({**{key: summary[key] for key in ("counts", "remaining_checks", "unimplemented_features", "complete")},

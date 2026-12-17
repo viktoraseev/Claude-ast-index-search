@@ -2439,6 +2439,48 @@ class Probe {
 }
 
 #[test]
+fn mockito_class_literal_and_captured_value_retain_their_receiver() {
+    check_direct_callers(
+        r#"import static org.mockito.Mockito.mock;
+import org.mockito.ArgumentCaptor;
+class Leaf { void visit() {} }
+class Probe {
+ void imported() { var value = mock(Leaf.class); value.visit(); }
+ void qualified() { var value = org.mockito.Mockito.mock(Leaf.class); value.visit(); }
+ void captured(ArgumentCaptor<Leaf> cap) { cap.getValue().visit(); }
+}
+class Local {
+ outside.Other mock(Class<Leaf> type) { return null; }
+ void shadowed() { mock(Leaf.class).visit(); }
+}
+"#,
+        "visit",
+        &[("imported", 5), ("qualified", 6), ("captured", 7)],
+    );
+}
+
+#[test]
+fn mockito_stubber_and_typed_matcher_select_the_called_overload() {
+    let source = r#"import static org.mockito.Mockito.doAnswer;
+import static org.mockito.ArgumentMatchers.any;
+class Key {}
+class Selected { void finish() {} }
+class Service {
+ Selected send(Object a, Key key, Object b) { return null; }
+ String send(Object a, String key, Object b) { return null; }
+}
+class Probe {
+ void stub(Service mock) {
+  doAnswer(invocation -> null).when(mock).send(any(), any(Key.class), any()).finish();
+ }
+}
+"#;
+    for query in ["send", "finish"] {
+        check_direct_callers(source, query, &[("stub", 10)]);
+    }
+}
+
+#[test]
 fn mockito_verify_keeps_the_mock_type_without_using_unrelated_verify_methods() {
     check_direct_callers(
         r#"import org.mockito.Mockito;

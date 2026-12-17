@@ -566,7 +566,7 @@ def preserve_expected_truth(state, check, source=None):
                       (check['expected_json'], check['id']))
 
 
-def seed_native_indexes(evidence, directory, root, snapshot, binary_hash, dependencies):
+def seed_native_indexes(evidence, directory, root, snapshot, binary_hash, dependencies, *, compiler=None):
     with closing(connect(evidence, read_only=True)) as state:
         metadata = dict(state.execute('SELECT key,value FROM metadata'))
         project_identity = tuple(metadata.get(key) for key in
@@ -577,6 +577,10 @@ def seed_native_indexes(evidence, directory, root, snapshot, binary_hash, depend
             raise ToolError('native index evidence uses a different AST_INDEX_MAX_FILE_SIZE')
         if not state.execute('SELECT 1 FROM replay_finished LIMIT 1').fetchone():
             raise ToolError('native index evidence requires a completed replay case')
+        model_keys = ('java_classpath', 'java_model_source_roots', 'mcp_idea_model_sha256', 'jdk_fingerprint')
+        if compiler or metadata.get('java_classpath') and metadata.get('java_model_source_roots'):
+            if not compiler or any(compiler.get(key) != metadata.get(key) for key in model_keys):
+                return  # Build a fresh index and graph for the requested compiler inputs.
     indexes = [(Path('index.sqlite'), snapshot)]
     if dependencies and metadata.get('java_dependency_sources') == canonical_json(dependencies):
         indexes.append((Path('dependency-graph/index.sqlite'), stable_id([snapshot, dependencies])))
@@ -676,8 +680,10 @@ def replay(evidence: Path, root: Path, binary: Path, output: Path, limit: int = 
             raise ToolError('another replay is already running for this input snapshot') from error
         binary = freeze_binary(binary, directory, binary_hash)
         if native_index_evidence is not None:
+            compiler = ({**metadata, 'java_classpath': canonical_json(classpath), 'jdk_fingerprint': jdk}
+                        if classpath and metadata.get('java_model_source_roots') else None)
             seed_native_indexes(native_index_evidence.resolve(), directory, root, snapshot,
-                                binary_hash, dependency_snapshots)
+                                binary_hash, dependency_snapshots, compiler=compiler)
         database = directory / "index.sqlite"
         build_ast_index(str(binary), root, database, snapshot)
         dependency_graph = prepare_java_dependency_graph(binary, root, database, snapshot, dependency_snapshots)
@@ -867,6 +873,11 @@ def replay(evidence: Path, root: Path, binary: Path, output: Path, limit: int = 
                 if client.model_fingerprint() != client.fingerprint:
                     raise ToolError('IntelliJ model changed during replay. Verification is invalid')
                 client.verify_text_mirror(source_files)
+            elif classpath and (model := metadata.get('mcp_idea_model')):
+                from idea_model import model_fingerprint
+                mirror = metadata.get('mcp_text_mirror')
+                if model_fingerprint(Path(model), Path(mirror) if mirror else None) != metadata.get('mcp_idea_model_sha256'):
+                    raise ToolError('Java graph model differs from captured evidence')
             counts = {row[0]: row[1] for row in state.execute("SELECT verdict,count(*) FROM checks GROUP BY verdict")}
             remaining = state.execute("SELECT count(*) FROM checks WHERE status!='complete'").fetchone()[0]
             conflicts = state.execute('SELECT count(*) FROM replay_expectation_conflicts').fetchone()[0]

@@ -52,6 +52,73 @@ def model_fingerprint(model, text_mirror=None):
     return stable_id([fingerprint, text_mirror.relative_to(model).as_posix()])
 
 
+def compiler_scopes(model, root, classpath):
+    """Translate the configured IDEA compile order without discovering dependencies."""
+    def file_path(url, directory):
+        path = Path(unquote(url).replace('$MODULE_DIR$', str(directory))
+                    .replace('$PROJECT_DIR$', str(model)))
+        return (directory / path).resolve()
+
+    libraries = {}
+    allowed = set(map(Path, classpath))
+    for file in (model / '.idea/libraries').glob('*.xml'):
+        library = ElementTree.parse(file).find('.//library')
+        paths = []
+        for node in library.findall('CLASSES/root'):
+            url = node.get('url', '')
+            if url.startswith('jar://') and url.endswith('!/'):
+                path = file_path(url[6:-2], file.parent)
+                if path in allowed:
+                    paths.append(str(path))
+        libraries[library.get('name')] = paths
+    modules = {}
+    for module in ElementTree.parse(model / '.idea/modules.xml').iter('module'):
+        location = module.get('filepath') or (module.get('fileurl') or '').removeprefix('file://')
+        file = file_path(location, model) if location else None
+        if file is None or not file.is_relative_to(model) or file.suffix != '.iml':
+            raise ToolError('Java compile scope references an unavailable module descriptor')
+        doc = ElementTree.parse(file)
+        roots = {False: [], True: []}
+        for node in doc.iter('sourceFolder'):
+            url = node.get('url', '')
+            if node.get('type') or node.get('packagePrefix') or not url.startswith('file://'):
+                continue
+            path = file_path(url[7:], file.parent)
+            if path.is_relative_to(root):
+                roots[node.get('isTestSource') == 'true'].append(str(path))
+        modules[file.stem] = roots, list(doc.iter('orderEntry'))
+
+    def search_path(name, tests):
+        paths, visited = {}, set()
+
+        def append_module(module, include_tests, direct):
+            if (module, include_tests) in visited:
+                return
+            visited.add((module, include_tests))
+            roots, entries = modules[module]
+            for entry in entries:
+                kind = entry.get('type')
+                if kind == 'sourceFolder':
+                    if include_tests:
+                        paths.update(dict.fromkeys(roots[True]))
+                    paths.update(dict.fromkeys(roots[False]))
+                    continue
+                if not direct and 'exported' not in entry.attrib:
+                    continue
+                if entry.get('scope') == 'RUNTIME' or entry.get('scope') == 'TEST' and not include_tests:
+                    continue
+                if kind == 'library':
+                    paths.update(dict.fromkeys(libraries.get(entry.get('name'), ())))
+                elif kind == 'module' and (other := entry.get('module-name')) in modules:
+                    append_module(other, 'production-on-test' in entry.attrib, False)
+
+        append_module(name, tests, True)
+        return list(paths)
+
+    return [{'roots': roots, 'search_path': search_path(name, tests)}
+            for name, (groups, _) in modules.items() for tests, roots in groups.items() if roots]
+
+
 class IdeaModelClient(StreamableHttpMcpClient):
     def __init__(self, url, timeout, *, model, root, metrics, text_mirror=None):
         super().__init__(url, timeout, metrics=metrics)

@@ -27,6 +27,8 @@ use super::{
 use crate::commands::is_test_path;
 use crate::db::{self, SymbolEdgeRow};
 
+mod compiler;
+
 /// Inheritance chains deeper than this are cut; real hierarchies are shallow
 /// and a cap keeps a malformed cyclic `inheritance` table from looping.
 const MAX_ANCESTOR_DEPTH: usize = 8;
@@ -681,6 +683,7 @@ impl Resolution {
 }
 
 struct Builder {
+    compiler_calls: compiler::Calls,
     files: Vec<FileNode>,
     file_index: HashMap<i64, u32>,
     syms: Vec<SymNode>,
@@ -864,6 +867,7 @@ impl Builder {
 
         let import_memo = files.iter().map(|_| Default::default()).collect();
         let mut builder = Builder {
+            compiler_calls: HashMap::new(),
             import_memo,
             files,
             file_index,
@@ -883,6 +887,7 @@ impl Builder {
         builder.index_short_names();
         builder.resolve_parents(conn)?;
         builder.link_schema();
+        builder.compiler_calls = compiler::load(&builder, conn, root)?;
         Ok(builder)
     }
 
@@ -6752,16 +6757,29 @@ impl Builder {
         receiver: Option<&JavaReceiver>,
         name: &str,
     ) -> bool {
-        const MOCKITO: &str = "org::mockito::Mockito";
+        self.java_is_external_static(source, receiver, "org::mockito::Mockito", name)
+    }
+
+    fn java_is_external_static(
+        &self,
+        source: u32,
+        receiver: Option<&JavaReceiver>,
+        class: &str,
+        name: &str,
+    ) -> bool {
         if let Some(receiver) = receiver {
-            return self.java_is_factory(source, receiver, MOCKITO);
+            return self.java_is_factory(source, receiver, class)
+                || (self.java_qualifier_path(source, receiver, 0).as_deref() == Some(class)
+                    && self
+                        .resolve_java_type(source, self.namespace_of(source), class, None)
+                        .is_empty());
         }
         let file = self.syms[source as usize].file;
         let Some(java) = &self.files[file as usize].java else {
             return false;
         };
         let suffix = format!("::{name}");
-        let import = format!("{MOCKITO}{suffix}");
+        let import = format!("{class}{suffix}");
         let mut imports = java
             .static_imports
             .iter()
@@ -6770,7 +6788,7 @@ impl Builder {
             && imports.next().is_none()
             && self.resolve_in_class_scope(source, name).is_none()
             && self
-                .resolve_java_type(source, self.namespace_of(source), MOCKITO, None)
+                .resolve_java_type(source, self.namespace_of(source), class, None)
                 .is_empty()
     }
 
@@ -8646,6 +8664,51 @@ impl Builder {
                             if self.syms[*class as usize].kind == "enum" {
                                 return Some((*owner, JavaReceiver::Type("java::lang::String".to_owned())));
                             }
+                        }
+                    }
+                }
+                let class_factory = targets.is_empty() && match (name.as_str(), *arguments) {
+                    ("mock", 1 | 2) => self.java_is_mockito_static(source, receiver.as_deref(), name),
+                    ("any", 1) => self.java_is_external_static(
+                        source, receiver.as_deref(), "org::mockito::ArgumentMatchers", name,
+                    ) || self.java_is_mockito_static(source, receiver.as_deref(), name),
+                    _ => false,
+                };
+                if class_factory {
+                    let argument = first_argument.as_deref()?;
+                    if self.java_collection_kind(source, argument, depth + 1).as_deref()
+                        == Some("Class")
+                    {
+                        return self.java_argument_receiver(source, argument, 0, depth + 1);
+                    }
+                }
+                if targets.is_empty()
+                    && *arguments == 1
+                    && name == "doAnswer"
+                    && self.java_is_mockito_static(source, receiver.as_deref(), name)
+                {
+                    return Some((
+                        source,
+                        JavaReceiver::Type("org::mockito::stubbing::Stubber".to_owned()),
+                    ));
+                }
+                if targets.is_empty()
+                    && *arguments == 1
+                    && name == "when"
+                    && bound.as_ref().is_some_and(|(owner, value)| {
+                        self.java_is_factory(*owner, value, "org::mockito::stubbing::Stubber")
+                    })
+                {
+                    return Some((source, first_argument.as_deref()?.clone()));
+                }
+                if targets.is_empty() && *arguments == 0 && name == "getValue" {
+                    if let Some((owner, value @ JavaReceiver::Parameterized { path, .. })) = &bound {
+                        if self.java_is_factory(
+                            *owner,
+                            &JavaReceiver::Type(path.clone()),
+                            "org::mockito::ArgumentCaptor",
+                        ) {
+                            return self.java_argument_receiver(*owner, value, 0, depth + 1);
                         }
                     }
                 }
@@ -11238,6 +11301,9 @@ fn resolve_file(
         }
         // One stored name/line row may represent calls in distinct declarations.
         out.references_seen += sources.len().saturating_sub(1) as u64;
+        let compiled = (sources.len() == 1)
+            .then(|| builder.compiler_calls.get(&file)?.get(name.as_str())?.get(&line))
+            .flatten();
         for source in sources {
             JAVA_VALUE_CACHE.with(|cache| cache.borrow_mut().clear());
             let outcome = builder
@@ -11323,6 +11389,10 @@ fn resolve_file(
                     }
                 });
             JAVA_VALUE_CACHE.with(|cache| cache.borrow_mut().clear());
+            let outcome = match compiled {
+                Some(binding) => binding.refine(builder, outcome),
+                None => outcome,
+            };
             match outcome {
                 Err(reason) => *out.dropped.entry(reason).or_default() += 1,
                 Ok(resolution) => {

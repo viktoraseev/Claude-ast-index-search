@@ -19,6 +19,8 @@ class GraphBuildDeadlineTests(unittest.TestCase):
             self.assertEqual(run.call_args.kwargs['timeout'], 120)
             run_command(['ast-index', 'graph', 'build'], Path.cwd(), {}, timeout=30)
             self.assertEqual(run.call_args.kwargs['timeout'], 30)
+            run_command(['ast-index', 'graph', 'build'], Path.cwd(), {'AST_INDEX_JAVA_MODEL': 'model'})
+            self.assertEqual(run.call_args.kwargs['timeout'], 3600)
 
     def test_graph_build_deadline_can_be_extended_without_affecting_queries(self):
         environment = {'AST_INDEX_AUDIT_GRAPH_TIMEOUT': '1800'}

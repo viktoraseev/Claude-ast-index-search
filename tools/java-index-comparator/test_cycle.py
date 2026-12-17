@@ -12,6 +12,22 @@ from common import ToolError, connect
 
 
 class CycleTests(unittest.TestCase):
+    def test_next_audit_receives_the_previous_round_text_candidate_only(self):
+        state = connect(Path(":memory:"))
+        self.addCleanup(state.close)
+        state.executescript(cycle.SCHEMA)
+        state.execute("INSERT INTO rounds VALUES (1,'done','a',?,NULL,NULL,1)",
+                      (cycle.canonical_json({'evidence': 'captured.sqlite'}),))
+        arguments = argparse.Namespace(project_root='root', output_dir='out', ast_index='bin',
+            mcp_name='test', mcp_url=None, timeout=5, problem_limit=100, case_limit=None,
+            previous_audit=cycle.previous_audit(state, 2))
+        with patch.object(cycle, 'command_summary') as summary:
+            cycle.scan(arguments)
+        command = summary.call_args.args[0]
+        self.assertEqual(command[command.index('--previous-audit') + 1], 'captured.sqlite')
+        self.assertNotIn('--oracle-evidence', command)
+        self.assertIsNone(cycle.previous_audit(state, 1))
+
     def test_repair_snapshot_detects_content_not_old_dirty_files_or_artifacts(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)

@@ -121,6 +121,23 @@ class TextSnapshotTests(unittest.TestCase):
         with self.assertRaisesRegex(ToolError, 'different source or MCP snapshot'):
             restore_text_evidence(destination, self.directory / 'evidence.sqlite', self.root,
                                   dict(metadata, mcp_idea_model_sha256='changed'), server)
+        for changed, peer in [(dict(metadata, snapshot_sha256='changed'), server),
+                              (dict(metadata, mcp_idea_model_sha256='changed'), server),
+                              (metadata, {'serverInfo': {'name': 'other'}})]:
+            restore_text_evidence(destination, self.directory / 'evidence.sqlite', self.root,
+                                  changed, peer, automatic=True)
+            self.assertEqual(destination.execute('SELECT count(*) FROM text_snapshot_files').fetchone()[0], 0)
+        with self.state:
+            self.state.execute("DELETE FROM metadata WHERE key='text_snapshot_complete'")
+        restore_text_evidence(destination, self.directory / 'evidence.sqlite', self.root,
+                              metadata, server, automatic=True)
+        self.assertEqual(destination.execute('SELECT count(*) FROM text_snapshot_files').fetchone()[0], 0)
+        with self.state:
+            self.state.execute("INSERT INTO metadata VALUES ('text_snapshot_complete','true')")
+        restore_text_evidence(destination, self.directory / 'evidence.sqlite', self.root, metadata, server,
+                              automatic=True)
+        self.assertEqual({row[0] for row in destination.execute("SELECT DISTINCT tool FROM oracle_responses")},
+                         {'ide_search_text'})
         restore_text_evidence(destination, self.directory / 'evidence.sqlite', self.root, metadata, server)
         self.assertEqual(destination.execute('SELECT count(*) FROM checks').fetchone()[0], 0)
         self.assertEqual(destination.execute('SELECT count(*) FROM text_snapshot_files').fetchone()[0], 2)

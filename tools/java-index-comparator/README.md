@@ -114,13 +114,16 @@ JARs and replay verifies the same ordered classpath. Repeat
 `--java-classpath-extra-jar` in replay to append dependencies for fresh
 compiler attribution. Replay records the combined classpath in its own
 checkpoint and retains the archived MCP replies for comparison.
+When both the IDEA model and classpath are supplied, native graph construction
+uses the source folders and compile dependency order of each configured module.
 Set `AST_INDEX_MAX_FILE_SIZE` in bytes when the audit needs to index larger
 Java files, including generated dependency sources. The setting is part of the
 checkpoint identity. Use the same setting to verify completed evidence or to
 reuse native indexes from a saved replay.
 Set `AST_INDEX_AUDIT_GRAPH_TIMEOUT` to a positive number of seconds to
-extend the 600-second graph build deadline for large projects. Individual
-CLI queries keep their own deadlines.
+override the graph build deadline. It defaults to 600 seconds for syntax
+resolution and 3600 seconds when the native graph also runs javac with a
+configured module classpath. Individual CLI queries keep their own deadlines.
 Set `AST_INDEX_AUDIT_JAVAC_HEAP_MIB` to adjust the maximum heap of the
 persistent javac worker. The default is 512 MiB. A larger heap can avoid
 restarting the worker for source graphs that exceed the default.

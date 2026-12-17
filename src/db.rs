@@ -11539,6 +11539,33 @@ pub fn bump_index_generation(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
+/// Track dependency replacements without reading every JAR for each graph query.
+fn java_graph_model_fingerprint(path: &std::path::Path) -> Result<String> {
+    use std::hash::{Hash, Hasher};
+
+    #[derive(serde::Deserialize)]
+    struct Dependencies {
+        classpath: Vec<std::path::PathBuf>,
+    }
+
+    let model = std::fs::read_to_string(path).context("read Java graph model fingerprint")?;
+    let dependencies: Dependencies = serde_json::from_str(&model)?;
+    let mut stamp = std::collections::hash_map::DefaultHasher::new();
+    model.hash(&mut stamp);
+    for jar in dependencies.classpath {
+        let metadata = std::fs::metadata(&jar)
+            .with_context(|| format!("read Java classpath entry {}", jar.display()))?;
+        metadata.len().hash(&mut stamp);
+        metadata.modified()?.hash(&mut stamp);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            (metadata.dev(), metadata.ino(), metadata.ctime(), metadata.ctime_nsec()).hash(&mut stamp);
+        }
+    }
+    Ok(format!("{:x}", stamp.finish()))
+}
+
 /// What the symbol graph records about the index it was built from, and a
 /// query compares with the live index: the write generation
 /// ([`bump_index_generation`]) and the highest row ids of `files`, `symbols`
@@ -11557,13 +11584,18 @@ pub fn index_fingerprint(conn: &Connection) -> Result<String> {
             |row| row.get(0),
         )?)
     };
-    Ok(format!(
+    let mut fingerprint = format!(
         "generation:{}/ids:{}:{}:{}",
         generation.as_deref().unwrap_or("0"),
         max_id("files")?,
         max_id("symbols")?,
         max_id("refs")?
-    ))
+    );
+    if let Some(path) = std::env::var_os("AST_INDEX_JAVA_MODEL") {
+        fingerprint.push_str("/java-model:");
+        fingerprint.push_str(&java_graph_model_fingerprint(path.as_ref())?);
+    }
+    Ok(fingerprint)
 }
 
 /// Replace the whole stored graph in one transaction.
