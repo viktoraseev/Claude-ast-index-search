@@ -148,7 +148,8 @@ class TextSnapshot:
                 if arguments.get('cursor') and isinstance(error, McpRemoteError) and error.kind == 'tool':
                     content = error.response.get('content', []) if isinstance(error.response, dict) else []
                     if isinstance(content, list) and any(
-                            isinstance(item, dict) and 'cursor not found' in str(item.get('text', '')).lower()
+                            isinstance(item, dict) and isinstance(item.get('text'), str)
+                            and re.search(r'\bcursor (?:not found|expired)\b', item['text'], re.IGNORECASE)
                             for item in content):
                         raise SnapshotCursorExpired('MCP full-line cursor expired') from error
                 transient = (not isinstance(error, McpRemoteError)

@@ -103,6 +103,12 @@ class GroupedTests(unittest.TestCase):
         self.assertEqual(destination.execute('SELECT count(*) FROM text_snapshot_pages').fetchone()[0], 6)
 
     def test_expired_cursor_restarts_the_partition_and_replays_only_complete_pages(self):
+        self.check_cursor_restart('Cursor not found')
+
+    def test_explicit_cursor_expiry_restarts_and_replays_the_partition(self):
+        self.check_cursor_restart('Cursor expired')
+
+    def check_cursor_restart(self, diagnostic):
         (self.root / 'A.java').write_text('class A {}\n' + '// line\n' * 800)
         original = self.oracle.call
         attempts = []
@@ -111,7 +117,7 @@ class GroupedTests(unittest.TestCase):
             attempts.append(dict(arguments))
             if len(attempts) == 2:
                 raise McpRemoteError('synthetic cursor expiry', 'tool',
-                                     {'content': [{'type': 'text', 'text': 'Cursor not found'}]})
+                                     {'isError': True, 'content': [{'type': 'text', 'text': diagnostic}]})
             return original(tool, arguments)
 
         self.oracle.call = expire_first_cursor
